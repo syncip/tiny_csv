@@ -8,7 +8,7 @@ use crate::core::timefmt::Pattern;
 use crate::core::view::{ColType, View};
 use eframe::egui::{self, Align2, Color32, ComboBox, FontId, RichText, Sense, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 /// Gemerkte Einstellungen für Dateien mit gleichem Aufbau.
@@ -91,7 +91,10 @@ pub struct Import {
     fmt: Format,
     types: BTreeMap<usize, TypeEdit>,
     click: Click,
-    all: bool,
+    /// Dateien, auf die angewendet wird
+    files: HashSet<u64>,
+    /// Spalte, deren Zeitformat gerade zusammengestellt wird
+    edit: Option<usize>,
     pub remember: bool,
     /// Vorschau, falls die Datei anders zerlegt wird als derzeit geöffnet
     probe: Option<View>,
@@ -99,9 +102,38 @@ pub struct Import {
 }
 
 const PRESETS: &[(&str, &[&str])] = &[
-    ("Datum", &["TT.MM.JJJJ", "TT.MM.JJ", "JJJJ-MM-TT", "JJJJ_MM_TT", "JJJJ/MM/TT", "TT/MM/JJJJ", "MM/TT/JJJJ", "TT_MM_JJJJ", "TT-MMM-JJJJ", "JJJJMMTT", "TTMMJJJJ", "JJMMTT", "TTMMJJ"]),
+    (
+        "Datum",
+        &[
+            "TT.MM.JJJJ",
+            "TT.MM.JJ",
+            "JJJJ-MM-TT",
+            "JJJJ_MM_TT",
+            "JJJJ/MM/TT",
+            "TT/MM/JJJJ",
+            "MM/TT/JJJJ",
+            "TT_MM_JJJJ",
+            "TT-MMM-JJJJ",
+            "JJJJMMTT",
+            "TTMMJJJJ",
+            "JJMMTT",
+            "TTMMJJ",
+        ],
+    ),
     ("Uhrzeit", &["hh:mm:ss", "hh:mm:ss.fff", "hh:mm:ss:fff", "hh:mm", "hh_mm_ss", "hh-mm-ss", "hhmmss", "hhmmssfff", "h:mm:ss AP"]),
-    ("Zeitstempel", &["TT.MM.JJJJ hh:mm:ss.fff", "JJJJ-MM-TT hh:mm:ss.fff", "JJJJ-MM-TTThh:mm:ss.fffZ", "JJJJ-MM-TTThh:mm:ss.fff*", "JJJJ_MM_TT_hh_mm_ss", "JJJJMMTT_hhmmss", "JJJJMMTTThhmmss", "MM/TT/JJJJ h:mm:ss AP"]),
+    (
+        "Zeitstempel",
+        &[
+            "TT.MM.JJJJ hh:mm:ss.fff",
+            "JJJJ-MM-TT hh:mm:ss.fff",
+            "JJJJ-MM-TTThh:mm:ss.fffZ",
+            "JJJJ-MM-TTThh:mm:ss.fff*",
+            "JJJJ_MM_TT_hh_mm_ss",
+            "JJJJMMTT_hhmmss",
+            "JJJJMMTTThhmmss",
+            "MM/TT/JJJJ h:mm:ss AP",
+        ],
+    ),
 ];
 
 fn describe(v: f64, kind: Kind) -> String {
@@ -123,7 +155,7 @@ fn describe(v: f64, kind: Kind) -> String {
 }
 
 impl Import {
-    pub fn new(d: &Document, column: Option<usize>, remember: bool) -> Self {
+    pub fn new(d: &Document, column: Option<usize>, files: &[u64], remember: bool) -> Self {
         let mut types = BTreeMap::new();
         for c in 0..d.view.n_cols() {
             if let Some(t) = d.view.types.get(&d.view.col_src(c)) {
@@ -132,10 +164,23 @@ impl Import {
             }
         }
         if let Some(c) = column {
-            types.entry(c).or_insert_with(|| TypeEdit { kind: Some(d.view.kind(c)).filter(|k| k.is_time()).or(Some(Kind::Time)), ..Default::default() });
+            types
+                .entry(c)
+                .or_insert_with(|| TypeEdit { kind: Some(d.view.kind(c)).filter(|k| k.is_time()).or(Some(Kind::Time)), ..Default::default() });
         }
         let fmt = d.view.fmt.clone();
-        Self { doc: d.id, base: fmt.clone(), fmt, types, click: Click::Header, all: true, remember, probe: None, scroll: column.is_some() }
+        Self {
+            doc: d.id,
+            base: fmt.clone(),
+            fmt,
+            types,
+            click: Click::Header,
+            files: files.iter().copied().collect(),
+            edit: column,
+            remember,
+            probe: None,
+            scroll: column.is_some(),
+        }
     }
 
     fn col_type(e: &TypeEdit) -> Result<Option<ColType>, String> {
@@ -167,8 +212,8 @@ impl Import {
         v
     }
 
-    /// Liefert die Einstellungen, sobald „Anwenden“ gedrückt wurde. `peers`: Dateien mit gleichem Kopf.
-    pub fn ui(&mut self, ui: &mut Ui, d: &Document, peers: &[u64]) -> Option<ReadAs> {
+    /// Liefert die Einstellungen, sobald „Anwenden“ gedrückt wurde. `files`: alle offenen Dateien.
+    pub fn ui(&mut self, ui: &mut Ui, d: &Document, files: &[super::FileItem]) -> Option<ReadAs> {
         let v = self.preview(d);
         // Feste Höhe, sonst zieht der Trennstrich das Fenster auf.
         ui.allocate_ui_with_layout(vec2(800.0, 262.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
@@ -180,11 +225,14 @@ impl Import {
             self.rows(ui, &v);
         });
         ui.separator();
-        self.columns(ui, &v);
+        // Nur der mittlere Teil rollt, damit „Anwenden“ auch in niedrigen Fenstern sichtbar bleibt.
+        let h = (ui.ctx().content_rect().height() - 430.0).max(120.0);
+        egui::ScrollArea::vertical().id_salt("mitte").max_height(h).auto_shrink([false, true]).show(ui, |ui| {
+            self.columns(ui, &v);
+            ui.separator();
+            super::pick_files(ui, "Gilt für", files, self.doc, &mut self.files);
+        });
         ui.separator();
-        if peers.len() > 1 {
-            ui.checkbox(&mut self.all, format!("Auf alle {} offenen Dateien mit gleichem Kopf anwenden", peers.len()));
-        }
         ui.checkbox(&mut self.remember, "Für Dateien mit diesem Aufbau merken und beim Öffnen anwenden");
         ui.add_space(4.0);
         let bad = self.types.values().any(|e| Self::col_type(e).is_err());
@@ -192,9 +240,7 @@ impl Import {
             return None;
         }
         let mut r = self.read_as(d);
-        if self.all && peers.len() > 1 {
-            r.targets = peers.to_vec();
-        }
+        r.targets = self.files.iter().copied().collect();
         Some(r)
     }
 
@@ -270,7 +316,8 @@ impl Import {
     fn rows(&mut self, ui: &mut Ui, v: &View) {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                ui.label("Klick auf eine Zeile setzt:");
+                ui.label("Klick auf eine Zeile setzt:")
+                    .on_hover_text("Ein zweiter Klick auf dieselbe Zeile hebt Kopf- oder Einheitenzeile wieder auf.");
                 for (c, n) in [(Click::Header, "Kopfzeile"), (Click::Unit, "Einheiten"), (Click::Data, "Datenbeginn")] {
                     ui.selectable_value(&mut self.click, c, n);
                 }
@@ -310,13 +357,17 @@ impl Import {
                     }
                     if resp.clicked() {
                         match self.click {
+                            // Ein zweiter Klick schaltet die Zeile wieder ab.
+                            Click::Header if self.fmt.header_row == Some(row) => self.fmt.header_row = None,
+                            Click::Unit if self.fmt.unit_row == Some(row) => self.fmt.unit_row = None,
                             Click::Header => {
                                 self.fmt.header_row = Some(row);
+                                self.fmt.unit_row = self.fmt.unit_row.filter(|u| *u != row);
                                 self.fmt.data_start = self.fmt.data_start.max(row + 1);
-                                self.click = Click::Data;
                             }
                             Click::Unit => {
                                 self.fmt.unit_row = Some(row);
+                                self.fmt.header_row = self.fmt.header_row.filter(|h| *h != row);
                                 self.fmt.data_start = self.fmt.data_start.max(row + 1);
                             }
                             Click::Data => self.fmt.data_start = row,
@@ -340,7 +391,6 @@ impl Import {
                     }
                 });
             });
-            ui.label(RichText::new("J Jahr · M Monat · T Tag · h Stunde · m Minute · s Sekunde · f Bruchteil · ? ein Zeichen · * beliebig").weak());
         });
         // Zeit- und Textspalten stehen von selbst in der Liste; Text könnte ein unbekanntes Format sein.
         let mut list: Vec<usize> = (0..n.min(60)).filter(|&c| !self.types.contains_key(&c) && v.guess_kind(c) != Kind::Number).take(12).collect();
@@ -350,6 +400,7 @@ impl Import {
             ui.label(RichText::new("Keine Spalte mit Datum oder Uhrzeit erkannt.").weak());
             return;
         }
+        let mut editor = None;
         egui::ScrollArea::vertical().id_salt("formate").max_height(150.0).show(ui, |ui| {
             egui::Grid::new("zeitformate").num_columns(4).spacing(vec2(10.0, 5.0)).show(ui, |ui| {
                 for c in list {
@@ -369,8 +420,27 @@ impl Import {
                         }
                     });
                     ui.horizontal(|ui| {
-                        changed |= ui.add(egui::TextEdit::singleline(&mut e.pattern).desired_width(150.0).hint_text("automatisch").font(egui::TextStyle::Monospace)).changed();
-                        ui.menu_button("▾", |ui| {
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut e.pattern)
+                                    .desired_width(150.0)
+                                    .hint_text("automatisch")
+                                    .font(egui::TextStyle::Monospace),
+                            )
+                            .changed();
+                        let editing = self.edit == Some(c);
+                        if ui
+                            .selectable_label(editing, "✏ Selbst festlegen")
+                            .on_hover_text("Format aus Bausteinen zusammenstellen oder frei eintippen")
+                            .clicked()
+                        {
+                            self.edit = (!editing).then_some(c);
+                            if !editing && e.pattern.is_empty() {
+                                e.pattern = suggest(&v.cell(self.fmt.data_start, c));
+                                changed = true;
+                            }
+                        }
+                        ui.menu_button("Vorlagen ⏷", |ui| {
                             if ui.button("automatisch").clicked() {
                                 e.pattern.clear();
                                 changed = true;
@@ -414,6 +484,9 @@ impl Import {
                         }
                     }
                     ui.end_row();
+                    if self.edit == Some(c) {
+                        editor = Some((c, e.clone()));
+                    }
                     if changed {
                         // Wer ein Format vorgibt, meint Zeit, auch wenn die Spalte bisher als Zahl galt.
                         if let (false, Ok(Some(t))) = (e.pattern.trim().is_empty(), &Self::col_type(&e)) {
@@ -428,5 +501,123 @@ impl Import {
                 }
             });
         });
+        if let Some((c, e)) = editor {
+            self.builder(ui, v, c, e);
+        }
+    }
+
+    /// Baukasten für ein eigenes Zeitformat.
+    fn builder(&mut self, ui: &mut Ui, v: &View, c: usize, mut e: TypeEdit) {
+        let sample = v.cell(self.fmt.data_start, c);
+        let old = e.pattern.clone();
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(v.col_name(c)).strong());
+                ui.label("In der Datei steht:");
+                ui.label(RichText::new(&sample).monospace().strong());
+            });
+            ui.horizontal(|ui| {
+                ui.label("Format");
+                let t = egui::TextEdit::singleline(&mut e.pattern).desired_width(330.0);
+                ui.add(t.hint_text(format!("automatisch, z. B. {}", suggest(&sample))).font(egui::TextStyle::Monospace));
+                if ui.button("⌫").on_hover_text("Letztes Zeichen löschen").clicked() {
+                    e.pattern.pop();
+                }
+                if ui.button("Leeren").clicked() {
+                    e.pattern.clear();
+                }
+                if ui.button("Vorschlag").on_hover_text("Aus dem ersten Wert der Spalte ableiten").clicked() {
+                    e.pattern = suggest(&sample);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (t, n) in [
+                    ("JJJJ", "Jahr 2026"),
+                    ("JJ", "Jahr 26"),
+                    ("MM", "Monat"),
+                    ("MMM", "Monatsname"),
+                    ("TT", "Tag"),
+                    ("hh", "Stunde"),
+                    ("mm", "Minute"),
+                    ("ss", "Sekunde"),
+                    ("fff", "Millisekunde"),
+                    ("AP", "AM/PM"),
+                    ("?", "ein Zeichen"),
+                    ("*", "beliebiger Text"),
+                ] {
+                    if ui.button(format!("{t}  {n}")).clicked() {
+                        e.pattern += t;
+                    }
+                }
+                for t in [".", ":", "-", "_", "/", ",", " "] {
+                    if ui.button(if t == " " { "Leerzeichen" } else { t }).clicked() {
+                        e.pattern += t;
+                    }
+                }
+            });
+            let hint = "Großes M steht für Monat, kleines m für Minute. Alle übrigen Zeichen müssen genau so in der Datei stehen.";
+            ui.label(RichText::new(hint).weak());
+        });
+        if e.pattern != old {
+            if let (false, Ok(Some(t))) = (e.pattern.trim().is_empty(), &Self::col_type(&e)) {
+                e.kind = Some(t.kind);
+            }
+            self.types.insert(c, e);
+        }
+    }
+}
+
+/// Leitet ein Format aus einem Beispiel ab: erst die üblichen, sonst nach der Folge der Zahlen.
+fn suggest(sample: &str) -> String {
+    let sample = sample.trim();
+    let fits = |p: &str| Pattern::new(p).is_ok_and(|p| p.parse(sample.as_bytes()).is_some());
+    if let Some(p) = PRESETS.iter().flat_map(|g| g.1).find(|p| fits(p)) {
+        return (*p).into();
+    }
+    let digits = |t: &str| t.bytes().take_while(u8::is_ascii_digit).count();
+    let dated = sample.split(|c: char| !c.is_ascii_digit()).any(|t| t.len() == 4);
+    // Beginnt das Datum mit dem Jahr, folgen Monat und Tag. Ohne Jahr ist es eine reine Uhrzeit.
+    let date: &[&str] = match (dated, digits(sample) == 4) {
+        (false, _) => &[],
+        (_, true) => &["JJJJ", "MM", "TT"],
+        _ => &["TT", "MM", "JJJJ"],
+    };
+    let mut parts = date.iter().chain(&["hh", "mm", "ss", "fff"]);
+    let (mut out, mut rest) = (String::new(), sample);
+    while let Some(c) = rest.chars().next() {
+        let letters = rest.find(|c: char| !c.is_alphabetic()).unwrap_or(rest.len());
+        let n = if digits(rest) > 0 {
+            out += parts.next().unwrap_or(&"*");
+            digits(rest)
+        } else if letters > 0 {
+            // In Anführungszeichen, damit Buchstaben nicht als Baustein gelten.
+            out += &format!("'{}'", &rest[..letters]);
+            letters
+        } else {
+            out.push(if c == '\'' { '?' } else { c });
+            c.len_utf8()
+        };
+        rest = &rest[n..];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_aus_beispiel() {
+        for (s, want) in [
+            ("17.08.2026", "TT.MM.JJJJ"),
+            ("2026_08_17", "JJJJ_MM_TT"),
+            ("11:20:02", "hh:mm:ss"),
+            ("2026~08~17 08h55", "JJJJ~MM~TT hh'h'mm"),
+            ("17#08#2026 - 08|55|12|345", "TT#MM#JJJJ - hh|mm|ss|fff"),
+        ] {
+            let p = suggest(s);
+            assert_eq!(p, want);
+            assert!(Pattern::new(&p).unwrap().parse(s.as_bytes()).is_some(), "{s}");
+        }
     }
 }

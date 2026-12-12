@@ -347,6 +347,8 @@ pub struct View {
     pub types: Arc<HashMap<ColSrc, ColType>>,
     /// Formeln; ihre Ergebnisse stehen in `virt` und `edits`
     pub calcs: Arc<Vec<Calc>>,
+    /// Zeilen ab hier zählen nicht mit (Ausschnitt für die Heatmap).
+    pub end: Option<u64>,
     cache: Arc<Mutex<HashMap<u64, Arc<RowFields>>>>,
 }
 
@@ -365,6 +367,7 @@ impl View {
             edits: Arc::default(),
             types: Arc::default(),
             calcs: Arc::default(),
+            end: None,
             cache: Arc::default(),
         }
     }
@@ -385,7 +388,8 @@ impl View {
     }
 
     pub fn n_rows(&self) -> u64 {
-        self.rows.as_ref().map_or_else(|| self.index.rows(), |m| m.len())
+        let n = self.rows.as_ref().map_or_else(|| self.index.rows(), |m| m.len());
+        self.end.map_or(n, |e| n.min(e))
     }
     pub fn n_data_rows(&self) -> u64 {
         self.n_rows().saturating_sub(self.fmt.data_start)

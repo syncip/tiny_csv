@@ -2,18 +2,19 @@
 
 use super::colors::Map;
 use super::gpu::{Camera, Look, Renderer, Vec3, project};
+use crate::core::calc::{letters, parse_range};
+use crate::core::detect::Kind;
 use crate::core::doc::Document;
 use crate::core::grid::{self, Agg, GridSpec, Overview, Raster, Rect};
-use crate::core::detect::Kind;
 use crate::core::job::{Job, Poll};
 use crate::core::layout::{self, Form, Layout};
 use crate::core::view::{Axis, View};
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, FontId, PointerButton, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui,
-    pos2, vec2,
+    self, Align2, Color32, ColorImage, FontId, PointerButton, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 use eframe::egui_wgpu::RenderState;
-use egui_plot::{Line, Plot, PlotBounds, PlotImage, PlotPoint, PlotPoints, VLine, HLine};
+use egui_plot::{HLine, Line, Plot, PlotBounds, PlotImage, PlotPoint, PlotPoints, VLine};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -131,6 +132,10 @@ impl Feed {
 
 pub struct Surface {
     pub spec: GridSpec,
+    /// Erste und letzte Zeile (ab 0, Ende ausschließlich), wenn nicht alle Daten gemeint sind
+    rows: Option<(u64, u64)>,
+    range_text: String,
+    range_error: Option<String>,
     use_valid: bool,
     valid: (f32, f32),
     agg: Agg,
@@ -144,7 +149,7 @@ pub struct Surface {
     unit: String,
 
     /// Datei- und Einstellungsstand, für den zuletzt gerechnet wurde
-    built: Option<(u64, GridSpec)>,
+    built: Option<(u64, GridSpec, Option<(u64, u64)>)>,
     layout: Option<Arc<Layout>>,
     layout_job: Option<Job<Option<Result<Layout, String>>>>,
     axis_error: Option<String>,
@@ -236,6 +241,9 @@ impl Surface {
         let empty = Rect { x0: 0.0, x1: 1.0, y0: 0.0, y1: 1.0 };
         Self {
             spec: layout::guess(&doc.view),
+            rows: None,
+            range_text: String::new(),
+            range_error: None,
             use_valid: false,
             valid: (-1000.0, 1000.0),
             agg: Agg::Mean,
@@ -278,6 +286,46 @@ impl Surface {
         }
     }
 
+    /// Die Daten im gewählten Zeilenbereich.
+    fn data(&self, doc: &Document) -> View {
+        let mut v = doc.view.clone();
+        if let Some((a, b)) = self.rows {
+            v.fmt.data_start = a;
+            v.end = Some(b);
+        }
+        v
+    }
+
+    /// Gewählter Bereich wie in einer Tabellenkalkulation, z. B. `V22:AM500`.
+    pub fn range(&self, doc: &Document) -> String {
+        let (a, b) = self.rows.unwrap_or((doc.view.fmt.data_start, doc.view.n_rows()));
+        let c = &self.spec.cols;
+        format!("{}{}:{}{b}", letters(c.start), a + 1, letters(c.end.max(1) - 1))
+    }
+
+    /// Legt die Z-Werte fest: `A22:Z500`, oder `A:Z` für alle Zeilen.
+    pub fn set_range(&mut self, doc: &Document, text: &str) -> Result<(), String> {
+        let (cols, first, last) = parse_range(text).ok_or("Bitte wie A22:Z500 oder A:Z angeben.")?;
+        let (start, end, n) = (doc.view.fmt.data_start, doc.view.n_rows(), doc.view.n_cols());
+        if cols.end > n {
+            return Err(format!("Die letzte Spalte ist {}.", letters(n.max(1) - 1)));
+        }
+        // Kopf und Parameterzeilen sind keine Messwerte.
+        let (a, b) = (first.map_or(start, |r| (r - 1).max(start)), last.map_or(end, |r| r.min(end)));
+        if a >= b {
+            return Err(format!("Die Daten liegen in den Zeilen {} bis {end}.", start + 1));
+        }
+        let rows = (a > start || b < end).then_some((a, b));
+        if rows != self.rows {
+            self.rows = rows;
+            // Zeilennummern bedeuten jetzt etwas anderes: von vorn beginnen.
+            (self.overview, self.dropouts, self.cursor) = (None, None, None);
+        }
+        self.spec.cols = cols;
+        self.axis_error = None;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn is_complete(&self) -> bool {
         self.complete
@@ -311,7 +359,8 @@ impl Surface {
 
     /// Baut die Übersicht auf, sobald sich Datei oder Auswahl geändert haben.
     fn update(&mut self, ctx: &egui::Context, doc: &Document, budget: usize) {
-        if !doc.ready() || doc.view.n_data_rows() == 0 {
+        let data = self.data(doc);
+        if !doc.ready() || data.n_data_rows() == 0 {
             return;
         }
         self.spec.cols.end = self.spec.cols.end.min(doc.view.n_cols());
@@ -320,9 +369,9 @@ impl Surface {
         // Der Punktabstand geht nur bei versetzten Profilen in das Raster selbst ein.
         let offset = self.spec.x != Axis::Row && self.spec.y != Axis::Row && self.spec.cols.len() > 1;
         self.spec.dx = if offset { self.pitch[0] } else { 1.0 };
-        let key = (doc.stamp, self.spec.clone());
+        let key = (doc.stamp, self.spec.clone(), self.rows);
         if self.built.as_ref() != Some(&key) {
-            let keep = self.built.as_ref().is_some_and(|b| b.0 == key.0 && b.1.same_layout(&key.1)) && self.layout.is_some();
+            let keep = self.built.as_ref().is_some_and(|b| b.0 == key.0 && b.2 == key.2 && b.1.same_layout(&key.1)) && self.layout.is_some();
             self.built = Some(key);
             self.complete = false;
             (self.preview_job, self.build_job) = (None, None);
@@ -330,7 +379,7 @@ impl Surface {
                 self.start_build(doc, budget);
             } else {
                 self.layout = None;
-                let (v, s) = (doc.view.clone(), self.spec.clone());
+                let (v, s) = (data, self.spec.clone());
                 self.layout_job = Some(Job::spawn("Achsen einlesen", move |p| Layout::new(&v, &s, p)));
             }
         }
@@ -399,9 +448,9 @@ impl Surface {
 
     fn start_build(&mut self, doc: &Document, budget: usize) {
         let Some(l) = self.layout.clone() else { return };
-        let (v, s, k) = (doc.view.clone(), self.spec.clone(), l.clone());
+        let (v, s, k) = (self.data(doc), self.spec.clone(), l.clone());
         self.preview_job = Some(Job::spawn("Vorschau", move |_| grid::preview(&v, &s, &k, 1024)));
-        let (v, s) = (doc.view.clone(), self.spec.clone());
+        let (v, s) = (self.data(doc), self.spec.clone());
         self.build_job = Some(Job::spawn("Alle Werte einlesen", move |p| grid::build(&v, &s, &l, budget, p)));
     }
 
@@ -470,215 +519,261 @@ impl Surface {
 
     // ---- Einstellungen ---------------------------------------------------------------
 
-    pub fn side_panel(&mut self, ui: &mut Ui, doc: &Document, three_d: bool) {
+    pub fn side_panel(&mut self, ui: &mut Ui, doc: &Document, three_d: bool, marked: (Range<u64>, Range<usize>)) {
         ui.heading(if three_d { "3D-Ansicht" } else { "Heatmap" });
         egui::ScrollArea::vertical().show(ui, |ui| {
             let grid = |id: &str| egui::Grid::new(id.to_owned()).num_columns(3).spacing([6.0, 5.0]);
-            let cols = doc.view.n_cols();
-            ui.label(RichText::new("Daten").strong());
-            grid("daten").show(ui, |ui| {
-                ui.label("Z-Werte").on_hover_text("Erste und letzte Spalte mit Messwerten");
-                let (mut a, mut b) = (self.spec.cols.start + 1, self.spec.cols.end);
-                let ra = ui.add(super::num(&mut a).range(1..=b));
-                let rb = ui.add(super::num(&mut b).range(a..=cols));
-                if ra.changed() || rb.changed() {
-                    self.spec.cols = a - 1..b;
+            super::section(ui, "z", "Z-Werte", true, |ui| {
+                let id = ui.make_persistent_id("bereich");
+                if !ui.memory(|m| m.has_focus(id)) && self.range_error.is_none() {
+                    self.range_text = self.range(doc);
                 }
-                ui.end_row();
-            });
-            if doc.view.fmt.header_row.is_some() {
-                let c = &self.spec.cols;
-                let (a, b) = (doc.view.col_name(c.start), doc.view.col_name(c.end.max(1) - 1));
-                let t = if c.len() == 1 { a } else { format!("{a} bis {b}  ({} Spalten)", c.len()) };
-                ui.label(RichText::new(t).weak());
-            }
-            let place = "Nummer der Z-Spalte";
-            let (x_own, y_own) = (self.spec.x != Axis::Row, self.spec.y != Axis::Row);
-            let mut changed = false;
-            for (k, name, row) in [(0, "X-Achse", place), (1, "Y-Achse", if x_own && !y_own { place } else { "Zeilennummer" })] {
+                let mut go = None;
                 ui.horizontal(|ui| {
-                    ui.label(name);
-                    ui.vertical(|ui| {
-                        let a = if k == 0 { &mut self.spec.x } else { &mut self.spec.y };
-                        changed |= super::axis_picker(ui, name, &doc.view, a, row);
-                    });
+                    ui.label("Bereich");
+                    let t = egui::TextEdit::singleline(&mut self.range_text).id(id).desired_width(140.0).hint_text("A22:Z500");
+                    let r = ui.add(t).on_hover_text(
+                        "Erste und letzte Zelle der Messwerte wie in Excel, z. B. A22:Z500. Nur Spalten gehen auch: A:Z. Enter übernimmt.",
+                    );
+                    if r.lost_focus() {
+                        go = Some(self.range_text.clone());
+                    }
                 });
-            }
-            if changed {
-                self.axis_error = None;
-            }
-            if let Some(e) = &self.axis_error {
-                ui.colored_label(ui.visuals().warn_fg_color, e);
-            }
+                let (mr, mc) = marked;
+                ui.horizontal_wrapped(|ui| {
+                    let hint = "Markiere die Werte in der Tabelle und übernimm sie hier als Bereich.";
+                    let b = ui.add_enabled(mc.len() > 1 || mr.end - mr.start > 1, egui::Button::new("Markierung übernehmen"));
+                    if b.on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
+                        go = Some(range_text(&mr, &mc));
+                    }
+                    if ui.button("Erkennen").on_hover_text("Bereich und Achsen wieder automatisch bestimmen").clicked() {
+                        let s = layout::guess(&doc.view);
+                        go = Some(range_text(&(0..1), &s.cols));
+                        (self.spec.x, self.spec.y) = (s.x, s.y);
+                    }
+                });
+                if let Some(t) = go {
+                    self.range_error = self.set_range(doc, &t).err();
+                }
+                if let Some(e) = &self.range_error {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                if doc.view.fmt.header_row.is_some() {
+                    let c = &self.spec.cols;
+                    let (a, b) = (doc.view.col_name(c.start), doc.view.col_name(c.end.max(1) - 1));
+                    let t = if c.len() == 1 { a } else { format!("{a}\nbis {b}\n({} Spalten)", c.len()) };
+                    ui.label(RichText::new(t).weak());
+                }
+            });
             let many = self.spec.cols.len() > 1;
-            let hint = match (x_own, y_own) {
-                (true, true) if many => "Jede Zeile beginnt am Punkt (X, Y), weitere Z-Spalten folgen in X.",
-                (true, true) => "Jede Zeile ist ein Messpunkt (X, Y, Z).",
-                (true, false) => "Gedreht: Jede Zeile steht senkrecht über ihrem X-Wert.",
-                _ => "",
-            };
-            if !hint.is_empty() {
-                ui.label(RichText::new(hint).weak());
-            }
-            if matches!(self.layout.as_ref().map(|l| &l.form), Some(Form::Cloud(c)) if c.scattered) {
-                ui.label(RichText::new("Kleine Lücken zwischen den Messpunkten sind aus den Nachbarn gefüllt.").weak());
-            }
-            grid("abstand").show(ui, |ui| {
-                if !(x_own && y_own) || many {
-                    ui.label("Abstand Z-Spalten").on_hover_text("Abstand zweier Z-Spalten, z. B. Punktabstand des Scanners in mm");
-                    ui.add(super::num(&mut self.pitch[0]).speed(0.001).range(1e-9..=1e9).max_decimals(9).update_while_editing(false));
-                    ui.end_row();
+            let (x_own, y_own) = (self.spec.x != Axis::Row, self.spec.y != Axis::Row);
+            super::section(ui, "achsen", "Achsen und Abstände", true, |ui| {
+                let place = "Nummer der Z-Spalte";
+                let mut changed = false;
+                for (k, name, row) in [(0, "X-Achse", place), (1, "Y-Achse", if x_own && !y_own { place } else { "Zeilennummer" })] {
+                    ui.horizontal(|ui| {
+                        ui.label(name);
+                        ui.vertical(|ui| {
+                            let a = if k == 0 { &mut self.spec.x } else { &mut self.spec.y };
+                            changed |= super::axis_picker(ui, name, &doc.view, a, row);
+                        });
+                    });
                 }
-                if !x_own && !y_own {
-                    ui.label("Abstand Zeilen").on_hover_text("Abstand zweier Zeilen, z. B. Vorschub je Profil in mm");
-                    ui.add(super::num(&mut self.pitch[1]).speed(0.001).range(1e-9..=1e9).max_decimals(9));
-                    ui.end_row();
+                if changed {
+                    self.axis_error = None;
                 }
-                if !(x_own && y_own) {
-                    ui.label("Einheit");
-                    ui.add(egui::TextEdit::singleline(&mut self.unit).desired_width(60.0).hint_text("mm"));
-                    ui.end_row();
+                if let Some(e) = &self.axis_error {
+                    ui.colored_label(ui.visuals().warn_fg_color, e);
                 }
-            });
-            ui.checkbox(&mut self.use_valid, "Nur gültige Werte")
-                .on_hover_text("Blendet Aussetzer des Sensors aus, z. B. −999 oder 0");
-            if let (Some((code, valid)), false) = (self.dropouts, self.use_valid) {
-                ui.colored_label(ui.visuals().warn_fg_color, format!("Der Wert {} kommt mehrfach vor und sieht nach Aussetzern aus.", num(code as f64)));
-                if ui.button("Aussetzer ausblenden").clicked() {
-                    self.hide_dropouts(valid);
+                let hint = match (x_own, y_own) {
+                    (true, true) if many => "Jede Zeile beginnt am Punkt (X, Y), weitere Z-Spalten folgen in X.",
+                    (true, true) => "Jede Zeile ist ein Messpunkt (X, Y, Z).",
+                    (true, false) => "Gedreht: Jede Zeile steht senkrecht über ihrem X-Wert.",
+                    _ => "",
+                };
+                if !hint.is_empty() {
+                    ui.label(RichText::new(hint).weak());
                 }
-            }
-            if self.use_valid {
-                ui.horizontal(|ui| {
-                    ui.label("von");
-                    ui.add(super::num(&mut self.valid.0).speed(0.1).update_while_editing(false));
-                    ui.label("bis");
-                    ui.add(super::num(&mut self.valid.1).speed(0.1).update_while_editing(false));
-                });
-            }
-            ui.separator();
-
-            ui.label(RichText::new("Darstellung").strong());
-            ui.label("Zusammengefasste Werte zeigen");
-            ui.horizontal(|ui| {
-                for (a, n) in [(Agg::Mean, "Mittel"), (Agg::Min, "Minimum"), (Agg::Max, "Maximum")] {
-                    ui.selectable_value(&mut self.agg, a, n)
-                        .on_hover_text("Gilt, wenn mehrere Messwerte auf einen Bildpunkt fallen. Min/Max machen einzelne Spitzen sichtbar.");
+                if matches!(self.layout.as_ref().map(|l| &l.form), Some(Form::Cloud(c)) if c.scattered) {
+                    ui.label(RichText::new("Kleine Lücken zwischen den Messpunkten sind aus den Nachbarn gefüllt.").weak());
                 }
-            });
-            ui.label("Nullabgleich");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.level, Level::None, "Aus");
-                ui.selectable_value(&mut self.level, Level::Mean, "Mittelwert");
-                ui.selectable_value(&mut self.level, Level::Plane, "Ebene").on_hover_text("Entfernt Schieflage durch eine Ausgleichsebene");
-            });
-            egui::ComboBox::from_label("Farben").selected_text(self.map.name()).show_ui(ui, |ui| {
-                for (m, n) in Map::ALL {
-                    ui.selectable_value(&mut self.map, m, n);
-                }
-            });
-            ui.checkbox(&mut self.reverse, "Farben umkehren");
-            let lim = self.limits();
-            if ui.checkbox(&mut self.auto_range, "Farbbereich automatisch").changed() && !self.auto_range {
-                self.range = lim;
-            }
-            if !self.auto_range {
-                let speed = ((lim.1 - lim.0) / 300.0).max(1e-6);
-                ui.horizontal(|ui| {
-                    ui.add(super::num(&mut self.range.0).speed(speed));
-                    ui.label("bis");
-                    ui.add(super::num(&mut self.range.1).speed(speed));
-                });
-            }
-            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width().min(230.0), 12.0), Sense::hover());
-            let lut = self.lut();
-            for i in 0..64 {
-                let x = bar.min.x + bar.width() * i as f32 / 64.0;
-                let r = egui::Rect::from_min_size(pos2(x, bar.min.y), vec2(bar.width() / 64.0 + 0.5, bar.height()));
-                ui.painter().rect_filled(r, 0.0, lut[i * 255 / 63]);
-            }
-            ui.horizontal(|ui| {
-                ui.set_width(bar.width());
-                ui.label(num(lim.0 as f64));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(num(lim.1 as f64)));
-            });
-            ui.separator();
-
-            if three_d {
-                ui.label(RichText::new("Ausschnitt").strong());
-                let full = self.overview.as_ref().map_or(self.region, |o| o.full());
-                let axes = self.overview.as_ref().map(|o| self.axes(&o.layout));
-                let r = &mut self.region;
-                grid("ausschnitt").show(ui, |ui| {
-                    let parts = [(&mut r.x0, &mut r.x1, full.x1), (&mut r.y0, &mut r.y1, full.y1)];
-                    for (k, (a, b, max)) in parts.into_iter().enumerate() {
-                        let Some(ax) = axes.as_ref().map(|a| &a[k]) else { continue };
-                        ui.label(["X", "Y"][k]).on_hover_text(&ax.name);
-                        // Nummern zählen in ganzen Schritten, Spaltenwerte in ihrer eigenen Einheit.
-                        let own = ax.index.is_none();
-                        let show = |u: f64| if own { ax.value(u) } else { u };
-                        let min = (max * 0.001).max(if own { 1e-6 } else { 2.0 }).min(max);
-                        let speed = (show(max) - show(0.0)) / 1000.0;
-                        let (a_max, b_min) = ((*b - min).max(0.0), (*a + min).min(max));
-                        for (lo, v, hi) in [(0.0, &mut *a, a_max), (b_min, &mut *b, max)] {
-                            let mut t = show(*v);
-                            let mut d = super::num(&mut t).range(show(lo)..=show(hi)).speed(speed).max_decimals(if own { 4 } else { 0 });
-                            if ax.kind.is_time() {
-                                d = d.custom_formatter(move |v, _| super::fmt_time(v, 1.0)).custom_parser(move |t| {
-                                    let t = crate::core::parse::parse_time(t.as_bytes())?;
-                                    // Nur eine Uhrzeit getippt: Tag des Anfangs beibehalten
-                                    Some(if t < 86400.0 { (show(0.0) / 86400.0).floor() * 86400.0 + t } else { t })
-                                });
-                            }
-                            if ui.add(d).changed() {
-                                *v = if own { ax.unit(t) } else { t }.clamp(lo, hi.max(lo));
-                            }
-                        }
+                grid("abstand").show(ui, |ui| {
+                    if !(x_own && y_own) || many {
+                        ui.label("Abstand Z-Spalten").on_hover_text("Abstand zweier Z-Spalten, z. B. Punktabstand des Scanners in mm");
+                        ui.add(super::num(&mut self.pitch[0]).speed(0.001).range(1e-9..=1e9).max_decimals(9).update_while_editing(false));
+                        ui.end_row();
+                    }
+                    if !x_own && !y_own {
+                        ui.label("Abstand Zeilen").on_hover_text("Abstand zweier Zeilen, z. B. Vorschub je Profil in mm");
+                        ui.add(super::num(&mut self.pitch[1]).speed(0.001).range(1e-9..=1e9).max_decimals(9));
+                        ui.end_row();
+                    }
+                    if !(x_own && y_own) {
+                        ui.label("Einheit");
+                        ui.add(egui::TextEdit::singleline(&mut self.unit).desired_width(60.0).hint_text("mm"));
                         ui.end_row();
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Alles").clicked() {
-                        self.region = full;
+            });
+            let title = if self.dropouts.is_some() && !self.use_valid { "⚠ Aussetzer" } else { "Aussetzer" };
+            super::section(ui, "aussetzer", title, false, |ui| {
+                ui.checkbox(&mut self.use_valid, "Nur gültige Werte").on_hover_text("Blendet Aussetzer des Sensors aus, z. B. −999 oder 0");
+                if let (Some((code, valid)), false) = (self.dropouts, self.use_valid) {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("Der Wert {} kommt mehrfach vor und sieht nach Aussetzern aus.", num(code as f64)),
+                    );
+                    if ui.button("Aussetzer ausblenden").clicked() {
+                        self.hide_dropouts(valid);
                     }
-                    if ui.button("Wie Heatmap").on_hover_text("Übernimmt den in der Heatmap gezoomten Bereich").clicked() {
-                        let v = self.view;
-                        let r = Rect {
-                            x0: v.x0.max(0.0).floor(),
-                            x1: v.x1.min(full.x1).ceil(),
-                            y0: v.y0.max(0.0).floor(),
-                            y1: v.y1.min(full.y1).ceil(),
-                        };
-                        if r.x1 - r.x0 >= 2.0 && r.y1 - r.y0 >= 2.0 {
-                            self.region = r;
-                        }
-                    }
-                });
-                ui.add_enabled(!self.true_scale, egui::Slider::new(&mut self.height, 0.02..=1.5).custom_parser(super::parse_num).custom_formatter(super::fmt_num).text("Überhöhung"));
-                ui.checkbox(&mut self.true_scale, "Maßstäblich")
-                    .on_hover_text("X, Y und Z im selben Maßstab. Dafür müssen Abstand X und Y in der Einheit der Z-Werte angegeben sein.");
-                ui.checkbox(&mut self.shade, "Schattierung");
+                }
+                if self.use_valid {
+                    ui.horizontal(|ui| {
+                        ui.label("von");
+                        ui.add(super::num(&mut self.valid.0).speed(0.1).update_while_editing(false));
+                        ui.label("bis");
+                        ui.add(super::num(&mut self.valid.1).speed(0.1).update_while_editing(false));
+                    });
+                }
+            });
+
+            super::section(ui, "auswertung", "Auswertung", false, |ui| {
+                ui.label("Zusammengefasste Werte zeigen");
                 ui.horizontal(|ui| {
-                    ui.label("Netz");
-                    for (q, n) in [(400, "schnell"), (700, "mittel"), (1400, "fein")] {
-                        ui.selectable_value(&mut self.quality, q, n);
+                    for (a, n) in [(Agg::Mean, "Mittel"), (Agg::Min, "Minimum"), (Agg::Max, "Maximum")] {
+                        ui.selectable_value(&mut self.agg, a, n)
+                            .on_hover_text("Gilt, wenn mehrere Messwerte auf einen Bildpunkt fallen. Min/Max machen einzelne Spitzen sichtbar.");
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    let d = Camera::default();
-                    for (n, yaw, pitch) in [("Schräg", d.yaw, d.pitch), ("Oben", 0.0, 1.57), ("Vorne", 0.0, 0.0), ("Seite", 1.5708, 0.0)] {
-                        if ui.button(n).clicked() {
-                            self.camera = Camera { yaw, pitch, ..d };
+                ui.label("Nullabgleich");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.level, Level::None, "Aus");
+                    ui.selectable_value(&mut self.level, Level::Mean, "Mittelwert");
+                    ui.selectable_value(&mut self.level, Level::Plane, "Ebene").on_hover_text("Entfernt Schieflage durch eine Ausgleichsebene");
+                });
+            });
+            super::section(ui, "farben", "Farben", true, |ui| {
+                egui::ComboBox::from_label("Farbskala").selected_text(self.map.name()).show_ui(ui, |ui| {
+                    for (m, n) in Map::ALL {
+                        ui.selectable_value(&mut self.map, m, n);
+                    }
+                });
+                ui.checkbox(&mut self.reverse, "Farben umkehren");
+                let lim = self.limits();
+                if ui.checkbox(&mut self.auto_range, "Farbbereich automatisch").changed() && !self.auto_range {
+                    self.range = lim;
+                }
+                if !self.auto_range {
+                    let speed = ((lim.1 - lim.0) / 300.0).max(1e-6);
+                    ui.horizontal(|ui| {
+                        ui.add(super::num(&mut self.range.0).speed(speed));
+                        ui.label("bis");
+                        ui.add(super::num(&mut self.range.1).speed(speed));
+                    });
+                }
+                let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width().min(230.0), 12.0), Sense::hover());
+                let lut = self.lut();
+                for i in 0..64 {
+                    let x = bar.min.x + bar.width() * i as f32 / 64.0;
+                    let r = egui::Rect::from_min_size(pos2(x, bar.min.y), vec2(bar.width() / 64.0 + 0.5, bar.height()));
+                    ui.painter().rect_filled(r, 0.0, lut[i * 255 / 63]);
+                }
+                ui.horizontal(|ui| {
+                    ui.set_width(bar.width());
+                    ui.label(num(lim.0 as f64));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(num(lim.1 as f64)));
+                });
+            });
+
+            if three_d {
+                super::section(ui, "ausschnitt", "Ausschnitt", false, |ui| {
+                    let full = self.overview.as_ref().map_or(self.region, |o| o.full());
+                    let axes = self.overview.as_ref().map(|o| self.axes(&o.layout));
+                    let r = &mut self.region;
+                    grid("ausschnitt").show(ui, |ui| {
+                        let parts = [(&mut r.x0, &mut r.x1, full.x1), (&mut r.y0, &mut r.y1, full.y1)];
+                        for (k, (a, b, max)) in parts.into_iter().enumerate() {
+                            let Some(ax) = axes.as_ref().map(|a| &a[k]) else { continue };
+                            ui.label(["X", "Y"][k]).on_hover_text(&ax.name);
+                            // Nummern zählen in ganzen Schritten, Spaltenwerte in ihrer eigenen Einheit.
+                            let own = ax.index.is_none();
+                            let show = |u: f64| if own { ax.value(u) } else { u };
+                            let min = (max * 0.001).max(if own { 1e-6 } else { 2.0 }).min(max);
+                            let speed = (show(max) - show(0.0)) / 1000.0;
+                            let (a_max, b_min) = ((*b - min).max(0.0), (*a + min).min(max));
+                            for (lo, v, hi) in [(0.0, &mut *a, a_max), (b_min, &mut *b, max)] {
+                                let mut t = show(*v);
+                                let mut d = super::num(&mut t).range(show(lo)..=show(hi)).speed(speed).max_decimals(if own { 4 } else { 0 });
+                                if ax.kind.is_time() {
+                                    d = d.custom_formatter(move |v, _| super::fmt_time(v, 1.0)).custom_parser(move |t| {
+                                        let t = crate::core::parse::parse_time(t.as_bytes())?;
+                                        // Nur eine Uhrzeit getippt: Tag des Anfangs beibehalten
+                                        Some(if t < 86400.0 { (show(0.0) / 86400.0).floor() * 86400.0 + t } else { t })
+                                    });
+                                }
+                                if ui.add(d).changed() {
+                                    *v = if own { ax.unit(t) } else { t }.clamp(lo, hi.max(lo));
+                                }
+                            }
+                            ui.end_row();
                         }
-                    }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Alles").clicked() {
+                            self.region = full;
+                        }
+                        if ui.button("Wie Heatmap").on_hover_text("Übernimmt den in der Heatmap gezoomten Bereich").clicked() {
+                            let v = self.view;
+                            let r = Rect {
+                                x0: v.x0.max(0.0).floor(),
+                                x1: v.x1.min(full.x1).ceil(),
+                                y0: v.y0.max(0.0).floor(),
+                                y1: v.y1.min(full.y1).ceil(),
+                            };
+                            if r.x1 - r.x0 >= 2.0 && r.y1 - r.y0 >= 2.0 {
+                                self.region = r;
+                            }
+                        }
+                    });
                 });
-                ui.label(RichText::new("Links ziehen: drehen. Rechts ziehen: verschieben. Mausrad: zoomen.").weak());
+                super::section(ui, "ansicht3d", "Ansicht", true, |ui| {
+                    ui.add_enabled(
+                        !self.true_scale,
+                        egui::Slider::new(&mut self.height, 0.02..=1.5)
+                            .custom_parser(super::parse_num)
+                            .custom_formatter(super::fmt_num)
+                            .text("Überhöhung"),
+                    );
+                    ui.checkbox(&mut self.true_scale, "Maßstäblich")
+                        .on_hover_text("X, Y und Z im selben Maßstab. Dafür müssen Abstand X und Y in der Einheit der Z-Werte angegeben sein.");
+                    ui.checkbox(&mut self.shade, "Schattierung");
+                    ui.horizontal(|ui| {
+                        ui.label("Netz");
+                        for (q, n) in [(400, "schnell"), (700, "mittel"), (1400, "fein")] {
+                            ui.selectable_value(&mut self.quality, q, n);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let d = Camera::default();
+                        for (n, yaw, pitch) in [("Schräg", d.yaw, d.pitch), ("Oben", 0.0, 1.57), ("Vorne", 0.0, 0.0), ("Seite", 1.5708, 0.0)] {
+                            if ui.button(n).clicked() {
+                                self.camera = Camera { yaw, pitch, ..d };
+                            }
+                        }
+                    });
+                    ui.label(RichText::new("Links ziehen: drehen. Mittlere oder rechte Taste: verschieben. Mausrad: zoomen.").weak());
+                });
             } else {
                 ui.checkbox(&mut self.equal, "X und Y gleicher Maßstab");
                 if ui.button("Alles zeigen").clicked() {
                     self.reset_view = true;
                 }
-                ui.label(RichText::new("Ziehen: verschieben. Mausrad: zoomen. Klick: Profil- und Längsschnitt an dieser Stelle.").weak());
+                ui.label(
+                    RichText::new(
+                        "Links oder mit der mittleren Taste ziehen: verschieben. Mausrad: zoomen. Klick: Profil- und Längsschnitt an dieser Stelle.",
+                    )
+                    .weak(),
+                );
             }
             if let (true, Some(o)) = (self.complete, &self.overview) {
                 if o.fy > 1.0 && !matches!(o.layout.form, Form::Cloud(_)) {
@@ -727,6 +822,7 @@ impl Surface {
         let cursor = self.cursor;
         let ink = ui.visuals().strong_text_color();
         let out = plot.show(ui, |p| {
+            super::middle_pan(p);
             if reset {
                 p.set_plot_bounds(PlotBounds::from_min_max([ax.value(0.0), ay.value(0.0)], [ax.value(full.x1), ay.value(full.y1)]));
             }
@@ -756,7 +852,8 @@ impl Surface {
             if r.x1 > r.x0 && r.y1 > r.y0 {
                 let part = |a: f64, b: f64, n: usize| ((a / b * n as f64).ceil() as usize).clamp(1, 4096);
                 let want = self.want(r, part(r.x1 - r.x0, view.x1 - view.x0, w), part(r.y1 - r.y0, view.y1 - view.y0, h));
-                self.heat.request(ui.ctx(), want, &o, &doc.view, self.plane);
+                let data = self.data(doc);
+                self.heat.request(ui.ctx(), want, &o, &data, self.plane);
             }
         }
         let pointer = out.response.hover_pos().map(|p| t.value_from_position(p));
@@ -881,9 +978,10 @@ impl Surface {
         };
         // Ein einzelnes Profil kommt unverdichtet aus der Datei.
         let profile = |at: f64| -> Option<Vec<[f64; 2]>> {
-            let r = doc.view.fmt.data_start + l.file_row(at)?;
+            let data = self.data(doc);
+            let r = data.fmt.data_start + l.file_row(at)?;
             let mut z = vec![f32::NAN; o.spec.cols.len()];
-            doc.view.for_rows(r..r + 1, |r, src, line| doc.view.row_f32(r, src, line, o.spec.cols.clone(), &mut z));
+            data.for_rows(r..r + 1, |r, src, line| data.row_f32(r, src, line, o.spec.cols.clone(), &mut z));
             let k = if l.flipped() { 1 } else { 0 };
             let ok = |v: f32| v >= o.spec.valid.0 && v <= o.spec.valid.1;
             let point = |i: usize, v: f32| {
@@ -893,11 +991,7 @@ impl Surface {
             };
             Some(z.iter().enumerate().filter(|(_, v)| ok(**v)).map(|(i, v)| point(i, *v)).collect())
         };
-        if l.flipped() {
-            (sampled(0), profile(x).unwrap_or_else(|| sampled(1)))
-        } else {
-            (profile(y).unwrap_or_else(|| sampled(0)), sampled(1))
-        }
+        if l.flipped() { (sampled(0), profile(x).unwrap_or_else(|| sampled(1))) } else { (profile(y).unwrap_or_else(|| sampled(0)), sampled(1)) }
     }
 
     fn hide_dropouts(&mut self, valid: (f32, f32)) {
@@ -933,7 +1027,8 @@ impl Surface {
         let r = self.region;
         let fit = |span: f64| (span as usize).clamp(2, side);
         let want = self.want(r, fit(r.x1 - r.x0), fit(r.y1 - r.y0));
-        self.solid.request(ui.ctx(), want, &o, &doc.view, self.plane);
+        let data = self.data(doc);
+        self.solid.request(ui.ctx(), want, &o, &data, self.plane);
         if self.solid.version != self.mesh_version {
             if let Some(r) = &self.solid.raster {
                 renderer.set_data(r);
@@ -1048,6 +1143,12 @@ impl Surface {
             painter.text(rect.right_top() + vec2(-8.0, 8.0), Align2::RIGHT_TOP, "Vorschau aus Stichproben", font, ui.visuals().warn_fg_color);
         }
     }
+}
+
+/// Markierung als Bereichsangabe; eine einzelne Zeile legt nur die Spalten fest.
+pub fn range_text(rows: &Range<u64>, cols: &Range<usize>) -> String {
+    let (a, z) = (letters(cols.start), letters(cols.end.max(1) - 1));
+    if rows.end - rows.start > 1 { format!("{a}{}:{z}{}", rows.start + 1, rows.end) } else { format!("{a}:{z}") }
 }
 
 fn waiting(ui: &mut Ui, doc: &Document) {

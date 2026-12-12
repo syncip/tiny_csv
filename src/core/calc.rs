@@ -49,6 +49,25 @@ pub fn letters(mut c: usize) -> String {
     String::from_utf8(s).unwrap()
 }
 
+/// Zellbereich wie `A22:Z500`, `A:Z` oder `C`: Spalten sowie erste und letzte Zeile (ab 1), falls angegeben.
+pub fn parse_range(text: &str) -> Option<(Range<usize>, Option<u64>, Option<u64>)> {
+    let t = text.trim().to_uppercase().replace("BIS", ":").replace(['-', '–', ';'], ":");
+    let one = |t: &str| -> Option<(usize, Option<u64>)> {
+        let t = t.trim().replace('$', "");
+        let n = t.bytes().take_while(u8::is_ascii_uppercase).count();
+        let col = t[..n].bytes().fold(0, |c, b| c * 26 + (b - b'A') as usize + 1);
+        let row = if n == t.len() { None } else { Some(t[n..].trim().parse().ok().filter(|r| *r > 0)?) };
+        (1..=4).contains(&n).then_some((col - 1, row))
+    };
+    let (a, b) = t.split_once(':').unwrap_or((&t, &t));
+    let (a, b) = (one(a)?, one(b)?);
+    let rows = match (a.1, b.1) {
+        (Some(x), Some(y)) => (Some(x.min(y)), Some(x.max(y))),
+        r => r,
+    };
+    Some((a.0.min(b.0)..a.0.max(b.0) + 1, rows.0, rows.1))
+}
+
 /// Eindeutige Spaltennamen: doppelte erhalten „ #2“, „ #3“ …
 pub struct Names {
     pub keys: Vec<String>,
@@ -931,4 +950,20 @@ pub fn run(mut v: View, p: &Progress) -> Option<Results> {
 /// Zahl aus einer einzelnen Zelle, in Metadatenzeilen unabhängig vom Spaltentyp.
 pub fn loose_value(text: &[u8], dec: u8) -> f64 {
     parse_num(text, dec).or_else(|| parse_time(text)).unwrap_or(f64::NAN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zellbereiche() {
+        assert_eq!(parse_range("A22:Z500"), Some((0..26, Some(22), Some(500))));
+        assert_eq!(parse_range("am bis v"), Some((21..39, None, None)));
+        assert_eq!(parse_range("B3 - AA"), Some((1..27, Some(3), None)));
+        assert_eq!(parse_range("$C$5"), Some((2..3, Some(5), Some(5))));
+        for t in ["", "12", "A0", "A:", "A1x", "Kraft"] {
+            assert_eq!(parse_range(t), None, "{t}");
+        }
+    }
 }

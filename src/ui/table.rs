@@ -4,9 +4,7 @@ use crate::core::calc::{Target, letters};
 use crate::core::detect::Kind;
 use crate::core::doc::Document;
 use crate::core::view::ColSrc;
-use eframe::egui::{
-    self, Align2, Color32, CursorIcon, Event, FontId, Id, Key, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2,
-};
+use eframe::egui::{self, Align2, Color32, CursorIcon, Event, FontId, Id, Key, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -20,6 +18,8 @@ const MAX_CELLS: u64 = 2_000_000;
 pub type Cell = (u64, usize);
 
 pub enum Action {
+    /// Bereich als Heatmap zeigen
+    Heatmap(Range<u64>, Range<usize>),
     PlotY(Range<usize>),
     PlotX(ColSrc),
     Formula(usize),
@@ -119,9 +119,7 @@ impl TableState {
         }
         let clipped = rows.start + lines.len() as u64 > nr || lines.iter().any(|l| cols.start + l.len() > nc);
         let (r0, c0) = (rows.start, cols.start);
-        let cells = lines.into_iter().enumerate().flat_map(|(i, l)| {
-            l.into_iter().enumerate().map(move |(j, t)| (r0 + i as u64, c0 + j, t))
-        });
+        let cells = lines.into_iter().enumerate().flat_map(|(i, l)| l.into_iter().enumerate().map(move |(j, t)| (r0 + i as u64, c0 + j, t)));
         doc.set_cells(cells.filter(|c| c.0 < nr && c.1 < nc));
         clipped.then(|| "Eingefügte Daten ragten über die Tabelle hinaus und wurden abgeschnitten.".into())
     }
@@ -504,15 +502,15 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
     // ---- Zelleneditor --------------------------------------------------------------
     if let Some(mut e) = st.edit.take() {
         let rect = cell_rect(e.cell.0, e.cell.1);
-        let rect = Rect::from_min_size(rect.min, vec2(rect.width().max(if e.text.starts_with('=') { 340.0 } else { 160.0 }), ROW_H)).intersect(body);
-        let te = egui::TextEdit::singleline(&mut e.text).id(id.with("edit")).font(font).margin(vec2(5.0, 2.0));
-        let r = ui.put(rect, te);
+        let rect = Rect::from_min_size(rect.min, vec2(rect.width().max(if e.text.starts_with('=') { 460.0 } else { 160.0 }), ROW_H)).intersect(body);
+        let edit_id = id.with("edit");
+        let r = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                super::complete::formula_edit(ui, edit_id, &mut e.text, rect.width(), doc, false)
+            })
+            .inner;
         if e.fresh {
-            r.request_focus();
-            let mut s = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
-            let end = egui::text::CCursor::new(e.text.chars().count());
-            s.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
-            s.store(ui.ctx(), r.id);
+            super::complete::focus_end(ui.ctx(), r.id, &e.text);
             e.fresh = false;
         }
         let (enter, tab, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Tab), i.key_pressed(Key::Escape)));
@@ -544,10 +542,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
     // ---- Tastatur ------------------------------------------------------------------
     if resp.has_focus() {
         ui.memory_mut(|m| {
-            m.set_focus_lock_filter(
-                resp.id,
-                egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false },
-            )
+            m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false })
         });
         keyboard(ui, doc, st, page as u64, &mut actions);
     }
@@ -635,6 +630,9 @@ fn menu(ui: &mut Ui, doc: &mut Document, st: &mut TableState, actions: &mut Vec<
     let plural = |n: u64, one: &str, many: &str| if n == 1 { one.to_owned() } else { format!("{n} {many}") };
     if ui.button(format!("{} zeichnen", plural(nc as u64, "Spalte", "Spalten"))).clicked() {
         actions.push(Action::PlotY(cols.clone()));
+    }
+    if nc > 1 && ui.button("Als Heatmap zeigen").clicked() {
+        actions.push(Action::Heatmap(rows.clone(), cols.clone()));
     }
     if nc == 1 && ui.button("Als X-Achse verwenden").clicked() {
         actions.push(Action::PlotX(doc.view.col_src(cols.start)));

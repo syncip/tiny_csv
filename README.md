@@ -16,9 +16,10 @@ On company computers a policy may block the program. The user interface is in Ge
 
 ![Heatmap of a scanner file with Y taken from the encoder](docs/heatmap.png)
 ![The same data in 3D](docs/3d.png)
-![Two test runs with the same header, one switch for both](docs/diagramm.png)
+![Two test runs with the same header, selected together](docs/diagramm.png)
 ![Table with a calculated column and summary rows](docs/tabelle.png)
-![Import settings with preview](docs/einlesen.png)
+![Column names are suggested while typing a formula, which can be added to several files](docs/formel.png)
+![Import settings with preview and a custom time format](docs/einlesen.png)
 
 *All images show synthetic data.*
 
@@ -27,8 +28,9 @@ On company computers a policy may block the program. The user interface is in Ge
 **Reading files.** Delimiter, decimal point or comma, encoding (UTF-8, ANSI, UTF-16), metadata, header row, unit row and
 the first data row are detected, even if a parameter block sits between the header and the data.
 Everything can be corrected under "Einlesen": click the header row and the first data row in the preview, choose a
-custom delimiter, or define your own date and time format (`JJJJ_MM_TT`, `hh_mm_ss`, `TT.MM.JJJJ hh:mm:ss.fff`, …).
-The settings can be applied to all open files with the same header and remembered for future files.
+custom delimiter, or build your own date and time format from parts (`JJJJ_MM_TT`, `hh_mm_ss`, `TT.MM.JJJJ hh:mm:ss.fff`, …)
+with the result shown next to a value from the file. The settings can be applied to any of the open files and remembered
+for future files.
 
 **Table.** Edit cells and headers, insert or delete rows and columns, find and replace, undo. This also works for files
 larger than memory. Unchanged rows are saved byte for byte.
@@ -36,14 +38,14 @@ larger than memory. Unchanged rows are saved byte for byte.
 **Formulas.** A cell that starts with `=` is calculated: `=MITTELWERT(B22:B100)`, `=MAX([Kraft])`. Click or drag cells to
 insert references, Ctrl+D fills down. Calculated columns such as `([Kraft] - B3) * 9,81` follow every change, and summary rows
 (sum, mean, minimum, maximum, standard deviation, …) are added above the data with one click.
-CSV cannot store formulas, so the saved file contains their results.
+Column names and functions are suggested while typing, and any part of a long name is enough to find it.
+A calculated or filtered column can be added to several open files at once. CSV cannot store formulas, so the saved file contains their results.
 
 **Charts.** Line, scatter, bar, histogram and frequency spectrum. Zoom with the mouse wheel (Ctrl: X only, Shift: Y only),
-by dragging a rectangle or with the buttons. Show everything in one chart, or split it by unit or by column with a shared X axis.
+by dragging a rectangle or with the buttons, and pan with the middle mouse button at any time. Show everything in one chart, or split it by unit or by column with a shared X axis.
 
-**Several files at once.** One switch decides whether column selection, X axis and preprocessing apply to the current file or to
-all open files with the same header. Matching files opened later join automatically, and single curves can be detached.
-Columns are matched by name.
+**Several files at once.** Tick which of the open files belong together, or take all with the same header in one click.
+Column selection, X axis and preprocessing then apply to all ticked files. Columns are matched by name.
 
 **Free choice of axes.** In every chart an axis can be the row number, any column, or two columns for date and time
 that are combined into one timestamp.
@@ -57,6 +59,7 @@ The original values stay unchanged; the result can be added as a new column.
 
 **Heatmap and 3D.** For line scanners with one row per profile, including extra columns such as
 `Datum;Uhrzeit;Counter;Y;P0;…;P2048`: Z columns and Y are detected and uneven feed is corrected.
+The Z range can also be given like in a spreadsheet (`V22:AM500`) or taken from the selection in the table.
 X and Y can each be taken from a column; point lists (`X;Y;Z`) work as well. Zooming in loads the original values.
 Dropouts such as −999 are detected and can be hidden. Plane levelling and profile sections are included.
 
@@ -84,7 +87,7 @@ cargo test --release
 cargo run --release --example testdaten -- testdaten 20000
 ```
 
-To publish a new version, raise `version` in `Cargo.toml`, commit, and push a matching tag (`v0.2.0`).
+To publish a new version, raise `version` in `Cargo.toml`, commit, and push a matching tag (`v0.3.0`).
 GitHub Actions then builds all three variants, and installed copies offer the update.
 
 ## License

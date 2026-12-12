@@ -1,6 +1,7 @@
 pub mod app;
 mod chart;
 mod colors;
+mod complete;
 mod gpu;
 mod import;
 mod surface;
@@ -117,4 +118,66 @@ fn axis_picker(ui: &mut Ui, id: &str, v: &View, axis: &mut Axis, row: &str) -> b
 /// Beschriftung eines Achsenwerts.
 fn fmt_axis(v: f64, step: f64, kind: Kind, plain: fn(f64) -> String) -> String {
     if kind.is_time() { fmt_time(v, step) } else { plain(v) }
+}
+
+/// Aufklappbarer Abschnitt einer Seitenleiste.
+fn section<R>(ui: &mut Ui, id: &str, title: impl Into<String>, open: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let head = egui::CollapsingHeader::new(egui::RichText::new(title).strong()).id_salt(id).default_open(open);
+    let r = head.show_unindented(ui, add).body_returned;
+    ui.add_space(2.0);
+    r
+}
+
+/// Menü, das beim Anklicken eines Eintrags offen bleibt.
+fn sticky_menu(ui: &mut Ui, title: impl Into<String>, add: impl FnOnce(&mut Ui)) -> egui::Response {
+    use egui::containers::menu::{MenuButton, MenuConfig};
+    let keep = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    MenuButton::new(format!("{} ⏷", title.into())).config(keep).ui(ui, add).0
+}
+
+/// Ziehen mit der mittleren Maustaste verschiebt die Ansicht, egal was die linke gerade tut.
+fn middle_pan(p: &mut egui_plot::PlotUi<'_>) {
+    if p.response().dragged_by(egui::PointerButton::Middle) {
+        let (d, v, mut b) = (p.response().drag_delta(), p.transform().dvalue_dpos(), p.plot_bounds());
+        b.translate((-d.x as f64 * v[0], -d.y as f64 * v[1]));
+        p.set_plot_bounds(b);
+        p.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+}
+
+/// Eintrag der Dateiauswahl in Fenstern.
+struct FileItem {
+    id: u64,
+    name: String,
+    /// Gleicher Kopf wie die Ausgangsdatei
+    same: bool,
+}
+
+/// Dateien ankreuzen, für die ein Vorgang gilt. Die Ausgangsdatei `own` gehört immer dazu.
+fn pick_files(ui: &mut Ui, title: &str, files: &[FileItem], own: u64, on: &mut std::collections::HashSet<u64>) {
+    on.insert(own);
+    on.retain(|id| files.iter().any(|f| f.id == *id));
+    if files.len() < 2 {
+        return;
+    }
+    section(ui, title, format!("{title} ({} von {} Dateien)", on.len(), files.len()), true, |ui| {
+        ui.horizontal(|ui| {
+            let same: Vec<u64> = files.iter().filter(|f| f.same).map(|f| f.id).collect();
+            if same.len() > 1 && ui.button(format!("Alle mit gleichem Kopf ({})", same.len())).clicked() {
+                on.extend(same);
+            }
+            if ui.button("Nur diese").clicked() {
+                on.retain(|id| *id == own);
+            }
+        });
+        egui::ScrollArea::vertical().id_salt(title).max_height(120.0).show(ui, |ui| {
+            for f in files {
+                let mut v = on.contains(&f.id);
+                let label = if f.same { f.name.clone() } else { format!("{}  (anderer Kopf)", f.name) };
+                if ui.add_enabled(f.id != own, egui::Checkbox::new(&mut v, label)).changed() {
+                    if v { on.insert(f.id) } else { on.remove(&f.id) };
+                }
+            }
+        });
+    });
 }

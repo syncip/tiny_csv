@@ -224,7 +224,7 @@ fn heatmap_mit_achsen_aus_spalten() {
     let settle = |b: &mut Bench, s: &mut Surface| {
         for _ in 0..40 {
             b.frame(vec![], Modifiers::NONE, &mut |ui| {
-                egui::Panel::right("r").show(ui, |ui| s.side_panel(ui, &d, true));
+                egui::Panel::right("r").show(ui, |ui| s.side_panel(ui, &d, true, (0..1, 0..1)));
                 s.heatmap(ui, &d, 1_000_000);
             });
             std::thread::sleep(Duration::from_millis(3));
@@ -283,7 +283,12 @@ fn zwei_dateien_liegen_aufeinander() {
     let mut b = Bench::new();
     let mut c = Chart::default();
     let two = [&d1, &d2];
-    // Ein Haken genügt für beide Dateien.
+    // Ohne Haken bleibt jede Datei für sich, angehakt genügt ein Klick für beide.
+    c.toggle(&two, d1.id, 2);
+    assert_eq!((c.series.len(), c.targets(d1.id)), (1, vec![d1.id]));
+    c.toggle(&two, d1.id, 2);
+    c.update(&two);
+    c.join(&two, d1.id, d2.id);
     assert!(c.toggle(&two, d1.id, 3).is_empty());
     settle_all(&mut b, &mut c, &two);
     assert_eq!(c.series.len(), 2);
@@ -296,22 +301,24 @@ fn zwei_dateien_liegen_aufeinander() {
     }
     let v = c.shown_bounds();
     assert!(v[0] > -10.0 && v[1] < 270.0 && v[3] < 220.0, "{v:?}");
-    // Eine später geöffnete Datei übernimmt Spalte, X-Achse und Vorverarbeitung.
+    // Eine dazugeholte Datei übernimmt Spalte, X-Achse und Vorverarbeitung, vorher bleibt sie unberührt.
     let steps = vec![crate::dsp::Step::MovingAvg(5)];
     c.set_steps(0, steps.clone());
     let three = [&d1, &d2, &d3];
     settle_all(&mut b, &mut c, &three);
+    assert_eq!(c.series.len(), 2);
+    c.join(&three, d1.id, d3.id);
     assert_eq!(c.series.len(), 3);
     assert!(c.series.iter().all(|s| s.steps == steps));
     assert_eq!(c.default_x[&d3.id], Axis::Row);
-    // „Nur diese Datei“ lässt die anderen in Ruhe, auch nach dem Zurückschalten.
-    c.set_all(&three, d1.id, false);
+    // Ohne Haken ändert sich nur die eine Datei; beim Anhaken gleicht sie sich wieder an.
+    c.leave(d2.id);
     c.set_steps(0, vec![]);
-    assert_eq!(c.series[1].steps, steps);
-    c.set_all(&three, d1.id, true);
-    c.set_steps(1, vec![crate::dsp::Step::Abs]);
-    assert_eq!((c.series[0].steps.len(), c.series[2].steps.len()), (0, 1));
-    assert_eq!(c.series[2].steps, c.series[1].steps);
+    let steps_of = |c: &Chart, d: &Document| c.series.iter().find(|s| s.doc == d.id).unwrap().steps.clone();
+    assert_eq!((steps_of(&c, &d2), steps_of(&c, &d3).len()), (steps, 0));
+    c.join(&three, d3.id, d2.id);
+    assert!(steps_of(&c, &d2).is_empty());
+    assert_eq!(c.targets(d1.id).len(), 3);
     c.toggle(&three, d1.id, 3);
     assert!(c.series.is_empty());
 }
@@ -348,6 +355,8 @@ fn einrasten_an_knicken() {
     let docs = [&d1, &d2];
     let mut b = Bench::new();
     let mut c = Chart::default();
+    c.update(&docs);
+    c.join(&docs, d1.id, d2.id);
     c.toggle(&docs, d1.id, 3);
     c.set_x(&docs, d1.id, Axis::Row);
     settle_all(&mut b, &mut c, &docs);
@@ -405,11 +414,12 @@ fn einlesemenue_und_gemerkte_einstellungen() {
     let ((_a, d1), (_b, mut d2)) = (doc(&text(40)), doc(&text(70)));
     assert_eq!(signature(&d1), signature(&d2));
     let mut b = Bench::new();
-    let mut m = Import::new(&d1, Some(0), true);
+    let mut m = Import::new(&d1, Some(0), &[d1.id], true);
     let mut got = None;
+    let files = [&d1, &d2].map(|d| super::FileItem { id: d.id, name: d.name.clone(), same: true });
     // Das Fenster zeichnet ohne Fehler und wendet ohne Klick nichts an.
     for _ in 0..3 {
-        b.frame(vec![], Modifiers::NONE, &mut |ui| got = m.ui(ui, &d1, &[d1.id, d2.id]));
+        b.frame(vec![], Modifiers::NONE, &mut |ui| got = m.ui(ui, &d1, &files));
     }
     assert!(got.is_none());
     let mut r = m.read_as(&d1);
@@ -422,4 +432,105 @@ fn einlesemenue_und_gemerkte_einstellungen() {
     d2.set_types(r.types.into_iter().map(|(_, t)| (d1.view.col_src(0), Some(t))));
     let v = d2.view.cell_values(d2.view.fmt.data_start..d2.view.fmt.data_start + 2, 0..1);
     assert_eq!(v[1] - v[0], 60.0);
+}
+
+#[test]
+fn mittlere_maustaste_verschiebt_die_ansicht() {
+    let (_t, d) = doc(&kurve());
+    let mut b = Bench::new();
+    let mut c = Chart::default();
+    c.toggle(&[&d], d.id, 1);
+    settle(&mut b, &mut c, &d);
+    let v = c.shown_bounds();
+    // Mit Umschalttaste ist „Kurven verschieben“ aktiv; die mittlere Taste bewegt trotzdem nur die Ansicht.
+    let m = Modifiers::SHIFT;
+    let mut ui = |ui: &mut Ui| c.show(ui, &[&d], false);
+    let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Middle, pressed, modifiers: m };
+    let (p, q) = (pos2(400.0, 300.0), pos2(500.0, 360.0));
+    b.frame(vec![Event::PointerMoved(p)], m, &mut ui);
+    b.frame(vec![press(p, true)], m, &mut ui);
+    b.frame(vec![Event::PointerMoved(q)], m, &mut ui);
+    b.frame(vec![press(q, false)], m, &mut ui);
+    b.frame(vec![], m, &mut ui);
+    let w = c.shown_bounds();
+    assert!(w[0] < v[0] - 50.0 && w[3] > v[3] + 50.0, "{v:?} {w:?}");
+    assert!(((w[1] - w[0]) - (v[1] - v[0])).abs() < 1e-6);
+    assert_eq!((c.series[0].dx, c.series[0].dy), (0.0, 0.0));
+}
+
+#[test]
+fn heatmap_bereich_wie_in_excel() {
+    let mut s = String::from("Zeit;a;b;c;d\n");
+    (0..40).for_each(|i| s += &format!("{i};{};{};{};{}\n", i, i * 2, i * 3, 1000));
+    let (_t, d) = doc(&s);
+    let mut b = Bench::new();
+    let mut h = Surface::new(&d);
+    h.set_range(&d, "B12:D21").unwrap();
+    assert_eq!((h.spec.cols.clone(), h.range(&d)), (1..4, "B12:D21".to_owned()));
+    for _ in 0..400 {
+        b.frame(vec![], Modifiers::NONE, &mut |ui| h.heatmap(ui, &d, 1 << 20));
+        if h.is_complete() && h.shown_max().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    for _ in 0..40 {
+        b.frame(vec![], Modifiers::NONE, &mut |ui| h.heatmap(ui, &d, 1 << 20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Zeile 21 trägt i = 19; Spalte d und alle späteren Zeilen gehören nicht dazu.
+    assert_eq!(h.shown_max(), Some(57.0));
+    assert_eq!(h.view_rows(), (0.0, 10.0));
+    h.set_range(&d, "A1:E").unwrap();
+    assert_eq!(h.range(&d), "A2:E41", "der Kopf zählt nicht als Messwert");
+    assert!(h.set_range(&d, "A:F").unwrap_err().contains('E') && h.set_range(&d, "A1:B1").is_err() && h.set_range(&d, "x1y").is_err());
+}
+
+#[test]
+fn spaltenname_in_der_zelle_ergaenzen() {
+    let (_t, mut d) = doc(&kurve());
+    let mut st = TableState::default();
+    let mut b = Bench::new();
+    {
+        let mut ui = |ui: &mut Ui| {
+            table::show(ui, &mut d, &mut st);
+        };
+        b.frame(vec![], Modifiers::NONE, &mut ui);
+        b.click(pos2(100.0, 110.0), &mut ui); // A4
+        b.frame(vec![Event::Text("=".into())], Modifiers::NONE, &mut ui);
+        b.frame(vec![], Modifiers::NONE, &mut ui);
+        b.frame(vec![Event::Text("MAX([kra".into())], Modifiers::NONE, &mut ui);
+        b.frame(vec![], Modifiers::NONE, &mut ui);
+        // Das erste Enter übernimmt den Vorschlag, das zweite schließt die Eingabe ab.
+        b.key(Key::Enter, Modifiers::NONE, &mut ui);
+        b.frame(vec![Event::Text(")".into())], Modifiers::NONE, &mut ui);
+        b.key(Key::Enter, Modifiers::NONE, &mut ui);
+    }
+    d.recalc();
+    assert_eq!(d.cell_formula(3, 0).map(|f| f.0), Some("=MAX([Kraft])".into()));
+    assert_eq!(d.view.cell(3, 0), "1998");
+}
+
+#[test]
+fn knopf_oeffnet_die_spaltenliste() {
+    let (_t, d) = doc(&kurve());
+    let mut b = Bench::new();
+    let id = egui::Id::unique("formel");
+    let mut text = String::from("2*");
+    let mut ui = |ui: &mut Ui| {
+        ui.set_max_width(400.0);
+        super::complete::formula_edit(ui, id, &mut text, 300.0, &d, true);
+        if ui.add_sized([100.0, 30.0], egui::Button::new("Spalte")).clicked() {
+            text.push('[');
+            super::complete::focus_end(ui.ctx(), id, &text);
+        }
+    };
+    b.frame(vec![], Modifiers::NONE, &mut ui);
+    b.click(pos2(50.0, 45.0), &mut ui);
+    b.frame(vec![], Modifiers::NONE, &mut ui);
+    b.frame(vec![Event::Text("kraft".into())], Modifiers::NONE, &mut ui);
+    b.frame(vec![], Modifiers::NONE, &mut ui);
+    b.key(Key::Enter, Modifiers::NONE, &mut ui);
+    b.frame(vec![], Modifiers::NONE, &mut ui);
+    assert_eq!(text, "2*[Kraft]");
 }
