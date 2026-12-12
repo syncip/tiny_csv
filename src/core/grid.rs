@@ -184,6 +184,27 @@ pub fn preview(v: &View, s: &GridSpec, rows: usize) -> Overview {
     Overview { nx: w, ny, fx: 1.0, fy, min: mean.clone(), max: mean.clone(), mean }
 }
 
+/// Erkennt Ersatzwerte für Aussetzer (z. B. −999): mehrfach exakt gleich und weit ab vom Rest.
+/// Liefert den Ersatzwert und einen Gültigkeitsbereich, der ihn ausschließt.
+pub fn find_dropouts(vals: &[f32]) -> Option<(f32, (f32, f32))> {
+    let mut v: Vec<f32> = vals.iter().copied().filter(|v| v.is_finite()).collect();
+    if v.len() < 100 {
+        return None;
+    }
+    v.par_sort_unstable_by(f32::total_cmp);
+    let n = v.len();
+    let (lo, hi) = (v[n / 20], v[n - 1 - n / 20]);
+    let far = (hi - lo).max(1e-6) * 5.0;
+    let (min, max) = (v[0], v[n - 1]);
+    if min < lo - far && v[2] == min {
+        Some((min, ((min + lo) / 2.0, f32::INFINITY)))
+    } else if max > hi + far && v[n - 3] == max {
+        Some((max, (f32::NEG_INFINITY, (max + hi) / 2.0)))
+    } else {
+        None
+    }
+}
+
 /// Vollständiger Durchlauf über alle Werte mit höchstens `budget` Zellen.
 pub fn build(v: &View, s: &GridSpec, budget: usize, p: &Progress) -> Option<Overview> {
     let rows = v.n_data_rows() as usize;

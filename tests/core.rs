@@ -242,6 +242,14 @@ fn raster_uebersicht_und_detail() {
     assert_eq!(t.vals[27 * 80 + 50], 500.0);
     assert_eq!(t.vals[0], f(100, 750) as f32);
 
+    let mut scan: Vec<f32> = (0..1000).map(|i| 10.0 + (i % 7) as f32).collect();
+    assert_eq!(grid::find_dropouts(&scan), None);
+    scan[5] = -900.0;
+    assert_eq!(grid::find_dropouts(&scan), None, "einzelner Ausreißer ist kein Ersatzwert");
+    (scan[50], scan[500]) = (-900.0, -900.0);
+    let (code, valid) = grid::find_dropouts(&scan).unwrap();
+    assert!(code == -900.0 && valid.0 > -900.0 && valid.0 < 10.0);
+
     let spec = GridSpec { valid: (0.0, 400.0), ..spec };
     let o = grid::build(&d.view, &spec, usize::MAX, &p).unwrap();
     let mut t = o.sample(full, 200, 1000, Agg::Mean);

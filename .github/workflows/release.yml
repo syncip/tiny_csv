@@ -1,0 +1,49 @@
+# Ein Tag wie v0.2.0 baut Installer, portable Version und einzelne exe
+# und stellt sie als GitHub-Release bereit. Daraus holt sich das Programm seine Updates.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+env:
+  VPK: 1.2.161 # passend zu „velopack“ in Cargo.lock
+  GH_TOKEN: ${{ github.token }}
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Version prüfen
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          $c = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($v -ne $c) { throw "Tag $v passt nicht zu Cargo.toml ($c)" }
+          "VERSION=$v" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.x
+      - run: dotnet tool install -g vpk --version $env:VPK
+      - name: Vorversion holen (für kleine Delta-Updates)
+        run: |
+          gh release view --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) { vpk download github --repoUrl "https://github.com/$env:GITHUB_REPOSITORY" --token $env:GH_TOKEN }
+          else { "Erste Veröffentlichung"; $global:LASTEXITCODE = 0 }
+      - name: Paketieren
+        run: |
+          New-Item -ItemType Directory paket | Out-Null
+          Copy-Item target/release/tiny_csv.exe, LICENSE paket
+          vpk pack --packId tiny_csv --packVersion $env:VERSION --packDir paket --mainExe tiny_csv.exe --packTitle tiny_csv --packAuthors syncip --icon assets/icon.ico
+      - name: Veröffentlichen
+        run: |
+          vpk upload github --repoUrl "https://github.com/$env:GITHUB_REPOSITORY" --token $env:GH_TOKEN --tag $env:GITHUB_REF_NAME --releaseName "tiny_csv $env:VERSION"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release upload $env:GITHUB_REF_NAME target/release/tiny_csv.exe --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release edit $env:GITHUB_REF_NAME --draft=false --latest --repo $env:GITHUB_REPOSITORY

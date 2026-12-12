@@ -1,0 +1,855 @@
+//! Heatmap und 3D-Ansicht einer Datei (Zeile = Profil, Spalte = Position).
+
+use super::colors::Map;
+use super::gpu::{Camera, Look, Renderer, Vec3, project};
+use crate::core::doc::Document;
+use crate::core::grid::{self, Agg, GridSpec, Overview, Raster, Rect};
+use crate::core::job::{Job, Poll};
+use crate::core::view::View;
+use eframe::egui::{
+    self, Align2, Color32, ColorImage, FontId, PointerButton, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui,
+    pos2, vec2,
+};
+use eframe::egui_wgpu::RenderState;
+use egui_plot::{Line, Plot, PlotBounds, PlotImage, PlotPoint, PlotPoints, VLine, HLine};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Level {
+    None,
+    Mean,
+    Plane,
+}
+
+#[derive(Clone, PartialEq)]
+struct Want {
+    rect: Rect,
+    w: usize,
+    h: usize,
+    agg: Agg,
+    level: Level,
+    generation: u64,
+}
+
+/// Hält das passende Raster zu einer Ansicht bereit: erst grob, dann in voller Auflösung.
+#[derive(Default)]
+struct Feed {
+    want: Option<Want>,
+    since: Option<Instant>,
+    coarse: Option<(Want, Job<Raster>)>,
+    fine: Option<Job<Option<Raster>>>,
+    fine_done: bool,
+    raster: Option<Arc<Raster>>,
+    version: u64,
+}
+
+impl Feed {
+    fn request(&mut self, ctx: &egui::Context, want: Want, o: &Arc<Overview>, v: &View, s: &GridSpec, plane: [f64; 3]) {
+        if self.want.as_ref() != Some(&want) {
+            self.want = Some(want);
+            self.since = Some(Instant::now());
+            self.fine = None;
+            self.fine_done = false;
+            // Ein laufendes Grobbild fertig werden lassen, sonst ruckelt schnelles Zoomen.
+            if self.coarse.is_none() {
+                self.start_coarse(o, plane);
+            }
+        }
+        let want = self.want.clone().unwrap();
+        if let Some((job_want, j)) = &self.coarse {
+            match j.poll() {
+                Poll::Pending => {}
+                Poll::Ready(r) => {
+                    let current = *job_want == want;
+                    self.publish(r);
+                    self.coarse = None;
+                    if !current {
+                        self.start_coarse(o, plane);
+                    }
+                }
+                Poll::Failed => self.coarse = None,
+            }
+        }
+        if let Some(j) = &self.fine {
+            match j.poll() {
+                Poll::Pending => {}
+                Poll::Ready(r) => {
+                    if let Some(r) = r {
+                        self.publish(r);
+                    }
+                    self.fine = None;
+                    self.fine_done = true;
+                }
+                Poll::Failed => {
+                    self.fine = None;
+                    self.fine_done = true;
+                }
+            }
+        }
+        let settled = self.since.is_some_and(|t| t.elapsed() > Duration::from_millis(120));
+        if self.coarse.is_none() && self.fine.is_none() && !self.fine_done && o.needs_detail(want.rect, want.w, want.h) {
+            if settled {
+                let (v, s) = (v.clone(), s.clone());
+                self.fine = Some(Job::spawn("Details laden", move |p| {
+                    let mut r = grid::detail(&v, &s, want.rect, want.w, want.h, want.agg, p)?;
+                    r.subtract(plane);
+                    Some(r)
+                }));
+            }
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+        if self.busy() {
+            ctx.request_repaint_after(Duration::from_millis(10));
+        }
+    }
+
+    fn start_coarse(&mut self, o: &Arc<Overview>, plane: [f64; 3]) {
+        let (o, w) = (o.clone(), self.want.clone().unwrap());
+        let key = w.clone();
+        let job = Job::spawn("Ansicht berechnen", move |_| {
+            let mut r = o.sample(w.rect, w.w, w.h, w.agg);
+            if plane != [0.0; 3] {
+                r.subtract(plane);
+            }
+            r
+        });
+        self.coarse = Some((key, job));
+    }
+
+    fn publish(&mut self, r: Raster) {
+        self.raster = Some(Arc::new(r));
+        self.version += 1;
+    }
+
+    fn busy(&self) -> bool {
+        self.coarse.is_some() || self.fine.is_some()
+    }
+}
+
+pub struct Surface {
+    pub spec: GridSpec,
+    use_valid: bool,
+    valid: (f32, f32),
+    agg: Agg,
+    level: Level,
+    map: Map,
+    reverse: bool,
+    auto_range: bool,
+    range: (f32, f32),
+    /// Schrittweiten in X (Spalten) und Y (Zeilen)
+    pitch: [f64; 2],
+    unit: String,
+
+    built: Option<(u64, GridSpec)>,
+    overview: Option<Arc<Overview>>,
+    complete: bool,
+    preview_job: Option<Job<Overview>>,
+    build_job: Option<Job<Option<Overview>>>,
+    generation: u64,
+    plane_for: Option<(u64, Level)>,
+    plane: [f64; 3],
+    auto: Option<(f32, f32)>,
+    /// Erkannter Ersatzwert für Aussetzer und passender Gültigkeitsbereich
+    dropouts: Option<(f32, (f32, f32))>,
+
+    heat: Feed,
+    tex: Option<TextureHandle>,
+    tex_key: Option<(u64, Map, bool, [u32; 2])>,
+    view: Rect,
+    reset_view: bool,
+    equal: bool,
+    cursor: Option<[f64; 2]>,
+
+    solid: Feed,
+    mesh_version: u64,
+    pub camera: Camera,
+    region: Rect,
+    quality: usize,
+    height: f32,
+    true_scale: bool,
+    shade: bool,
+    pub area: egui::Rect,
+}
+
+fn num(v: f64) -> String {
+    let d = if v == 0.0 { 0 } else { (4 - v.abs().log10().floor() as i32).clamp(0, 6) as usize };
+    let s = format!("{v:.d$}");
+    let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_owned() } else { s };
+    s.replace('.', ",")
+}
+
+/// Runde Teilungswerte zwischen `a` und `b`.
+fn ticks(a: f64, b: f64, n: f64) -> Vec<f64> {
+    let raw = (b - a) / n;
+    if !(raw > 0.0 && raw.is_finite()) {
+        return vec![];
+    }
+    let p = 10f64.powf(raw.log10().floor());
+    let step = [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * p).find(|s| *s >= raw * 0.999).unwrap_or(p * 10.0);
+    let first = (a / step).ceil() as i64;
+    (first..).map(|i| i as f64 * step).take_while(|v| *v <= b + step * 1e-6).take(30).collect()
+}
+
+impl Surface {
+    pub fn new(doc: &Document) -> Self {
+        // Nicht numerische Randspalten (Zeitstempel, Zähler) gehören nicht zum Profil.
+        let n = doc.view.n_cols();
+        let numeric = |c: usize| doc.view.kind(c) == crate::core::detect::Kind::Number;
+        let first = (0..n.min(50)).find(|&c| numeric(c)).unwrap_or(0);
+        let last = (n.saturating_sub(50)..n).rev().find(|&c| numeric(c)).map_or(n, |c| c + 1);
+        let empty = Rect { x0: 0.0, x1: 1.0, y0: 0.0, y1: 1.0 };
+        Self {
+            spec: GridSpec { cols: first..last.max(first + 1).min(n.max(1)), valid: (f32::NEG_INFINITY, f32::INFINITY) },
+            use_valid: false,
+            valid: (-1000.0, 1000.0),
+            agg: Agg::Mean,
+            level: Level::None,
+            map: Map::Viridis,
+            reverse: false,
+            auto_range: true,
+            range: (0.0, 1.0),
+            pitch: [1.0, 1.0],
+            unit: String::new(),
+            built: None,
+            overview: None,
+            complete: false,
+            preview_job: None,
+            build_job: None,
+            generation: 0,
+            plane_for: None,
+            plane: [0.0; 3],
+            auto: None,
+            dropouts: None,
+            heat: Feed::default(),
+            tex: None,
+            tex_key: None,
+            view: empty,
+            reset_view: true,
+            equal: false,
+            cursor: None,
+            solid: Feed::default(),
+            mesh_version: 0,
+            camera: Camera::default(),
+            region: empty,
+            quality: 700,
+            height: 0.12,
+            true_scale: false,
+            shade: true,
+            area: egui::Rect::NOTHING,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+    #[cfg(test)]
+    pub fn shown_max(&self) -> Option<f32> {
+        self.heat.raster.as_ref()?.range().map(|r| r.1)
+    }
+    #[cfg(test)]
+    pub fn view_rows(&self) -> (f64, f64) {
+        (self.view.y0, self.view.y1)
+    }
+
+    pub fn progress(&self) -> Option<(&str, f32)> {
+        self.build_job.as_ref().map(|j| ("Alle Werte einlesen", j.progress.fraction()))
+    }
+
+    /// Baut die Übersicht auf, sobald sich Datei oder Auswahl geändert haben.
+    fn update(&mut self, ctx: &egui::Context, doc: &Document, budget: usize) {
+        if !doc.ready() || doc.view.n_data_rows() == 0 {
+            return;
+        }
+        self.spec.cols.end = self.spec.cols.end.min(doc.view.n_cols());
+        self.spec.cols.start = self.spec.cols.start.min(self.spec.cols.end.saturating_sub(1));
+        self.spec.valid = if self.use_valid { self.valid } else { (f32::NEG_INFINITY, f32::INFINITY) };
+        let key = (doc.revision, self.spec.clone());
+        if self.built.as_ref() != Some(&key) {
+            let full = Rect { x0: 0.0, x1: self.spec.cols.len() as f64, y0: 0.0, y1: doc.view.n_data_rows() as f64 };
+            let resized = self.built.is_none() || self.region.x1 > full.x1 || self.region.y1 > full.y1 || {
+                self.built.as_ref().is_some_and(|b| b.1.cols != key.1.cols)
+            };
+            if resized {
+                self.region = full;
+                self.view = full;
+                self.reset_view = true;
+                self.cursor = None;
+            }
+            self.built = Some(key);
+            self.complete = false;
+            let (v, s) = (doc.view.clone(), self.spec.clone());
+            self.preview_job = Some(Job::spawn("Vorschau", move |_| grid::preview(&v, &s, 1024)));
+            let (v, s) = (doc.view.clone(), self.spec.clone());
+            self.build_job = Some(Job::spawn("Alle Werte einlesen", move |p| grid::build(&v, &s, budget, p)));
+        }
+        if let Some(Poll::Ready(o)) = self.preview_job.as_ref().map(Job::poll) {
+            self.preview_job = None;
+            if !self.use_valid {
+                self.dropouts = grid::find_dropouts(&o.mean);
+            }
+            if !self.complete {
+                self.overview = Some(Arc::new(o));
+                self.generation += 1;
+            }
+        }
+        match self.build_job.as_ref().map(Job::poll) {
+            Some(Poll::Ready(o)) => {
+                self.build_job = None;
+                if let Some(o) = o {
+                    self.overview = Some(Arc::new(o));
+                    self.complete = true;
+                    self.generation += 1;
+                }
+            }
+            Some(Poll::Failed) => self.build_job = None,
+            Some(Poll::Pending) => ctx.request_repaint_after(Duration::from_millis(50)),
+            None => {}
+        }
+        if let Some(o) = &self.overview {
+            if self.plane_for != Some((self.generation, self.level)) {
+                self.plane_for = Some((self.generation, self.level));
+                let mut r = o.sample(o.full(&doc.view, &self.spec), 600, 600, Agg::Mean);
+                self.plane = match self.level {
+                    Level::None => [0.0; 3],
+                    Level::Plane => r.plane(),
+                    Level::Mean => {
+                        let ok = || r.vals.iter().filter(|v| v.is_finite());
+                        [ok().map(|v| *v as f64).sum::<f64>() / ok().count().max(1) as f64, 0.0, 0.0]
+                    }
+                };
+                r.subtract(self.plane);
+                self.auto = r.quantiles(0.002);
+            }
+        }
+    }
+
+    fn limits(&self) -> (f32, f32) {
+        let (a, b) = if self.auto_range { self.auto.unwrap_or((0.0, 1.0)) } else { self.range };
+        let (a, b) = if self.map == Map::Diverging && self.auto_range {
+            let m = a.abs().max(b.abs());
+            (-m, m)
+        } else {
+            (a, b)
+        };
+        if b > a { (a, b) } else { (a - 0.5, a + 0.5) }
+    }
+
+    fn lut(&self) -> [Color32; 256] {
+        let mut l = self.map.lut();
+        if self.reverse {
+            l.reverse();
+        }
+        l
+    }
+
+    fn want(&self, rect: Rect, w: usize, h: usize) -> Want {
+        Want { rect, w, h, agg: self.agg, level: self.level, generation: self.generation }
+    }
+
+    // ---- Einstellungen ---------------------------------------------------------------
+
+    pub fn side_panel(&mut self, ui: &mut Ui, doc: &Document, three_d: bool) {
+        ui.heading(if three_d { "3D-Ansicht" } else { "Heatmap" });
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let grid = |id: &str| egui::Grid::new(id.to_owned()).num_columns(3).spacing([6.0, 5.0]);
+            let cols = doc.view.n_cols();
+            ui.label(RichText::new("Daten").strong());
+            grid("daten").show(ui, |ui| {
+                ui.label("Spalten");
+                let (mut a, mut b) = (self.spec.cols.start + 1, self.spec.cols.end);
+                let ra = ui.add(super::num(&mut a).range(1..=b));
+                let rb = ui.add(super::num(&mut b).range(a..=cols));
+                if ra.changed() || rb.changed() {
+                    self.spec.cols = a - 1..b;
+                }
+                ui.end_row();
+                ui.label("Abstand X").on_hover_text("Abstand zweier Spalten, z. B. Punktabstand des Scanners in mm");
+                ui.add(super::num(&mut self.pitch[0]).speed(0.001).range(1e-9..=1e9).max_decimals(9));
+                ui.end_row();
+                ui.label("Abstand Y").on_hover_text("Abstand zweier Zeilen, z. B. Vorschub je Profil in mm");
+                ui.add(super::num(&mut self.pitch[1]).speed(0.001).range(1e-9..=1e9).max_decimals(9));
+                ui.end_row();
+                ui.label("Einheit X/Y");
+                ui.add(egui::TextEdit::singleline(&mut self.unit).desired_width(60.0).hint_text("mm"));
+                ui.end_row();
+            });
+            ui.checkbox(&mut self.use_valid, "Nur gültige Werte")
+                .on_hover_text("Blendet Aussetzer des Sensors aus, z. B. −999 oder 0");
+            if let (Some((code, valid)), false) = (self.dropouts, self.use_valid) {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("Der Wert {} kommt mehrfach vor und sieht nach Aussetzern aus.", num(code as f64)));
+                if ui.button("Aussetzer ausblenden").clicked() {
+                    self.hide_dropouts(valid);
+                }
+            }
+            if self.use_valid {
+                ui.horizontal(|ui| {
+                    ui.label("von");
+                    ui.add(super::num(&mut self.valid.0).speed(0.1).update_while_editing(false));
+                    ui.label("bis");
+                    ui.add(super::num(&mut self.valid.1).speed(0.1).update_while_editing(false));
+                });
+            }
+            ui.separator();
+
+            ui.label(RichText::new("Darstellung").strong());
+            ui.label("Zusammengefasste Werte zeigen");
+            ui.horizontal(|ui| {
+                for (a, n) in [(Agg::Mean, "Mittel"), (Agg::Min, "Minimum"), (Agg::Max, "Maximum")] {
+                    ui.selectable_value(&mut self.agg, a, n)
+                        .on_hover_text("Gilt, wenn mehrere Messwerte auf einen Bildpunkt fallen. Min/Max machen einzelne Spitzen sichtbar.");
+                }
+            });
+            ui.label("Nullabgleich");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.level, Level::None, "Aus");
+                ui.selectable_value(&mut self.level, Level::Mean, "Mittelwert");
+                ui.selectable_value(&mut self.level, Level::Plane, "Ebene").on_hover_text("Entfernt Schieflage durch eine Ausgleichsebene");
+            });
+            egui::ComboBox::from_label("Farben").selected_text(self.map.name()).show_ui(ui, |ui| {
+                for (m, n) in Map::ALL {
+                    ui.selectable_value(&mut self.map, m, n);
+                }
+            });
+            ui.checkbox(&mut self.reverse, "Farben umkehren");
+            let lim = self.limits();
+            if ui.checkbox(&mut self.auto_range, "Farbbereich automatisch").changed() && !self.auto_range {
+                self.range = lim;
+            }
+            if !self.auto_range {
+                let speed = ((lim.1 - lim.0) / 300.0).max(1e-6);
+                ui.horizontal(|ui| {
+                    ui.add(super::num(&mut self.range.0).speed(speed));
+                    ui.label("bis");
+                    ui.add(super::num(&mut self.range.1).speed(speed));
+                });
+            }
+            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width().min(230.0), 12.0), Sense::hover());
+            let lut = self.lut();
+            for i in 0..64 {
+                let x = bar.min.x + bar.width() * i as f32 / 64.0;
+                let r = egui::Rect::from_min_size(pos2(x, bar.min.y), vec2(bar.width() / 64.0 + 0.5, bar.height()));
+                ui.painter().rect_filled(r, 0.0, lut[i * 255 / 63]);
+            }
+            ui.horizontal(|ui| {
+                ui.set_width(bar.width());
+                ui.label(num(lim.0 as f64));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(num(lim.1 as f64)));
+            });
+            ui.separator();
+
+            if three_d {
+                ui.label(RichText::new("Ausschnitt").strong());
+                let full = Rect { x0: 0.0, x1: self.spec.cols.len() as f64, y0: 0.0, y1: doc.view.n_data_rows() as f64 };
+                let r = &mut self.region;
+                grid("ausschnitt").show(ui, |ui| {
+                    ui.label("Spalten");
+                    ui.add(super::num(&mut r.x0).range(0.0..=r.x1 - 2.0).max_decimals(0));
+                    ui.add(super::num(&mut r.x1).range(r.x0 + 2.0..=full.x1).max_decimals(0));
+                    ui.end_row();
+                    ui.label("Profile");
+                    ui.add(super::num(&mut r.y0).range(0.0..=r.y1 - 2.0).speed(full.y1 / 1000.0).max_decimals(0));
+                    ui.add(super::num(&mut r.y1).range(r.y0 + 2.0..=full.y1).speed(full.y1 / 1000.0).max_decimals(0));
+                    ui.end_row();
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Alles").clicked() {
+                        self.region = full;
+                    }
+                    if ui.button("Wie Heatmap").on_hover_text("Übernimmt den in der Heatmap gezoomten Bereich").clicked() {
+                        let v = self.view;
+                        let r = Rect {
+                            x0: v.x0.max(0.0).floor(),
+                            x1: v.x1.min(full.x1).ceil(),
+                            y0: v.y0.max(0.0).floor(),
+                            y1: v.y1.min(full.y1).ceil(),
+                        };
+                        if r.x1 - r.x0 >= 2.0 && r.y1 - r.y0 >= 2.0 {
+                            self.region = r;
+                        }
+                    }
+                });
+                ui.add_enabled(!self.true_scale, egui::Slider::new(&mut self.height, 0.02..=1.5).custom_parser(super::parse_num).custom_formatter(super::fmt_num).text("Überhöhung"));
+                ui.checkbox(&mut self.true_scale, "Maßstäblich")
+                    .on_hover_text("X, Y und Z im selben Maßstab. Dafür müssen Abstand X und Y in der Einheit der Z-Werte angegeben sein.");
+                ui.checkbox(&mut self.shade, "Schattierung");
+                ui.horizontal(|ui| {
+                    ui.label("Netz");
+                    for (q, n) in [(400, "schnell"), (700, "mittel"), (1400, "fein")] {
+                        ui.selectable_value(&mut self.quality, q, n);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let d = Camera::default();
+                    for (n, yaw, pitch) in [("Schräg", d.yaw, d.pitch), ("Oben", 0.0, 1.57), ("Vorne", 0.0, 0.0), ("Seite", 1.5708, 0.0)] {
+                        if ui.button(n).clicked() {
+                            self.camera = Camera { yaw, pitch, ..d };
+                        }
+                    }
+                });
+                ui.label(RichText::new("Links ziehen: drehen. Rechts ziehen: verschieben. Mausrad: zoomen.").weak());
+            } else {
+                ui.checkbox(&mut self.equal, "X und Y gleicher Maßstab");
+                if ui.button("Alles zeigen").clicked() {
+                    self.reset_view = true;
+                }
+                ui.label(RichText::new("Ziehen: verschieben. Mausrad: zoomen. Klick: Profil- und Längsschnitt an dieser Stelle.").weak());
+            }
+            if let (true, Some(o)) = (self.complete, &self.overview) {
+                if o.fy > 1.0 {
+                    let t = format!("Übersicht fasst je {} Profile zusammen. Beim Hineinzoomen werden die Originalwerte nachgeladen.", o.fy);
+                    ui.label(RichText::new(t).weak());
+                }
+            }
+        });
+    }
+
+    // ---- Heatmap ---------------------------------------------------------------------
+
+    pub fn heatmap(&mut self, ui: &mut Ui, doc: &Document, budget: usize) {
+        self.area = ui.available_rect_before_wrap();
+        self.update(ui.ctx(), doc, budget);
+        let Some(o) = self.overview.clone() else {
+            waiting(ui, doc);
+            return;
+        };
+        if self.cursor.is_some() {
+            egui::Panel::bottom("schnitte").resizable(true).default_size(210.0).min_size(120.0).show(ui, |ui| self.sections(ui, doc, &o));
+        }
+        let [px, py] = self.pitch;
+        let full = o.full(&doc.view, &self.spec);
+        let axis = |n: &str, u: &str, p: f64| if u.is_empty() { if p == 1.0 { n.to_owned() } else { format!("{n} × Abstand") } } else { format!("{n} [{u}]") };
+        let (xl, yl) = if self.unit.is_empty() { ("Spalte", "Profil") } else { ("X", "Y") };
+        let mut plot = Plot::new(("heatmap", doc.id))
+            .x_axis_label(axis(xl, &self.unit, px))
+            .y_axis_label(axis(yl, &self.unit, py))
+            .x_axis_formatter(|m, _| num(m.value))
+            .y_axis_formatter(|m, _| num(m.value))
+            .y_axis_min_width(56.0)
+            .show_grid(false);
+        if self.equal {
+            plot = plot.data_aspect(1.0);
+        }
+        let reset = std::mem::take(&mut self.reset_view);
+        let shown = self.heat.raster.clone();
+        self.upload(ui.ctx());
+        let tex = self.tex.as_ref().map(|t| t.id());
+        let cursor = self.cursor;
+        let ink = ui.visuals().strong_text_color();
+        let out = plot.show(ui, |p| {
+            if reset {
+                p.set_plot_bounds(PlotBounds::from_min_max([0.0, 0.0], [full.x1 * px, full.y1 * py]));
+            }
+            if let (Some(r), Some(t)) = (&shown, tex) {
+                let c = PlotPoint::new((r.rect.x0 + r.rect.x1) / 2.0 * px, (r.rect.y0 + r.rect.y1) / 2.0 * py);
+                let size = [((r.rect.x1 - r.rect.x0) * px) as f32, ((r.rect.y1 - r.rect.y0) * py) as f32];
+                p.image(PlotImage::new("", t, c, size).allow_hover(false));
+            }
+            if let Some(c) = cursor {
+                p.vline(VLine::new("", (c[0].floor() + 0.5) * px).color(ink).width(1.0).allow_hover(false));
+                p.hline(HLine::new("", (c[1].floor() + 0.5) * py).color(ink).width(1.0).allow_hover(false));
+            }
+        });
+        if out.response.double_clicked() {
+            self.reset_view = true;
+        }
+        let t = out.transform;
+        let (b, frame) = (*t.bounds(), *t.frame());
+        let (lo, hi) = (b.min(), b.max());
+        let view = Rect { x0: lo[0] / px, x1: hi[0] / px, y0: lo[1] / py, y1: hi[1] / py };
+        if view.x1 > view.x0 && view.y1 > view.y0 {
+            self.view = view;
+            let scale = ui.ctx().pixels_per_point();
+            let (w, h) = ((frame.width() * scale) as usize, (frame.height() * scale) as usize);
+            // Nur den Teil anfordern, der Daten enthält.
+            let r = Rect { x0: view.x0.max(0.0), x1: view.x1.min(full.x1), y0: view.y0.max(0.0), y1: view.y1.min(full.y1) };
+            if r.x1 > r.x0 && r.y1 > r.y0 {
+                let part = |a: f64, b: f64, n: usize| ((a / b * n as f64).ceil() as usize).clamp(1, 4096);
+                let want = self.want(r, part(r.x1 - r.x0, view.x1 - view.x0, w), part(r.y1 - r.y0, view.y1 - view.y0, h));
+                self.heat.request(ui.ctx(), want, &o, &doc.view, &self.spec, self.plane);
+            }
+        }
+        let pointer = out.response.hover_pos().map(|p| t.value_from_position(p));
+        if let Some(v) = pointer {
+            let (x, y) = (v.x / px, v.y / py);
+            if x >= 0.0 && y >= 0.0 && x < full.x1 && y < full.y1 {
+                if out.response.clicked() {
+                    self.cursor = Some([x, y]);
+                }
+                let z = shown.as_ref().and_then(|r| lookup(r, x, y));
+                let z = z.map_or("ungültig".to_owned(), |z| num(z as f64));
+                let s = format!("Spalte {}   Profil {}   Z {z}", self.spec.cols.start + x as usize + 1, y as u64 + 1);
+                let pos = frame.left_top() + vec2(10.0, 10.0);
+                let g = ui.painter().layout_no_wrap(s, FontId::proportional(13.0), ui.visuals().text_color());
+                ui.painter().rect_filled(egui::Rect::from_min_size(pos, g.size()).expand(5.0), 4.0, ui.visuals().panel_fill.gamma_multiply(0.9));
+                ui.painter().galley(pos, g, Color32::WHITE);
+            }
+        }
+        if !self.complete {
+            ui.painter().text(
+                frame.right_top() + vec2(-8.0, 8.0),
+                Align2::RIGHT_TOP,
+                "Vorschau aus Stichproben",
+                FontId::proportional(12.0),
+                ui.visuals().warn_fg_color,
+            );
+        }
+    }
+
+    fn upload(&mut self, ctx: &egui::Context) {
+        let Some(r) = &self.heat.raster else { return };
+        let (a, b) = self.limits();
+        let key = (self.heat.version, self.map, self.reverse, [a.to_bits(), b.to_bits()]);
+        if self.tex_key == Some(key) {
+            return;
+        }
+        let lut = self.lut();
+        let mut img = ColorImage::filled([r.w, r.h], Color32::TRANSPARENT);
+        let k = 255.0 / (b - a);
+        for (j, row) in r.vals.chunks(r.w).enumerate() {
+            let out = &mut img.pixels_mut()[(r.h - 1 - j) * r.w..][..r.w];
+            for (o, v) in out.iter_mut().zip(row) {
+                if v.is_finite() {
+                    *o = lut[((v - a) * k).clamp(0.0, 255.0) as usize];
+                }
+            }
+        }
+        match &mut self.tex {
+            Some(t) => t.set(img, TextureOptions::NEAREST),
+            None => self.tex = Some(ctx.load_texture("heatmap", img, TextureOptions::NEAREST)),
+        }
+        self.tex_key = Some(key);
+    }
+
+    /// Profil- und Längsschnitt an der angeklickten Stelle.
+    fn sections(&mut self, ui: &mut Ui, doc: &Document, o: &Overview) {
+        let Some([x, y]) = self.cursor else { return };
+        let (col, row) = (x.floor(), y.floor());
+        let key = egui::Id::unique(("schnitte", doc.id));
+        type Cut = Arc<(Vec<[f64; 2]>, Vec<[f64; 2]>)>;
+        let state = (col as u64, row as u64, self.generation, self.level as u8, self.agg as u8);
+        let cached: Option<((u64, u64, u64, u8, u8), Cut)> = ui.data(|d| d.get_temp(key));
+        let cut = match cached {
+            Some((s, c)) if s == state => c,
+            _ => {
+                let n = self.spec.cols.len();
+                let mut z = vec![f32::NAN; n];
+                let r = doc.view.fmt.data_start + row as u64;
+                doc.view.for_rows(r..r + 1, |r, src, line| doc.view.row_f32(r, src, line, self.spec.cols.clone(), &mut z));
+                let p = self.plane;
+                let ok = |v: f32| v >= self.spec.valid.0 && v <= self.spec.valid.1;
+                let across = z
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| ok(**v))
+                    .map(|(i, v)| [i as f64 * self.pitch[0], *v as f64 - p[0] - p[1] * (i as f64 + 0.5) - p[2] * (row + 0.5)])
+                    .collect();
+                let full = o.full(&doc.view, &self.spec);
+                let h = (full.y1 as usize).min(3000);
+                let mut t = o.sample(Rect { x0: col, x1: col + 1.0, ..full }, 1, h, self.agg);
+                t.subtract(p);
+                let along = t
+                    .vals
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.is_finite())
+                    .map(|(i, v)| [(i as f64 + 0.5) / h as f64 * full.y1 * self.pitch[1], *v as f64])
+                    .collect();
+                let c: Cut = Arc::new((across, along));
+                ui.data_mut(|d| d.insert_temp(key, (state, c.clone())));
+                c
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.label(format!("Schnitte durch Spalte {} und Profil {}", self.spec.cols.start + col as usize + 1, row as u64 + 1));
+            if ui.small_button("✕").on_hover_text("Schnitte schließen").clicked() {
+                self.cursor = None;
+            }
+        });
+        let (w, h) = ((ui.available_width() - 8.0) / 2.0, ui.available_height());
+        let dark = ui.visuals().dark_mode;
+        ui.horizontal(|ui| {
+            for (k, (pts, name)) in [(&cut.0, "Profil (quer)"), (&cut.1, "Verlauf über alle Profile")].into_iter().enumerate() {
+                Plot::new(("schnitt", k))
+                    .width(w)
+                    .height(h)
+                    .x_axis_label(name)
+                    .grid_color(super::chart::grid_color(dark))
+                    .x_axis_formatter(|m, _| num(m.value))
+                    .y_axis_formatter(|m, _| num(m.value))
+                    .label_formatter(|p| match p {
+                        egui_plot::HoverPosition::NearDataPoint { position, .. } => Some(format!("{}\nZ: {}", num(position.x), num(position.y))),
+                        _ => None,
+                    })
+                    .show(ui, |p| p.line(Line::new("", PlotPoints::new(pts.clone())).color(super::colors::series(0, dark)).width(1.6)));
+            }
+        });
+    }
+
+    fn hide_dropouts(&mut self, valid: (f32, f32)) {
+        self.valid = (valid.0.max(-1e9), valid.1.min(1e9));
+        self.use_valid = true;
+    }
+
+    /// Für automatische Aufnahmen: Aussetzer ausblenden, sobald sie erkannt sind.
+    pub fn demo(&mut self) {
+        if let (Some((_, valid)), false) = (self.dropouts, self.use_valid) {
+            self.hide_dropouts(valid);
+        }
+    }
+
+    // ---- 3D --------------------------------------------------------------------------
+
+    pub fn solid(&mut self, ui: &mut Ui, doc: &Document, rs: &RenderState, gpu: &mut Option<(u64, Renderer)>, budget: usize) {
+        self.area = ui.available_rect_before_wrap();
+        self.update(ui.ctx(), doc, budget);
+        let Some(o) = self.overview.clone() else {
+            waiting(ui, doc);
+            return;
+        };
+        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        if gpu.as_ref().is_none_or(|g| g.0 != doc.id) {
+            let r = gpu.take().map_or_else(|| Renderer::new(rs), |g| g.1);
+            *gpu = Some((doc.id, r));
+            self.mesh_version = 0;
+        }
+        let renderer = &mut gpu.as_mut().unwrap().1;
+
+        let side = self.quality.min(renderer.max_side());
+        let r = self.region;
+        let fit = |span: f64| (span as usize).clamp(2, side);
+        let want = self.want(r, fit(r.x1 - r.x0), fit(r.y1 - r.y0));
+        self.solid.request(ui.ctx(), want, &o, &doc.view, &self.spec, self.plane);
+        if self.solid.version != self.mesh_version {
+            if let Some(r) = &self.solid.raster {
+                renderer.set_data(r);
+                self.mesh_version = self.solid.version;
+            }
+        }
+        let Some(shown) = self.solid.raster.as_ref().map(|r| r.rect) else { return };
+
+        // Kamera
+        let c = &mut self.camera;
+        let d = resp.drag_delta();
+        if resp.dragged_by(PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
+            c.yaw -= d.x * 0.008;
+            c.pitch = (c.pitch + d.y * 0.008).clamp(-1.57, 1.57);
+        } else if resp.dragged() {
+            let [right, up, _] = c.axes();
+            let k = c.dist * 0.73 / rect.height();
+            c.target = c.target + right * (-d.x * k) + up * (d.y * k);
+        }
+        if resp.hovered() {
+            let (s, z) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
+            c.dist = (c.dist * (-s * 0.002).exp() / z).clamp(0.05, 20.0);
+        }
+        if resp.double_clicked() {
+            *c = Camera::default();
+        }
+
+        // Längere Seite = 2 Einheiten; sehr lange Scans werden auf 1:2 gestaucht.
+        let lim = self.limits();
+        let (lx, ly) = ((shown.x1 - shown.x0) * self.pitch[0], (shown.y1 - shown.y0) * self.pitch[1]);
+        let unit = 2.0 / lx.max(ly);
+        let squeeze = |v: f64| if self.true_scale { (v * unit) as f32 } else { (v * unit).max(1.0) as f32 };
+        let sz = if self.true_scale { ((lim.1 - lim.0) as f64 * unit) as f32 } else { self.height * 2.0 };
+        let size = [squeeze(lx), squeeze(ly), sz.max(1e-5)];
+        let cam = self.camera;
+        let m = cam.matrix(rect.width() / rect.height().max(1.0));
+        let scale = ui.ctx().pixels_per_point();
+        let px = [(rect.width() * scale) as u32, (rect.height() * scale) as u32];
+        let look = Look { size, range: lim, shade: if self.shade { 1.0 } else { 0.0 } };
+        let id = renderer.render(px, m, &cam, look, &self.lut());
+
+        // Achsen liegen hinter der Fläche, Beschriftung davor.
+        let painter = ui.painter_at(rect);
+        let at = |x: f32, y: f32, z: f32| {
+            let p = project(&m, Vec3::new(x * size[0] / 2.0, y * size[1] / 2.0, z * size[2] / 2.0))?;
+            Some(pos2(rect.center().x + p[0] * rect.width() / 2.0, rect.center().y - p[1] * rect.height() / 2.0))
+        };
+        let line = Stroke::new(1.0, ui.visuals().weak_text_color().gamma_multiply(0.6));
+        let seg = |a: Option<egui::Pos2>, b: Option<egui::Pos2>| {
+            if let (Some(a), Some(b)) = (a, b) {
+                painter.line_segment([a, b], line);
+            }
+        };
+        let floor = if cam.pitch >= 0.0 { -1.0 } else { 1.0 };
+        for (a, b) in [((-1.0, -1.0), (1.0, -1.0)), ((1.0, -1.0), (1.0, 1.0)), ((1.0, 1.0), (-1.0, 1.0)), ((-1.0, 1.0), (-1.0, -1.0))] {
+            seg(at(a.0, a.1, floor), at(b.0, b.1, floor));
+        }
+        let b = cam.axes()[2];
+        // Vordere Kanten tragen X und Y, die äußerste linke Ecke trägt Z.
+        let (fx, fy) = (if b.x >= 0.0 { 1.0 } else { -1.0 }, if b.y >= 0.0 { 1.0 } else { -1.0 });
+        let corner = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            .into_iter()
+            .filter_map(|(x, y)| at(x, y, 0.0).map(|p| (p.x, x, y)))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, x, y)) = corner {
+            seg(at(x, y, -1.0), at(x, y, 1.0));
+        }
+        if let Some(id) = id {
+            painter.image(id, rect, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        let font = FontId::proportional(12.0);
+        let ink = ui.visuals().text_color();
+        let mid = at(0.0, 0.0, floor).unwrap_or(rect.center());
+        let label = |p: Option<egui::Pos2>, out: f32, s: String, strong: bool| {
+            let Some(p) = p else { return };
+            let dir = (p - mid).normalized() * out;
+            painter.text(p + dir, Align2::CENTER_CENTER, s, font.clone(), if strong { ink } else { ink.gamma_multiply(0.75) });
+        };
+        let u = if self.unit.is_empty() { String::new() } else { format!(" [{}]", self.unit) };
+        let flat = cam.pitch.abs() < 0.08;
+        if !(flat && b.x.abs() > 0.95) {
+            let (a, e) = (shown.x0 * self.pitch[0], shown.x1 * self.pitch[0]);
+            for v in ticks(a, e, 5.0) {
+                let x = ((v - a) / (e - a) * 2.0 - 1.0) as f32;
+                seg(at(x, fy, floor), at(x, fy * 1.02, floor));
+                label(at(x, fy, floor), 18.0, num(v), false);
+            }
+            label(at(0.0, fy, floor), 36.0, if u.is_empty() { "Spalte".into() } else { format!("X{u}") }, true);
+        }
+        if !(flat && b.y.abs() > 0.95) {
+            let (a, e) = (shown.y0 * self.pitch[1], shown.y1 * self.pitch[1]);
+            for v in ticks(a, e, 5.0) {
+                let y = ((v - a) / (e - a) * 2.0 - 1.0) as f32;
+                label(at(fx, y, floor), 30.0, num(v), false);
+            }
+            label(at(fx, 0.0, floor), 66.0, if u.is_empty() { "Profil".into() } else { format!("Y{u}") }, true);
+        }
+        if let Some((_, x, y)) = corner.filter(|_| cam.pitch.abs() < 1.4) {
+            for v in ticks(lim.0 as f64, lim.1 as f64, 4.0) {
+                let z = ((v - lim.0 as f64) / (lim.1 - lim.0) as f64 * 2.0 - 1.0) as f32;
+                if let Some(p) = at(x, y, z) {
+                    painter.text(p - vec2(6.0, 0.0), Align2::RIGHT_CENTER, num(v), font.clone(), ink.gamma_multiply(0.75));
+                }
+            }
+            if let Some(p) = at(x, y, 1.0) {
+                painter.text(p - vec2(6.0, 16.0), Align2::RIGHT_CENTER, "Z", font.clone(), ink);
+            }
+        }
+        if !self.complete {
+            painter.text(rect.right_top() + vec2(-8.0, 8.0), Align2::RIGHT_TOP, "Vorschau aus Stichproben", font, ui.visuals().warn_fg_color);
+        }
+    }
+}
+
+fn waiting(ui: &mut Ui, doc: &Document) {
+    ui.centered_and_justified(|ui| {
+        if doc.ready() && doc.view.n_data_rows() == 0 {
+            ui.label("Die Datei enthält keine Datenzeilen.");
+        } else {
+            ui.add(egui::Spinner::new().size(28.0));
+        }
+    });
+}
+
+fn lookup(r: &Raster, x: f64, y: f64) -> Option<f32> {
+    let i = (x - r.rect.x0) / (r.rect.x1 - r.rect.x0) * r.w as f64;
+    let j = (y - r.rect.y0) / (r.rect.y1 - r.rect.y0) * r.h as f64;
+    if i < 0.0 || j < 0.0 || i >= r.w as f64 || j >= r.h as f64 {
+        return None;
+    }
+    Some(r.vals[j as usize * r.w + i as usize]).filter(|v| v.is_finite())
+}

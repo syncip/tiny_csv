@@ -1,19 +1,20 @@
 [package]
 name = "tiny_csv"
 version = "0.1.0"
+description = "CSV-Werkzeug für Messdaten: riesige Dateien, Diagramme, Heatmap und 3D"
+license = "MIT"
+repository = "https://github.com/syncip/tiny_csv"
 edition = "2024"
 
 [dependencies]
 bytemuck = "1.25.2"
-crossbeam-channel = "0.5.17"
 eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts", "persistence"] }
 egui_plot = "0.39.0"
 fast-float2 = "0.2.4"
-image = { version = "0.25.10", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 memchr = "2.8.4"
 memmap2 = "0.9.12"
 parking_lot = "0.13.0"
-pollster = "1.0.3"
 rayon = "1.12.0"
 rfd = "0.18.0"
 rustfft = "6.4.1"
@@ -25,6 +26,7 @@ velopack = { version = "1.2.161", default-features = false }
 winresource = "0.1.34"
 
 [dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "ico"] }
 tempfile = "3.27.0"
 
 [profile.release]
