@@ -5,6 +5,7 @@ use super::gpu::Renderer;
 use super::import::{self, Import, Profile, ReadAs};
 use super::surface::Surface;
 use super::table::{self, Action, TableState};
+use super::{icons, kit};
 use crate::core::calc::{self, Names, Results};
 use crate::core::detect::Enc;
 use crate::core::doc::Document;
@@ -13,7 +14,7 @@ use crate::core::save::{self, SaveOpts};
 use crate::core::view::{Axis, ColSrc, ColType, Data, Rule};
 use crate::dsp::{self, Step};
 use crate::update::Updater;
-use eframe::egui::{self, Align, Color32, ComboBox, Context, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui};
+use eframe::egui::{self, Align, Color32, Context, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -172,52 +173,27 @@ pub struct App {
     script: Option<Script>,
 }
 
+/// Abstand um Diagramme; rechts ist Platz für die letzte Achsenzahl.
+const AROUND: egui::Margin = egui::Margin { left: 8, right: 22, top: 8, bottom: 4 };
+const VIEWS_H: f32 = 32.0;
+const TABS_H: f32 = 28.0;
+
+const SUMMARIES: [(&str, &str); 9] = [
+    ("SUMME", "Summe"),
+    ("MITTELWERT", "Mittelwert"),
+    ("MIN", "Minimum"),
+    ("MAX", "Maximum"),
+    ("SPANNE", "Spanne"),
+    ("MEDIAN", "Median"),
+    ("STABW", "Standardabweichung"),
+    ("EFFEKTIVWERT", "Effektivwert"),
+    ("ANZAHL", "Anzahl"),
+];
+
 pub struct Script {
     pub out: PathBuf,
     pub mode: String,
     pub frames: u32,
-}
-
-/// Windows-Schriften: vertrautes Bild und vollständige Symbole. Fehlen sie, gilt die eingebaute Schrift.
-fn fonts(ctx: &Context) {
-    let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
-    let mut f = egui::FontDefinitions::default();
-    for (file, family, first) in [
-        ("segoeui.ttf", egui::FontFamily::Proportional, true),
-        ("consola.ttf", egui::FontFamily::Monospace, true),
-        ("seguisym.ttf", egui::FontFamily::Proportional, false),
-        ("seguisym.ttf", egui::FontFamily::Monospace, false),
-    ] {
-        let Ok(bytes) = std::fs::read(dir.join(file)) else { continue };
-        f.font_data.insert(file.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-        let list = f.families.entry(family).or_default();
-        list.insert(if first { 0 } else { list.len().min(1) }, file.to_owned());
-    }
-    ctx.set_fonts(f);
-}
-
-fn style(ctx: &Context) {
-    fonts(ctx);
-    ctx.set_theme(egui::ThemePreference::System);
-    ctx.all_styles_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(7.0, 6.0);
-        s.spacing.button_padding = egui::vec2(8.0, 4.0);
-        s.interaction.tooltip_delay = 0.3;
-    });
-    ctx.style_mut_of(egui::Theme::Light, |s| {
-        s.visuals.panel_fill = Color32::from_gray(249);
-        s.visuals.extreme_bg_color = Color32::WHITE;
-        s.visuals.faint_bg_color = Color32::from_gray(241);
-        s.visuals.selection.bg_fill = Color32::from_rgb(0x84, 0xb9, 0xf3);
-        s.visuals.hyperlink_color = Color32::from_rgb(0x17, 0x57, 0xac);
-    });
-    ctx.style_mut_of(egui::Theme::Dark, |s| {
-        s.visuals.panel_fill = Color32::from_gray(25);
-        s.visuals.extreme_bg_color = Color32::from_gray(17);
-        s.visuals.faint_bg_color = Color32::from_gray(34);
-        s.visuals.selection.bg_fill = Color32::from_rgb(0x1b, 0x64, 0xbe);
-        s.visuals.hyperlink_color = Color32::from_rgb(0x6a, 0xab, 0xf1);
-    });
 }
 
 fn delim_name(d: u8) -> &'static str {
@@ -232,7 +208,7 @@ fn delim_name(d: u8) -> &'static str {
 }
 
 pub(super) fn delim_combo(ui: &mut Ui, id: &str, d: &mut u8) {
-    ComboBox::from_id_salt(id).selected_text(delim_name(*d)).show_ui(ui, |ui| {
+    kit::combo(ui, id, delim_name(*d), |ui| {
         for x in crate::core::detect::DELIMS {
             ui.selectable_value(d, x, delim_name(x));
         }
@@ -241,7 +217,7 @@ pub(super) fn delim_combo(ui: &mut Ui, id: &str, d: &mut u8) {
 
 pub(super) fn decimal_combo(ui: &mut Ui, id: &str, d: &mut u8) {
     let name = |d| if d == b',' { "Komma 1,5" } else { "Punkt 1.5" };
-    ComboBox::from_id_salt(id).selected_text(name(*d)).show_ui(ui, |ui| {
+    kit::combo(ui, id, name(*d), |ui| {
         ui.selectable_value(d, b',', name(b','));
         ui.selectable_value(d, b'.', name(b'.'));
     });
@@ -249,7 +225,7 @@ pub(super) fn decimal_combo(ui: &mut Ui, id: &str, d: &mut u8) {
 
 pub(super) fn enc_combo(ui: &mut Ui, id: &str, e: &mut Enc) {
     let name = |e| if e == Enc::Utf8 { "UTF-8" } else { "ANSI (Windows-1252)" };
-    ComboBox::from_id_salt(id).selected_text(name(*e)).show_ui(ui, |ui| {
+    kit::combo(ui, id, name(*e), |ui| {
         for x in [Enc::Utf8, Enc::Cp1252] {
             ui.selectable_value(e, x, name(x));
         }
@@ -266,7 +242,7 @@ fn size_text(b: u64) -> String {
     format!("{v:.1} {u}").replace('.', ",")
 }
 
-fn thousands(n: u64) -> String {
+pub(super) fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut o = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -280,7 +256,7 @@ fn thousands(n: u64) -> String {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>, script: Option<Script>) -> Self {
-        style(&cc.egui_ctx);
+        kit::style(&cc.egui_ctx);
         let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "einstellungen")).unwrap_or_default();
         let mut sys = sysinfo::System::new().ok();
         let total = sys.as_mut().map_or(16_000_000_000, |s| {
@@ -665,83 +641,28 @@ impl App {
 
     // ---- Leisten ---------------------------------------------------------------------
 
-    fn toolbar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let cur = self.pos(self.active);
-            let (dirty, undo, redo, ready) = cur.map_or((false, false, false, false), |i| {
-                let d = &self.open[i].doc;
-                (d.dirty(), d.can_undo(), d.can_redo(), d.ready())
-            });
-            let idle = self.saving.is_none();
-            ui.menu_button("Datei ⏷", |ui| {
-                if ui.add(egui::Button::new("📂 Öffnen …").shortcut_text("Strg+O")).clicked() {
-                    self.open_dialog();
-                }
-                let recent = self.settings.recent.clone();
-                if !recent.is_empty() {
-                    ui.menu_button("Zuletzt geöffnet", |ui| {
-                        for p in recent {
-                            let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                            if ui.button(n).on_hover_text(p.display().to_string()).clicked() {
-                                self.open_path(&p);
-                            }
-                        }
-                    });
-                }
-                ui.separator();
-                if ui.add_enabled(dirty && idle && ready, egui::Button::new("💾 Speichern").shortcut_text("Strg+S")).clicked() {
-                    self.save_active();
-                }
-                let hint = "Speichern unter, anderes Format oder nur ein Ausschnitt";
-                if ui.add_enabled(cur.is_some() && idle && ready, egui::Button::new("Exportieren …")).on_hover_text(hint).clicked() {
-                    self.open_export();
-                }
-                if ui.add_enabled(cur.is_some() && self.mode != Mode::Table, egui::Button::new("🖼 Ansicht als Bild …")).clicked() {
-                    self.request_image(ui.ctx());
-                }
-            });
-            ui.menu_button("Daten ⏷", |ui| {
-                let hint = "Kopfzeile, Datenbeginn, Trennzeichen, Dezimaltrenner, Datums- und Zeitformate";
-                if ui.add_enabled(ready, egui::Button::new("⚙ Einlesen …")).on_hover_text(hint).clicked() {
-                    self.open_import(None);
-                }
-                if ui.add_enabled(ready, egui::Button::new("➕ Berechnete Spalte …")).clicked() {
-                    let o = &self.open[cur.unwrap()];
-                    self.formula = Some(FormulaDialog::new(&o.doc, o.table.cursor.1, self.chart.targets(o.doc.id)));
-                }
-                if ui.add_enabled(ready, egui::Button::new("🔍 Suchen und ersetzen").shortcut_text("Strg+F")).clicked() {
-                    (self.find.open, self.find.focus) = (true, true);
-                }
-            });
-            ui.separator();
-            if ui.button("📂").on_hover_text("Öffnen (Strg+O), oder Dateien ins Fenster ziehen").clicked() {
-                self.open_dialog();
-            }
-            if ui.add_enabled(dirty && idle && ready, egui::Button::new("💾")).on_hover_text("Speichern (Strg+S)").clicked() {
-                self.save_active();
-            }
-            if ui.add_enabled(undo, egui::Button::new("↩")).on_hover_text("Rückgängig (Strg+Z)").clicked() {
-                self.open[cur.unwrap()].doc.undo();
-            }
-            if ui.add_enabled(redo, egui::Button::new("↪")).on_hover_text("Wiederholen (Strg+Y)").clicked() {
-                self.open[cur.unwrap()].doc.redo();
-            }
-            ui.separator();
-            for (m, n) in [(Mode::Table, "Tabelle"), (Mode::Chart, "Diagramm"), (Mode::Heatmap, "Heatmap"), (Mode::Solid, "3D")] {
-                if ui.selectable_label(self.mode == m, RichText::new(n).strong()).clicked() {
+    /// Ansichten als Reiter, rechts Info und Farbschema
+    fn views(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (m, n) in [(Mode::Table, "Tabelle"), (Mode::Chart, "Diagramm"), (Mode::Heatmap, "Heatmap"), (Mode::Solid, "3D-Ansicht")] {
+                if kit::tab(ui, n, self.mode == m, VIEWS_H, false).0.clicked() {
                     self.mode = m;
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_space(8.0);
                 let dark = ui.visuals().dark_mode;
-                if ui.button(if dark { "☀" } else { "🌙" }).on_hover_text("Hell/Dunkel").clicked() {
+                let hint = if dark { "Helle Darstellung" } else { "Dunkle Darstellung" };
+                if kit::icon(ui, icons::THEME, false).on_hover_text(hint).clicked() {
                     ui.ctx().set_theme(if dark { egui::Theme::Light } else { egui::Theme::Dark });
                 }
-                if ui.button("ℹ").on_hover_text("Info und Updates").clicked() {
+                if kit::icon(ui, icons::INFO, false).on_hover_text("Info und Updates").clicked() {
                     self.about = true;
                 }
                 if let Some(b) = self.updater.badge() {
-                    if ui.button(RichText::new(b).strong()).clicked() {
+                    if ui.button(b).clicked() {
                         self.about = true;
                     }
                 }
@@ -749,21 +670,151 @@ impl App {
         });
     }
 
+    fn ribbon(&mut self, ui: &mut Ui) {
+        let cur = self.pos(self.active);
+        let (dirty, undo, redo, ready) = cur.map_or((false, false, false, false), |i| {
+            let d = &self.open[i].doc;
+            (d.dirty(), d.can_undo(), d.can_redo(), d.ready())
+        });
+        let idle = self.saving.is_none();
+        let on = |ui: &mut Ui, yes: bool, icon: icons::Icon, text: &str, hint: &str| {
+            let r = ui.add_enabled_ui(yes, |ui| kit::small(ui, icon, text, false)).inner;
+            r.on_hover_text(hint).on_disabled_hover_text(hint).clicked()
+        };
+        egui::ScrollArea::horizontal().id_salt("menueband").auto_shrink([false, true]).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.set_height(kit::RIBBON);
+                kit::group(ui, "Datei", |ui| {
+                    if kit::big(ui, icons::OPEN, "Öffnen", false).on_hover_text("Strg+O, oder Dateien ins Fenster ziehen").clicked() {
+                        self.open_dialog();
+                    }
+                    let save = ui.add_enabled_ui(dirty && idle && ready, |ui| kit::big(ui, icons::SAVE, "Speichern", false)).inner;
+                    if save.on_hover_text("Strg+S").clicked() {
+                        self.save_active();
+                    }
+                    kit::column(ui, |ui| {
+                        let recent = self.settings.recent.clone();
+                        let b = ui.add_enabled_ui(!recent.is_empty(), |ui| kit::small(ui, icons::RECENT, "Zuletzt ⏷", false)).inner;
+                        kit::menu(&b, |ui| {
+                            for p in recent {
+                                let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                                if ui.button(n).on_hover_text(p.display().to_string()).clicked() {
+                                    self.open_path(&p);
+                                }
+                            }
+                        });
+                        let hint = "Speichern unter, anderes Format oder nur ein Ausschnitt";
+                        if on(ui, cur.is_some() && idle && ready, icons::EXPORT, "Exportieren", hint) {
+                            self.open_export();
+                        }
+                        if on(ui, cur.is_some() && self.mode != Mode::Table, icons::IMAGE, "Als Bild", "Diagramm, Heatmap oder 3D-Ansicht als PNG") {
+                            self.request_image(ui.ctx());
+                        }
+                    });
+                });
+                kit::group(ui, "Bearbeiten", |ui| {
+                    let hint = "Kopfzeile, Datenbeginn, Trennzeichen, Dezimaltrenner, Datums- und Zeitformate";
+                    let r = ui.add_enabled_ui(ready, |ui| kit::big(ui, icons::IMPORT, "Einlesen", false)).inner;
+                    if r.on_hover_text(hint).clicked() {
+                        self.open_import(None);
+                    }
+                    kit::column(ui, |ui| {
+                        if on(ui, undo, icons::UNDO, "Rückgängig", "Strg+Z") {
+                            self.open[cur.unwrap()].doc.undo();
+                        }
+                        if on(ui, redo, icons::REDO, "Wiederholen", "Strg+Y") {
+                            self.open[cur.unwrap()].doc.redo();
+                        }
+                        if on(ui, ready, icons::SEARCH, "Suchen", "Suchen und ersetzen (Strg+F)") {
+                            (self.find.open, self.find.focus) = (true, true);
+                        }
+                    });
+                });
+                let Some(i) = cur.filter(|_| ready) else { return };
+                match self.mode {
+                    Mode::Table => self.table_ribbon(ui, i),
+                    Mode::Chart => self.chart.ribbon(ui, &mut self.split),
+                    Mode::Heatmap | Mode::Solid => {
+                        let o = &mut self.open[i];
+                        o.surface.get_or_insert_with(|| Surface::new(&o.doc)).ribbon(ui, self.mode == Mode::Solid);
+                    }
+                }
+            });
+        });
+    }
+
+    fn table_ribbon(&mut self, ui: &mut Ui, i: usize) {
+        let o = &self.open[i];
+        let (id, col, (rows, cols)) = (o.doc.id, o.table.cursor.1, o.table.selection());
+        let some = o.doc.view.n_cols() > 0 && o.doc.view.n_rows() > 0;
+        ui.add_enabled_ui(some, |ui| {
+            kit::group(ui, "Berechnen", |ui| {
+                if kit::big(ui, icons::FORMULA, "Berechnete\nSpalte", false)
+                    .on_hover_text("Neue Spalte aus einer Formel, z. B. [Kraft] * 2")
+                    .clicked()
+                {
+                    self.formula = Some(FormulaDialog::new(&self.open[i].doc, col, self.chart.targets(id)));
+                }
+                if kit::big(ui, icons::FILTER, "Spalte\nfiltern", false).on_hover_text("Glättet oder filtert die Spalte der aktiven Zelle").clicked()
+                {
+                    self.filter = Some(FilterDialog::new(id, col, self.chart.targets(id)));
+                }
+                let hint = "Fügt direkt über den Daten eine Zeile ein, die den Kennwert je Spalte berechnet.";
+                let b = kit::big(ui, icons::SUM, "Kennwert-\nzeile ⏷", false).on_hover_text(hint);
+                let picked = kit::menu(&b, |ui| {
+                    ui.label(RichText::new(if cols.len() > 1 { "Für die markierten Spalten" } else { "Für alle Zahlenspalten" }).weak());
+                    SUMMARIES.into_iter().filter(|(_, n)| ui.button(*n).clicked()).last()
+                });
+                if let Some(Some((f, n))) = picked {
+                    self.add_summary(i, f, n);
+                }
+            });
+            kit::group(ui, "Auswerten", |ui| {
+                if kit::big(ui, icons::LINE, "Als\nDiagramm", false).on_hover_text("Zeichnet die markierten Spalten über der X-Achse").clicked() {
+                    self.act(i, Action::PlotY(cols.clone()));
+                }
+                let hint = "Markiere die Messwerte, z. B. alle Punkte eines Scanners. Ohne Markierung wird der Bereich erkannt.";
+                if kit::big(ui, icons::HEATMAP, "Als\nHeatmap", false).on_hover_text(hint).clicked() {
+                    if cols.len() > 1 {
+                        self.act(i, Action::Heatmap(rows, cols));
+                    } else {
+                        self.mode = Mode::Heatmap;
+                    }
+                }
+            });
+        });
+    }
+
+    fn add_summary(&mut self, i: usize, f: &str, n: &str) {
+        let o = &mut self.open[i];
+        let (cell, cols) = (o.table.cursor, o.table.selection().1);
+        let list: Vec<usize> = if cols.len() > 1 { cols.collect() } else { (0..o.doc.view.n_cols()).collect() };
+        match if list.len() > 500 { Err("Markiere höchstens 500 Spalten.".into()) } else { o.doc.add_summary(f, n, &list) } {
+            Ok(row) => {
+                o.table.go_to((row, cell.1));
+                self.say(format!("Zeile „{n}“ über den Daten eingefügt."));
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
     fn tabs(&mut self, ui: &mut Ui) {
         let mut close = None;
-        egui::ScrollArea::horizontal().show(ui, |ui| {
-            ui.horizontal(|ui| {
+        egui::ScrollArea::horizontal().id_salt("dateireiter").show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 for o in &self.open {
                     let d = &o.doc;
                     let name = if d.dirty() { format!("{} ●", d.name) } else { d.name.clone() };
-                    let r = ui.selectable_label(d.id == self.active, name).on_hover_text(d.path.display().to_string());
+                    let (r, shut) = kit::tab(ui, &name, d.id == self.active, TABS_H, true);
                     if r.clicked() {
                         self.active = d.id;
                     }
-                    if r.middle_clicked() || ui.small_button("✕").on_hover_text("Schließen").clicked() {
+                    if r.middle_clicked() || shut {
                         close = Some(d.id);
                     }
-                    ui.add_space(6.0);
+                    let hint = if d.dirty() { "\nUngespeicherte Änderungen" } else { "" };
+                    r.on_hover_text(format!("{}{hint}", d.path.display()));
                 }
             });
         });
@@ -774,7 +825,7 @@ impl App {
 
     fn find_bar(&mut self, ui: &mut Ui) {
         let Some(i) = self.pos(self.active) else { return };
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal_centered(|ui| {
             ui.label("Suchen");
             let r = ui.add(egui::TextEdit::singleline(&mut self.find.text).desired_width(170.0));
             if std::mem::take(&mut self.find.focus) {
@@ -797,7 +848,8 @@ impl App {
             ui.checkbox(&mut self.find.whole, "nur ganze Zelle");
             let col = self.open[i].table.cursor.1;
             let name = self.open[i].doc.view.col_name(col);
-            ui.checkbox(&mut self.find.only_col, format!("nur in „{name}“"));
+            let short = kit::clip(ui, &name, 140.0, egui::FontId::proportional(13.0), true);
+            ui.checkbox(&mut self.find.only_col, format!("nur in „{short}“")).on_hover_text(name);
             let can = self.open[i].doc.ready() && (!self.find.text.is_empty() || self.find.whole);
             let hint = "Ersetzt in allen Datenzeilen der Datei. Metadaten und Kopfzeile bleiben unverändert.";
             if ui.add_enabled(can, egui::Button::new("Alle ersetzen")).on_hover_text(hint).clicked() {
@@ -812,42 +864,44 @@ impl App {
                 });
                 self.say("Ersetzung ist aktiv und mit Strg+Z umkehrbar. In die Datei kommt sie beim Speichern.");
             }
-            if ui.small_button("✕").clicked() {
-                self.find.open = false;
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if kit::icon(ui, icons::CLOSE, false).on_hover_text("Suche schließen").clicked() {
+                    self.find.open = false;
+                }
+            });
         });
     }
 
     fn status(&mut self, ui: &mut Ui) {
         let mut import = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             if let Some(i) = self.pos(self.active) {
                 let o = &self.open[i];
                 let (v, f) = (&o.doc.view, &o.doc.view.fmt);
-                let t = format!(
-                    "{} · {} · Dezimal{} · {}",
-                    if f.enc == Enc::Utf8 { "UTF-8" } else { "ANSI" },
-                    delim_name(f.delim),
-                    if f.decimal == b',' { "komma" } else { "punkt" },
-                    f.header_row.map_or("ohne Kopfzeile".into(), |h| format!("Kopf in Zeile {}, Daten ab {}", h + 1, f.data_start + 1)),
-                );
-                if ui.button(t).on_hover_text("Einlesemenü öffnen").clicked() {
-                    import = true;
+                for t in [
+                    if f.enc == Enc::Utf8 { "UTF-8".to_owned() } else { "ANSI".to_owned() },
+                    format!("Trennung: {}", delim_name(f.delim)),
+                    if f.decimal == b',' { "Dezimalkomma".to_owned() } else { "Dezimalpunkt".to_owned() },
+                    f.header_row.map_or("Ohne Kopfzeile".into(), |h| format!("Kopf in Zeile {}, Daten ab {}", h + 1, f.data_start + 1)),
+                ] {
+                    import |= kit::cell(ui, &t, true).on_hover_text("Einlesen öffnen").clicked();
                 }
-                ui.label(format!("{} Zeilen × {} Spalten · {}", thousands(v.n_rows()), thousands(v.n_cols() as u64), size_text(o.doc.size)));
+                kit::cell(ui, &format!("{} Zeilen × {} Spalten", thousands(v.n_rows()), thousands(v.n_cols() as u64)), false);
+                kit::cell(ui, &size_text(o.doc.size), false);
                 if self.mode == Mode::Table {
                     let (r, c) = o.table.selection();
-                    let (nr, nc) = (r.end - r.start, c.len() as u64);
-                    if nr * nc > 1 {
-                        ui.separator();
-                        ui.label(self.selection_stats(ui, i));
+                    if (r.end - r.start).saturating_mul(c.len() as u64) > 1 {
+                        kit::cell(ui, &self.selection_stats(ui, i), false);
                     }
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(4.0);
                 let bar = |ui: &mut Ui, name: &str, f: f32| {
-                    ui.add(egui::ProgressBar::new(f).desired_width(120.0).show_percentage());
-                    ui.label(name);
+                    ui.add(egui::ProgressBar::new(f).desired_width(110.0).desired_height(14.0).corner_radius(2).show_percentage());
+                    ui.label(RichText::new(name).size(12.0));
                 };
                 if let Some(j) = &self.saving {
                     if ui.small_button("Abbrechen").clicked() {
@@ -870,7 +924,7 @@ impl App {
                     }
                 }
                 if !self.opening.is_empty() {
-                    ui.spinner();
+                    ui.add(egui::Spinner::new().size(14.0));
                 }
             });
         });
@@ -928,9 +982,6 @@ impl App {
         if let Some(id) = self.chart.files_ui(ui, &docs, self.active, dark) {
             self.active = id;
         }
-        if docs.len() < 2 {
-            ui.label(RichText::new(&d.name).weak());
-        }
         let mut missing = vec![];
         let n = d.view.n_cols();
         // Breite Dateien: Namen nur für sichtbare Einträge bilden.
@@ -938,25 +989,25 @@ impl App {
             let u = d.view.col_unit(c);
             if u.is_empty() { d.view.col_name(c) } else { format!("{} [{u}]", d.view.col_name(c)) }
         };
-        super::section(ui, "x", "X-Achse", true, |ui| {
+        kit::section(ui, "x", "X-Achse", true, |ui| {
             if d.ready() {
                 let mut x = self.chart.x_of(&docs, d);
-                if super::axis_picker(ui, "diagramm", &d.view, &mut x, "Zeilennummer") {
+                if super::axis_picker(ui, "Spalte", &d.view, &mut x, "Zeilennummer") {
                     missing = self.chart.set_x(&docs, d.id, x);
                 }
             }
         });
         let mut toggle = None;
-        super::section(ui, "y", "Y-Werte", true, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.col_filter).hint_text("Filtern …").desired_width(f32::INFINITY));
+        kit::section(ui, "y", format!("Y-Werte ({} Spalten)", thousands(n as u64)), true, |ui| {
+            kit::wide(ui, egui::TextEdit::singleline(&mut self.col_filter).hint_text("Spalte suchen …"));
             let f = self.col_filter.to_lowercase();
             let list: Vec<usize> =
                 if f.is_empty() { (0..n).collect() } else { (0..n).filter(|&c| name(c).to_lowercase().contains(&f)).take(5000).collect() };
-            let h = ui.spacing().interact_size.y;
-            egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, h, list.len(), |ui, r| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, kit::ROW - 2.0, list.len(), |ui, r| {
                 for &c in &list[r] {
                     let mut on = self.chart.has(d.id, d.view.col_src(c));
-                    if ui.checkbox(&mut on, name(c)).changed() {
+                    if kit::check_row(ui, &mut on, &name(c)).changed() {
                         toggle = Some(c);
                     }
                 }
@@ -972,63 +1023,67 @@ impl App {
 
     fn table_ui(&mut self, ui: &mut Ui) {
         let Some(i) = self.pos(self.active) else { return };
-        egui::Panel::top("formelzeile").show(ui, |ui| self.formula_bar(ui, i));
+        bar("formelzeile", ui, 30.0, kit::of(ui).surface).show(ui, |ui| self.formula_bar(ui, i));
         let o = &mut self.open[i];
-        let actions = table::show(ui, &mut o.doc, &mut o.table);
-        for a in actions {
-            let d = &self.open[i].doc;
-            let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
-            match a {
-                Action::PlotY(r) => {
-                    let many = r.len() > 20;
-                    for c in r.take(20) {
-                        if !self.chart.has(d.id, d.view.col_src(c)) {
-                            self.chart.toggle(&docs, d.id, c);
-                        }
-                    }
-                    self.mode = Mode::Chart;
-                    if many {
-                        self.say("Es wurden die ersten 20 Spalten übernommen. Für viele Spalten eignet sich die Heatmap.");
-                    }
-                }
-                Action::PlotX(s) => {
-                    self.chart.set_x(&docs, d.id, Axis::Col(s));
-                    self.say("X-Achse gesetzt.");
-                }
-                Action::Formula(c) => self.formula = Some(FormulaDialog::new(d, c, self.chart.targets(d.id))),
-                Action::Heatmap(rows, cols) => {
-                    let o = &mut self.open[i];
-                    let s = o.surface.get_or_insert_with(|| Surface::new(&o.doc));
-                    match s.set_range(&o.doc, &super::surface::range_text(&rows, &cols)) {
-                        Ok(()) => self.mode = Mode::Heatmap,
-                        Err(e) => self.fail(e),
-                    }
-                }
-                Action::Filter(col) => {
-                    self.filter = Some(FilterDialog::new(d.id, col, self.chart.targets(d.id)));
-                }
-                Action::Import(c) => self.open_import(c),
-                Action::Reparsed => self.chart.reparsed(d),
-                Action::Error(m) => self.fail(m),
-                Action::Message(m) => self.say(m),
-            }
+        for a in table::show(ui, &mut o.doc, &mut o.table) {
+            self.act(i, a);
         }
     }
 
-    /// Zellname, Formel oder Inhalt der aktiven Zelle und die Rechenwerkzeuge.
+    fn act(&mut self, i: usize, a: Action) {
+        let d = &self.open[i].doc;
+        let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+        match a {
+            Action::PlotY(r) => {
+                let many = r.len() > 20;
+                for c in r.take(20) {
+                    if !self.chart.has(d.id, d.view.col_src(c)) {
+                        self.chart.toggle(&docs, d.id, c);
+                    }
+                }
+                self.mode = Mode::Chart;
+                if many {
+                    self.say("Es wurden die ersten 20 Spalten übernommen. Für viele Spalten eignet sich die Heatmap.");
+                }
+            }
+            Action::PlotX(s) => {
+                self.chart.set_x(&docs, d.id, Axis::Col(s));
+                self.say("X-Achse gesetzt.");
+            }
+            Action::Formula(c) => self.formula = Some(FormulaDialog::new(d, c, self.chart.targets(d.id))),
+            Action::Heatmap(rows, cols) => {
+                let o = &mut self.open[i];
+                let s = o.surface.get_or_insert_with(|| Surface::new(&o.doc));
+                match s.set_range(&o.doc, &super::surface::range_text(&rows, &cols)) {
+                    Ok(()) => self.mode = Mode::Heatmap,
+                    Err(e) => self.fail(e),
+                }
+            }
+            Action::Filter(col) => self.filter = Some(FilterDialog::new(d.id, col, self.chart.targets(d.id))),
+            Action::Import(c) => self.open_import(c),
+            Action::Reparsed => self.chart.reparsed(d),
+            Action::Error(m) => self.fail(m),
+            Action::Message(m) => self.say(m),
+        }
+    }
+
+    /// Zellname, Funktionen und Formel oder Inhalt der aktiven Zelle, angeordnet wie in Excel.
     fn formula_bar(&mut self, ui: &mut Ui, i: usize) {
         let o = &mut self.open[i];
         let cell = (o.table.cursor.0, o.table.cursor.1);
-        let cols = o.table.selection().1;
         let d = &mut o.doc;
         if d.view.n_cols() == 0 || d.view.n_rows() == 0 {
             return;
         }
         let in_col = cell.0 >= d.view.fmt.data_start && !d.view.is_edited(cell.0, cell.1);
-        let (mut column, mut filter, mut summary) = (false, false, None);
         let mut error = None;
-        ui.horizontal(|ui| {
-            ui.add_sized([62.0, 20.0], egui::Label::new(RichText::new(format!("{}{}", calc::letters(cell.1), cell.0 + 1)).strong()));
+        ui.horizontal_centered(|ui| {
+            let (name, _) = ui.allocate_exact_size(egui::vec2(96.0, kit::ROW - 2.0), egui::Sense::hover());
+            let v = ui.visuals();
+            let edge = v.widgets.inactive.bg_stroke;
+            ui.painter().rect(name, 2.0, v.extreme_bg_color, edge, egui::StrokeKind::Inside);
+            let at = format!("{}{}", calc::letters(cell.1), cell.0 + 1);
+            ui.painter().text(name.center(), egui::Align2::CENTER_CENTER, at, kit::bold(13.0), v.text_color());
             let own = d.cell_formula(cell.0, cell.1).map(|f| (f.0, f.1.map(str::to_owned)));
             let of_col = if own.is_none() && in_col { d.column_formula(cell.1).map(|f| (f.0, f.1.map(str::to_owned))) } else { None };
             let at = (d.id, cell.0, cell.1);
@@ -1038,21 +1093,22 @@ impl App {
             if !self.bar.editing || self.bar.at != at {
                 self.bar = FormulaBar { at, text: shown.clone(), editing: false };
             }
+            let hint = "Funktionen. Eine Formel beginnt mit =, z. B. =MITTELWERT(B22:B100) oder =MAX([Spaltenname]).";
+            let fx = kit::icon(ui, icons::FX, false).on_hover_text(hint);
+            if let Some(Some(t)) = kit::menu(&fx, function_menu) {
+                if !self.bar.text.starts_with('=') {
+                    self.bar.text = "=".into();
+                }
+                self.bar.text += &t;
+                self.bar.editing = true;
+            }
             if is_col {
                 ui.label(RichText::new("Spaltenformel").weak()).on_hover_text("Gilt für alle Zeilen dieser Spalte");
             }
-            ui.menu_button("fx", |ui| {
-                if let Some(t) = function_menu(ui) {
-                    if !self.bar.text.starts_with('=') {
-                        self.bar.text = "=".into();
-                    }
-                    self.bar.text += &t;
-                    self.bar.editing = true;
-                }
-            })
-            .response
-            .on_hover_text("Funktionen. Eine Formel beginnt mit =, z. B. =MITTELWERT(B22:B100) oder =MAX([Spaltenname]).");
-            let w = (ui.available_width() - 470.0).max(160.0);
+            if let Some(e) = cur.and_then(|f| f.1) {
+                ui.colored_label(ui.visuals().error_fg_color, "⚠").on_hover_text(e);
+            }
+            let w = ui.available_width();
             let r = super::complete::formula_edit(ui, egui::Id::unique("formelfeld"), &mut self.bar.text, w, d, false);
             self.bar.editing |= r.has_focus();
             let enter = ui.input(|i| i.key_pressed(Key::Enter));
@@ -1071,51 +1127,9 @@ impl App {
                 self.bar.editing = done.is_err() && enter;
                 error = done.err();
             }
-            if let Some(e) = cur.and_then(|f| f.1) {
-                ui.colored_label(ui.visuals().error_fg_color, "⚠").on_hover_text(e);
-            }
-            column = ui.button("➕ Berechnete Spalte").on_hover_text("Neue Spalte aus einer Formel, z. B. [Kraft] * 2").clicked();
-            filter = ui.button("∿ Filtern").on_hover_text("Glättet oder filtert die Spalte der aktiven Zelle").clicked();
-            ui.menu_button("Σ Kennwertzeile", |ui| {
-                ui.label(RichText::new(if cols.len() > 1 { "Für die markierten Spalten" } else { "Für alle Zahlenspalten" }).weak());
-                for (f, n) in [
-                    ("SUMME", "Summe"),
-                    ("MITTELWERT", "Mittelwert"),
-                    ("MIN", "Minimum"),
-                    ("MAX", "Maximum"),
-                    ("SPANNE", "Spanne"),
-                    ("MEDIAN", "Median"),
-                    ("STABW", "Standardabweichung"),
-                    ("EFFEKTIVWERT", "Effektivwert"),
-                    ("ANZAHL", "Anzahl"),
-                ] {
-                    if ui.button(n).clicked() {
-                        summary = Some((f, n));
-                    }
-                }
-            })
-            .response
-            .on_hover_text("Fügt direkt über den Daten eine Zeile ein, die den Kennwert je Spalte berechnet.");
         });
         if let Some(e) = error {
             self.fail(e);
-        }
-        let o = &mut self.open[i];
-        if column {
-            self.formula = Some(FormulaDialog::new(&o.doc, cell.1, self.chart.targets(o.doc.id)));
-        }
-        if filter {
-            self.filter = Some(FilterDialog::new(o.doc.id, cell.1, self.chart.targets(o.doc.id)));
-        }
-        if let Some((f, n)) = summary {
-            let list: Vec<usize> = if cols.len() > 1 { cols.collect() } else { (0..o.doc.view.n_cols()).collect() };
-            match if list.len() > 500 { Err("Markiere höchstens 500 Spalten.".into()) } else { o.doc.add_summary(f, n, &list) } {
-                Ok(row) => {
-                    o.table.go_to((row, cell.1));
-                    self.say(format!("Zeile „{n}“ über den Daten eingefügt."));
-                }
-                Err(e) => self.fail(e),
-            }
         }
     }
 
@@ -1153,56 +1167,40 @@ impl App {
         let Some(i) = self.pos(e.doc) else { return };
         let (nr, nc) = (self.open[i].doc.view.n_data_rows().max(1), self.open[i].doc.view.n_cols());
         let (mut keep, mut go) = (true, false);
-        window("Exportieren").open(&mut keep).show(ctx, |ui| {
-            egui::Grid::new("export").num_columns(2).show(ui, |ui| {
-                ui.label("Trennzeichen");
-                delim_combo(ui, "ed", &mut e.opts.delim);
-                ui.end_row();
-                ui.label("Dezimaltrenner");
-                decimal_combo(ui, "ez", &mut e.opts.decimal);
-                ui.end_row();
-                ui.label("Kodierung");
-                enc_combo(ui, "ek", &mut e.opts.enc);
-                ui.end_row();
-                ui.label("");
-                ui.add_enabled(e.opts.enc == Enc::Utf8, egui::Checkbox::new(&mut e.opts.bom, "Für Excel kennzeichnen (BOM)"));
-                ui.end_row();
-                ui.label("Metadaten");
-                ui.checkbox(&mut e.opts.meta, "Zeilen vor der Tabelle mitschreiben");
-                ui.end_row();
-                ui.label("Datenzeilen");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut e.all_rows, "alle");
-                    ui.add_enabled_ui(!e.all_rows, |ui| {
-                        ui.add(super::num(&mut e.rows.0).range(1..=nr));
-                        ui.label("bis");
-                        ui.add(super::num(&mut e.rows.1).range(e.rows.0..=nr));
+        kit::window("Exportieren").open(&mut keep).show(ctx, |ui| {
+            ui.set_width(400.0);
+            let (w, o) = (120.0, &mut e.opts);
+            kit::prop_w(ui, w, "Trennzeichen", "", |ui| delim_combo(ui, "ed", &mut o.delim));
+            kit::prop_w(ui, w, "Dezimaltrenner", "", |ui| decimal_combo(ui, "ez", &mut o.decimal));
+            kit::prop_w(ui, w, "Kodierung", "", |ui| enc_combo(ui, "ek", &mut o.enc));
+            kit::prop_w(ui, w, "", "", |ui| {
+                ui.add_enabled(o.enc == Enc::Utf8, egui::Checkbox::new(&mut o.bom, "Für Excel kennzeichnen (BOM)"));
+            });
+            kit::prop_w(ui, w, "Metadaten", "", |ui| ui.checkbox(&mut o.meta, "Zeilen vor der Tabelle mitschreiben"));
+            for (n, all, (a, b), max) in [("Datenzeilen", &mut e.all_rows, (&mut e.rows.0, &mut e.rows.1), nr)] {
+                kit::prop_w(ui, w, n, "", |ui| {
+                    ui.checkbox(all, "alle");
+                    ui.add_enabled_ui(!*all, |ui| {
+                        let low = *a;
+                        kit::span(ui, |ui, k| if k == 0 { ui.add(super::num(a).range(1..=max)) } else { ui.add(super::num(b).range(low..=max)) })
                     });
                 });
-                ui.end_row();
-                ui.label("Ausdünnen");
-                ui.horizontal(|ui| {
-                    ui.label("jede");
-                    ui.add(super::num(&mut e.opts.step).range(1..=1_000_000));
-                    ui.label(". Zeile");
+            }
+            kit::prop_w(ui, w, "Spalten", "", |ui| {
+                ui.checkbox(&mut e.all_cols, "alle");
+                ui.add_enabled_ui(!e.all_cols, |ui| {
+                    let (a, b) = (&mut e.cols.0, &mut e.cols.1);
+                    let low = *a;
+                    kit::span(ui, |ui, k| if k == 0 { ui.add(super::num(a).range(1..=nc)) } else { ui.add(super::num(b).range(low..=nc)) })
                 });
-                ui.end_row();
-                ui.label("Spalten");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut e.all_cols, "alle");
-                    ui.add_enabled_ui(!e.all_cols, |ui| {
-                        ui.add(super::num(&mut e.cols.0).range(1..=nc));
-                        ui.label("bis");
-                        ui.add(super::num(&mut e.cols.1).range(e.cols.0..=nc));
-                    });
-                });
-                ui.end_row();
+            });
+            kit::prop_w(ui, w, "Ausdünnen", "1 schreibt jede Zeile, 10 nur jede zehnte.", |ui| {
+                kit::wide(ui, super::num(&mut e.opts.step).range(1..=1_000_000).prefix("jede ").suffix(". Zeile"))
             });
             if e.opts.delim == b',' && e.opts.decimal == b',' {
-                ui.label("Komma ist Trennzeichen und Dezimaltrenner zugleich. Zahlen werden deshalb in Anführungszeichen gesetzt.");
+                kit::note(ui, "Komma ist Trennzeichen und Dezimaltrenner zugleich. Zahlen werden deshalb in Anführungszeichen gesetzt.");
             }
-            ui.add_space(6.0);
-            go = ui.button("Speichern unter …").clicked();
+            go = kit::footer(ui, "Speichern unter …", true);
         });
         if go {
             let d = &self.open[i].doc;
@@ -1230,41 +1228,36 @@ impl App {
         let mut keep = true;
         let mut go = false;
         let files = self.file_items(f.doc);
-        window("Berechnete Spalte").open(&mut keep).default_width(620.0).show(ctx, |ui| {
-            ui.label("Formel");
+        kit::window("Berechnete Spalte").open(&mut keep).show(ctx, |ui| {
+            ui.set_width(600.0);
             let w = ui.available_width();
             let r = super::complete::formula_edit(ui, FormulaDialog::field(), &mut f.text, w, &self.open[i].doc, true);
             go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.horizontal(|ui| {
+            kit::row(ui, |ui| {
                 if ui.button("Spalte einfügen").on_hover_text("Öffnet die Liste der Spalten. Weitertippen filtert sie.").clicked() {
                     f.text.push('[');
                     super::complete::focus_end(ui.ctx(), FormulaDialog::field(), &f.text);
                 }
-                ui.menu_button("Funktion einfügen", |ui| {
+                ui.menu_button("Funktion einfügen ⏷", |ui| {
                     if let Some(t) = function_menu(ui) {
                         f.text += &t;
                     }
                 });
             });
-            ui.label(
-                RichText::new("Tippe einen Teil des Spaltennamens, wähle mit ↑ ↓ und übernimm mit Enter. Beispiel: ([Kraft] - B3) * 9,81").weak(),
-            );
+            kit::note(ui, "Tippe einen Teil des Spaltennamens, wähle mit ↑ ↓ und übernimm mit Enter. Beispiel: ([Kraft] - B3) * 9,81");
             ui.add_space(4.0);
-            ui.radio_value(&mut f.replace, false, "Als neue Spalte rechts daneben, rechnet bei Änderungen mit");
-            ui.radio_value(&mut f.replace, true, format!("„{}“ durch das Ergebnis ersetzen (einmalig)", v.col_name(f.col)));
-            if !f.replace {
-                ui.horizontal(|ui| {
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut f.name);
-                });
-            }
+            kit::row(ui, |ui| ui.radio_value(&mut f.replace, false, "Als neue Spalte rechts daneben, rechnet bei Änderungen mit"));
+            let t = format!("„{}“ durch das Ergebnis ersetzen (einmalig)", v.col_name(f.col));
+            kit::row(ui, |ui| ui.radio_value(&mut f.replace, true, t));
+            ui.add_enabled_ui(!f.replace, |ui| {
+                kit::prop_w(ui, 60.0, "Name", "", |ui| kit::wide(ui, egui::TextEdit::singleline(&mut f.name)));
+            });
             ui.add_space(4.0);
             super::pick_files(ui, "Anlegen in", &files, f.doc, &mut f.files);
             if let Some(e) = &f.error {
-                ui.colored_label(ui.visuals().error_fg_color, e);
+                kit::error(ui, e);
             }
-            ui.add_space(6.0);
-            go |= ui.button("Berechnen").clicked();
+            go |= kit::footer(ui, "Berechnen", true);
         });
         if go {
             match self.add_formula(&f) {
@@ -1337,30 +1330,28 @@ impl App {
         let name = self.open[i].doc.view.col_name(f.col);
         let (mut keep, mut go) = (true, false);
         let files = self.file_items(f.doc);
-        window("Spalte filtern").open(&mut keep).default_width(340.0).show(ctx, |ui| {
-            ui.label(RichText::new(&name).strong());
+        kit::window("Spalte filtern").open(&mut keep).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.add(egui::Label::new(RichText::new(&name).font(kit::bold(13.0))).truncate());
             super::chart::steps_ui(ui, &mut f.steps, f.rate);
             if f.steps.iter().any(Step::needs_rate) {
-                ui.horizontal(|ui| {
-                    let mut auto = f.rate.is_none();
-                    if ui.checkbox(&mut auto, "Abtastrate aus der X-Achse des Diagramms").changed() {
-                        f.rate = (!auto).then_some(1000.0);
-                    }
-                    if let Some(r) = &mut f.rate {
-                        ui.add(super::num(r).range(1e-9..=1e12).suffix(" Hz"));
-                    }
-                });
+                let mut auto = f.rate.is_none();
+                if kit::check_row(ui, &mut auto, "Abtastrate aus der X-Achse des Diagramms").changed() {
+                    f.rate = (!auto).then_some(1000.0);
+                }
+                if let Some(r) = &mut f.rate {
+                    kit::prop(ui, "Abtastrate", "", |ui| kit::wide(ui, super::num(r).range(1e-9..=1e12).suffix(" Hz")));
+                }
             }
             ui.separator();
-            ui.radio_value(&mut f.replace, false, "Als neue Spalte rechts daneben");
-            ui.radio_value(&mut f.replace, true, "Spalte ersetzen");
+            kit::row(ui, |ui| ui.radio_value(&mut f.replace, false, "Als neue Spalte rechts daneben"));
+            kit::row(ui, |ui| ui.radio_value(&mut f.replace, true, "Spalte ersetzen"));
             super::pick_files(ui, "Anwenden in", &files, f.doc, &mut f.files);
             if let Some(e) = &f.error {
-                ui.colored_label(ui.visuals().error_fg_color, e);
+                kit::error(ui, e);
             }
-            ui.add_space(4.0);
-            go = ui.add_enabled(!f.steps.is_empty() && self.computing.is_empty(), egui::Button::new("Anwenden")).clicked();
-            ui.label(RichText::new("Mit sofortiger Vorschau geht das im Diagramm unter „Vorverarbeitung“.").weak());
+            kit::note(ui, "Mit sofortiger Vorschau geht das im Diagramm unter „Vorverarbeitung“.");
+            go = kit::footer(ui, "Anwenden", !f.steps.is_empty() && self.computing.is_empty());
         });
         if go {
             let places = self.places(f.doc, f.col, &f.files);
@@ -1404,7 +1395,7 @@ impl App {
         let mut keep = true;
         let mut done = None;
         let files = self.file_items(m.doc);
-        window("Einlesen").open(&mut keep).default_width(800.0).show(ctx, |ui| done = m.ui(ui, &self.open[i].doc, &files));
+        kit::window("Einlesen").open(&mut keep).default_width(820.0).show(ctx, |ui| done = m.ui(ui, &self.open[i].doc, &files));
         let Some(read) = done else {
             if keep {
                 self.import = Some(m);
@@ -1442,11 +1433,13 @@ impl App {
     fn about_dialog(&mut self, ctx: &Context) {
         let mut open = self.about;
         let mut restart = false;
-        window("Info").open(&mut open).show(ctx, |ui| {
-            ui.heading("tiny_csv");
-            ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-            ui.label("Werkzeug für Messdaten im CSV-Format. MIT-Lizenz.");
-            ui.hyperlink_to("Projektseite auf GitHub", env!("CARGO_PKG_REPOSITORY"));
+        kit::window("Info").open(&mut open).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new("tiny_csv").font(kit::bold(20.0)));
+            kit::prop(ui, "Version", "", |ui| ui.label(env!("CARGO_PKG_VERSION")));
+            kit::prop(ui, "Zweck", "", |ui| ui.label("Werkzeug für Messdaten im CSV-Format"));
+            kit::prop(ui, "Lizenz", "", |ui| ui.label("MIT"));
+            kit::prop(ui, "Projektseite", "", |ui| ui.hyperlink_to("GitHub", env!("CARGO_PKG_REPOSITORY")));
             ui.separator();
             restart = self.updater.ui(ui);
             ui.checkbox(&mut self.settings.auto_update, "Beim Start nach Updates suchen (Anfrage an GitHub)");
@@ -1477,15 +1470,16 @@ impl App {
         };
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("frage")).show(ctx, |ui| {
-            ui.set_max_width(380.0);
+            ui.set_width(400.0);
             ui.label(text);
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Abbrechen").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                    answer = Some(false);
-                }
-                if ui.button(yes).clicked() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if kit::primary(ui, yes, true) {
                     answer = Some(true);
+                }
+                let no = egui::Button::new("Abbrechen").min_size(egui::vec2(96.0, 26.0));
+                if ui.add(no).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    answer = Some(false);
                 }
             });
         });
@@ -1539,9 +1533,9 @@ impl App {
     fn welcome(&mut self, ui: &mut Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space(ui.available_height() * 0.25);
-            ui.heading("CSV-Datei hierher ziehen");
+            ui.label(RichText::new("CSV-Datei hierher ziehen").font(kit::bold(20.0)));
             ui.add_space(6.0);
-            if ui.button("📂 Datei öffnen").clicked() {
+            if kit::primary(ui, "Datei öffnen", true) {
                 self.open_dialog();
             }
             let recent = self.settings.recent.clone();
@@ -1572,8 +1566,8 @@ impl App {
         if frames == 1 {
             self.mode = match mode.as_str() {
                 "tabelle" => Mode::Table,
-                "heatmap" | "heatmap-zeit" => Mode::Heatmap,
-                "3d" | "3d-zeit" => Mode::Solid,
+                "heatmap" | "heatmap-zeit" | "ausreisser" | "glatt" => Mode::Heatmap,
+                "3d" | "3d-zeit" | "3d-alle" => Mode::Solid,
                 _ => Mode::Chart,
             };
             match mode.as_str() {
@@ -1605,9 +1599,11 @@ impl App {
                 for d in &docs {
                     self.chart.join(&docs, self.active, d.id);
                 }
-                self.chart.toggle(&docs, self.active, 1);
+                let v = &self.open[0].doc.view;
+                let first = (1..v.n_cols()).find(|c| v.kind(*c) == crate::core::detect::Kind::Number).unwrap_or(0);
+                self.chart.toggle(&docs, self.active, first);
                 if matches!(mode.as_str(), "getrennt" | "spalten") {
-                    self.chart.toggle(&docs, self.active, 3);
+                    self.chart.toggle(&docs, self.active, first + 1);
                 }
                 self.chart.demo(&mode);
                 self.chart.form = match mode.as_str() {
@@ -1629,7 +1625,7 @@ impl App {
             f.text = "2 * [kraft".into();
             super::complete::focus_end(ctx, FormulaDialog::field(), &f.text);
         }
-        self.open.iter_mut().filter_map(|o| o.surface.as_mut()).for_each(|s| s.demo());
+        self.open.iter_mut().filter_map(|o| o.surface.as_mut()).for_each(|s| s.demo(&mode, frames));
         if mode.ends_with("-zeit") && frames == 30 {
             for o in &mut self.open {
                 if let (Some(s), Some(t)) = (&mut o.surface, o.doc.view.date_clock()) {
@@ -1685,8 +1681,18 @@ fn function_menu(ui: &mut Ui) -> Option<String> {
     pick
 }
 
-fn window(title: &str) -> egui::Window<'_> {
-    egui::Window::new(title).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(egui::pos2(640.0, 360.0))
+/// Leiste fester Höhe über die ganze Breite
+fn bar(id: &'static str, ui: &Ui, height: f32, fill: Color32) -> egui::Panel {
+    let _ = ui;
+    let side = if matches!(id, "ansichten" | "dateien") { 0 } else { 8 };
+    let frame = egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(side, 0));
+    egui::Panel::top(id).exact_size(height).resizable(false).frame(frame)
+}
+
+/// Leiste unter einer Ansicht: was von den Daten gerade zu sehen ist
+fn strip(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let frame = egui::Frame::new().fill(kit::of(ui).surface).inner_margin(egui::Margin::symmetric(10, 2));
+    egui::Panel::bottom("vollstaendigkeit").exact_size(28.0).resizable(false).frame(frame).show(ui, add);
 }
 
 impl eframe::App for App {
@@ -1716,26 +1722,24 @@ impl eframe::App for App {
             chart.update(&open.iter().map(|o| &o.doc).collect::<Vec<_>>());
         }
 
-        egui::Panel::top("werkzeuge").show(root, |ui| {
-            ui.add_space(3.0);
-            self.toolbar(ui);
-            if !self.open.is_empty() {
-                self.tabs(ui);
-            }
-            if self.find.open {
-                self.find_bar(ui);
-            }
-            ui.add_space(2.0);
+        let c = kit::of(root);
+        bar("ansichten", root, VIEWS_H, c.chrome).show(root, |ui| self.views(ui));
+        bar("werkzeuge", root, kit::RIBBON + 8.0, c.surface).show(root, |ui| {
+            ui.add_space(5.0);
+            self.ribbon(ui);
         });
-        egui::Panel::bottom("status").show(root, |ui| {
-            ui.add_space(2.0);
-            self.status(ui);
-            ui.add_space(2.0);
-        });
+        if !self.open.is_empty() {
+            bar("dateien", root, TABS_H, c.chrome).show(root, |ui| self.tabs(ui));
+        }
+        if self.find.open && !self.open.is_empty() {
+            bar("suche", root, 34.0, c.surface).show(root, |ui| self.find_bar(ui));
+        }
+        egui::Panel::bottom("status").exact_size(24.0).frame(egui::Frame::new().fill(c.chrome)).show(root, |ui| self.status(ui));
         let dark = root.visuals().dark_mode;
+        let side = kit::side_frame(root);
         if !self.open.is_empty() && self.mode == Mode::Chart {
-            egui::Panel::left("spalten").default_size(210.0).min_size(150.0).show(root, |ui| self.column_panel(ui));
-            let req = egui::Panel::right("kurven").default_size(270.0).min_size(220.0).show(root, |ui| {
+            egui::Panel::left("leiste_links").default_size(250.0).min_size(190.0).frame(side).show(root, |ui| self.column_panel(ui));
+            let req = egui::Panel::right("leiste_kurven").default_size(290.0).min_size(250.0).frame(side).show(root, |ui| {
                 let Self { chart, open, .. } = self;
                 chart.side_panel(ui, &open.iter().map(|o| &o.doc).collect::<Vec<_>>(), dark)
             });
@@ -1753,15 +1757,14 @@ impl eframe::App for App {
             let three_d = self.mode == Mode::Solid;
             if o.doc.ready() {
                 let s = o.surface.get_or_insert_with(|| Surface::new(&o.doc));
-                egui::Panel::right("raster")
-                    .default_size(260.0)
-                    .min_size(230.0)
+                egui::Panel::right("leiste_raster")
+                    .default_size(290.0)
+                    .min_size(250.0)
+                    .frame(side)
                     .show(root, |ui| s.side_panel(ui, &o.doc, three_d, o.table.selection()));
             }
         }
-        let bg = if dark { Color32::from_gray(25) } else { Color32::WHITE };
-        let margin = if self.mode == Mode::Table && !self.open.is_empty() { 0 } else { 6 };
-        let central = egui::CentralPanel::default().frame(egui::Frame::new().fill(bg).inner_margin(margin));
+        let central = egui::CentralPanel::default().frame(egui::Frame::new().fill(root.visuals().extreme_bg_color));
         central.show(root, |ui| {
             let Some(i) = self.pos(self.active) else {
                 if self.opening.is_empty() {
@@ -1774,15 +1777,18 @@ impl eframe::App for App {
             match self.mode {
                 Mode::Table => self.table_ui(ui),
                 Mode::Chart => {
-                    ui.horizontal_wrapped(|ui| {
+                    strip(ui, |ui| self.chart.strip(ui));
+                    if self.chart.needs_notice() {
                         let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
-                        self.chart.toolbar(ui, &docs, &mut self.split);
-                    });
+                        self.chart.notice(ui, &docs);
+                    }
                     if self.split {
-                        egui::Panel::bottom("tabelle_unten").resizable(true).default_size(220.0).min_size(100.0).show(ui, |ui| self.table_ui(ui));
+                        let f = egui::Frame::new();
+                        let p = egui::Panel::bottom("tabelle_unten").resizable(true).default_size(220.0).min_size(100.0).frame(f);
+                        p.show(ui, |ui| self.table_ui(ui));
                     }
                     let Self { chart, open, .. } = self;
-                    chart.show(ui, &open.iter().map(|o| &o.doc).collect::<Vec<_>>(), dark);
+                    egui::Frame::new().inner_margin(AROUND).show(ui, |ui| chart.show(ui, &open.iter().map(|o| &o.doc).collect::<Vec<_>>(), dark));
                 }
                 Mode::Heatmap | Mode::Solid => {
                     let o = &mut self.open[i];
@@ -1790,8 +1796,9 @@ impl eframe::App for App {
                         ui.centered_and_justified(|ui| ui.add(egui::Spinner::new().size(28.0)));
                         return;
                     };
+                    strip(ui, |ui| s.strip(ui, self.mode == Mode::Solid));
                     if self.mode == Mode::Heatmap {
-                        s.heatmap(ui, &o.doc, self.budget);
+                        egui::Frame::new().inner_margin(8).show(ui, |ui| s.heatmap(ui, &o.doc, self.budget));
                     } else if let Some(rs) = frame.wgpu_render_state() {
                         s.solid(ui, &o.doc, rs, &mut self.gpu, self.budget);
                     }
@@ -1799,6 +1806,13 @@ impl eframe::App for App {
             }
         });
         self.dialogs(&ctx);
+        if matches!(self.mode, Mode::Heatmap | Mode::Solid) {
+            if let Some(o) = self.pos(self.active).map(|i| &mut self.open[i]) {
+                if let Some(s) = &mut o.surface {
+                    s.windows(&ctx, &o.doc);
+                }
+            }
+        }
 
         if let Some((text, error, since)) = &self.toast {
             let age = since.elapsed();

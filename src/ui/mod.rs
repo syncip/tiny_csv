@@ -3,7 +3,9 @@ mod chart;
 mod colors;
 mod complete;
 mod gpu;
+mod icons;
 mod import;
+mod kit;
 mod surface;
 mod table;
 #[cfg(test)]
@@ -12,7 +14,8 @@ mod tests;
 use crate::core::detect::Kind;
 use crate::core::parse::civil_from_days;
 use crate::core::view::{Axis, View};
-use eframe::egui::{self, ComboBox, DragValue, Ui, emath::Numeric};
+use eframe::egui::{self, DragValue, Ui, emath::Numeric};
+use kit::section;
 
 /// Zahlenfeld, das Komma und Punkt annimmt und mit Komma anzeigt.
 fn num<N: Numeric>(v: &mut N) -> DragValue<'_> {
@@ -73,7 +76,7 @@ fn time_grid(i: egui_plot::GridInput) -> [f64; 3] {
 }
 
 /// Auswahl einer Achse: laufende Nummer, eine Spalte oder Datum + Uhrzeit aus zwei Spalten.
-fn axis_picker(ui: &mut Ui, id: &str, v: &View, axis: &mut Axis, row: &str) -> bool {
+fn axis_picker(ui: &mut Ui, label: &str, v: &View, axis: &mut Axis, row: &str) -> bool {
     let before = *axis;
     let n = v.n_cols();
     let title = |a: Axis| match a {
@@ -83,27 +86,31 @@ fn axis_picker(ui: &mut Ui, id: &str, v: &View, axis: &mut Axis, row: &str) -> b
     };
     let list = |ui: &mut Ui, pick: &mut dyn FnMut(&mut Ui, usize)| {
         // Nur sichtbare Einträge aufbauen: Scannerdateien haben Tausende Spalten.
-        let h = ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
+        let h = ui.spacing().interact_size.y;
         egui::ScrollArea::vertical().max_height(320.0).show_rows(ui, h, n, |ui, rows| rows.for_each(|c| pick(ui, c)));
     };
-    let w = (ui.available_width() - 8.0).clamp(90.0, 220.0);
-    ComboBox::from_id_salt((id, "achse")).width(w).truncate().selected_text(title(*axis)).show_ui(ui, |ui| {
-        ui.set_min_width(200.0);
-        ui.selectable_value(axis, Axis::Row, row);
-        let pair = if let Axis::Pair(..) = *axis { *axis } else { v.date_clock().unwrap_or(Axis::Pair(v.col_src(0), v.col_src(1.min(n.max(1) - 1)))) };
-        if n > 1 {
-            ui.selectable_value(axis, pair, "Datum + Uhrzeit (zwei Spalten)");
-        }
-        ui.separator();
-        list(ui, &mut |ui, c| {
-            ui.selectable_value(axis, Axis::Col(v.col_src(c)), v.col_name(c));
+    kit::prop(ui, label, "", |ui| {
+        kit::combo(ui, (label, "achse"), title(*axis), |ui| {
+            ui.set_min_width(200.0);
+            ui.selectable_value(axis, Axis::Row, row);
+            let pair = if let Axis::Pair(..) = *axis {
+                *axis
+            } else {
+                v.date_clock().unwrap_or(Axis::Pair(v.col_src(0), v.col_src(1.min(n.max(1) - 1))))
+            };
+            if n > 1 {
+                ui.selectable_value(axis, pair, "Datum + Uhrzeit (zwei Spalten)");
+            }
+            ui.separator();
+            list(ui, &mut |ui, c| {
+                ui.selectable_value(axis, Axis::Col(v.col_src(c)), v.col_name(c));
+            });
         });
     });
     if let Axis::Pair(d, t) = axis {
         for (c, name) in [(d, "Datum"), (t, "Uhrzeit")] {
-            ui.horizontal(|ui| {
-                ui.label(name);
-                ComboBox::from_id_salt((id, name)).width((w - 56.0).max(70.0)).truncate().selected_text(title(Axis::Col(*c))).show_ui(ui, |ui| {
+            kit::prop(ui, &format!("    {name}"), "", |ui| {
+                kit::combo(ui, (label, name), title(Axis::Col(*c)), |ui| {
                     ui.set_min_width(180.0);
                     list(ui, &mut |ui, k| {
                         ui.selectable_value(c, v.col_src(k), v.col_name(k));
@@ -115,24 +122,22 @@ fn axis_picker(ui: &mut Ui, id: &str, v: &View, axis: &mut Axis, row: &str) -> b
     *axis != before
 }
 
+/// Teilstrich einer Zeitachse: Das Datum steht nur am ersten und wenn der Tag wechselt.
+fn fmt_mark(m: egui_plot::GridMark, range: &std::ops::RangeInclusive<f64>, kind: Kind, plain: fn(f64) -> String) -> String {
+    if !kind.is_time() {
+        return plain(m.value);
+    }
+    let day = |t: f64| (t / 86400.0).floor();
+    let before = m.value - m.step_size;
+    let dated = m.step_size >= 86400.0 || before < *range.start() || day(before) != day(m.value);
+    let t = fmt_time(if dated { m.value } else { m.value - day(m.value) * 86400.0 }, m.step_size);
+    // Ganze Minuten brauchen keine Sekunden.
+    if (60.0..86400.0).contains(&m.step_size) { t.strip_suffix(":00").map(str::to_owned).unwrap_or(t) } else { t }
+}
+
 /// Beschriftung eines Achsenwerts.
 fn fmt_axis(v: f64, step: f64, kind: Kind, plain: fn(f64) -> String) -> String {
     if kind.is_time() { fmt_time(v, step) } else { plain(v) }
-}
-
-/// Aufklappbarer Abschnitt einer Seitenleiste.
-fn section<R>(ui: &mut Ui, id: &str, title: impl Into<String>, open: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
-    let head = egui::CollapsingHeader::new(egui::RichText::new(title).strong()).id_salt(id).default_open(open);
-    let r = head.show_unindented(ui, add).body_returned;
-    ui.add_space(2.0);
-    r
-}
-
-/// Menü, das beim Anklicken eines Eintrags offen bleibt.
-fn sticky_menu(ui: &mut Ui, title: impl Into<String>, add: impl FnOnce(&mut Ui)) -> egui::Response {
-    use egui::containers::menu::{MenuButton, MenuConfig};
-    let keep = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    MenuButton::new(format!("{} ⏷", title.into())).config(keep).ui(ui, add).0
 }
 
 /// Ziehen mit der mittleren Maustaste verschiebt die Ansicht, egal was die linke gerade tut.
@@ -160,21 +165,19 @@ fn pick_files(ui: &mut Ui, title: &str, files: &[FileItem], own: u64, on: &mut s
     if files.len() < 2 {
         return;
     }
-    section(ui, title, format!("{title} ({} von {} Dateien)", on.len(), files.len()), true, |ui| {
-        ui.horizontal(|ui| {
-            let same: Vec<u64> = files.iter().filter(|f| f.same).map(|f| f.id).collect();
-            if same.len() > 1 && ui.button(format!("Alle mit gleichem Kopf ({})", same.len())).clicked() {
-                on.extend(same);
-            }
-            if ui.button("Nur diese").clicked() {
-                on.retain(|id| *id == own);
-            }
-        });
-        egui::ScrollArea::vertical().id_salt(title).max_height(120.0).show(ui, |ui| {
+    section(ui, title, format!("{title} {} von {} Dateien", on.len(), files.len()), true, |ui| {
+        let same: Vec<u64> = files.iter().filter(|f| f.same).map(|f| f.id).collect();
+        let all = format!("Alle mit gleichem Kopf ({})", same.len());
+        match kit::buttons(ui, &[(&all, "", same.len() > 1), ("Nur diese", "", on.len() > 1)]) {
+            Some(0) => on.extend(same),
+            Some(_) => on.retain(|id| *id == own),
+            None => {}
+        }
+        egui::ScrollArea::vertical().id_salt(title).max_height(130.0).show(ui, |ui| {
             for f in files {
                 let mut v = on.contains(&f.id);
                 let label = if f.same { f.name.clone() } else { format!("{}  (anderer Kopf)", f.name) };
-                if ui.add_enabled(f.id != own, egui::Checkbox::new(&mut v, label)).changed() {
+                if ui.add_enabled_ui(f.id != own, |ui| kit::check_row(ui, &mut v, &label)).inner.changed() {
                     if v { on.insert(f.id) } else { on.remove(&f.id) };
                 }
             }

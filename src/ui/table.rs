@@ -202,7 +202,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
     let mut actions = vec![];
     let full = ui.available_rect_before_wrap();
     let id = ui.scope_id().with(("tabelle", doc.id));
-    let font = FontId::monospace(12.5);
+    let font = FontId::proportional(13.0);
     let (n_rows, n_cols) = (doc.view.n_rows(), doc.view.n_cols());
     let gutter = (n_rows.max(100).ilog10() as f32 + 1.0) * 8.0 + 18.0;
     let body = Rect::from_min_max(full.min + vec2(gutter, HEAD_H), full.max - vec2(BAR, BAR));
@@ -217,7 +217,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
         for c in 0..n_cols.min(200) {
             let first = doc.view.fmt.data_start;
             let longest = (first..(first + 20).min(n_rows)).map(|r| doc.view.cell(r, c).chars().count()).max().unwrap_or(0);
-            let w = longest.max(doc.view.col_name(c).chars().count()) as f32 * 7.2 + 18.0;
+            let w = (longest as f32 * 7.0).max((doc.view.col_name(c).chars().count() + doc.view.col_unit(c).chars().count() + 3) as f32 * 7.4) + 20.0;
             st.widths.insert(doc.view.col_src(c), w.clamp(DEFAULT_W.min(80.0), 320.0));
         }
     }
@@ -287,7 +287,8 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
     let text = vis.text_color();
     let weak = vis.weak_text_color();
     let line = Stroke::new(1.0, vis.widgets.noninteractive.bg_stroke.color.gamma_multiply(0.6));
-    let accent = vis.selection.bg_fill;
+    let colors = super::kit::of(ui);
+    let accent = colors.accent;
     let painter = ui.painter_at(full);
     let bp = ui.painter_at(body);
     let (sel_r, sel_c) = st.selection();
@@ -297,9 +298,9 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
     for r in rows.clone() {
         let y = y_of(r);
         let special = if Some(r) == fmt.header_row {
-            Some(accent.gamma_multiply(0.35))
+            Some(accent.gamma_multiply(0.2))
         } else if Some(r) == fmt.unit_row {
-            Some(accent.gamma_multiply(0.18))
+            Some(accent.gamma_multiply(0.1))
         } else if r < fmt.data_start {
             Some(vis.faint_bg_color)
         } else {
@@ -314,7 +315,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
         let y1 = y_of(sel_r.end);
         let sel = Rect::from_min_max(a.min, pos2(x_of(sel_c.end), y1)).intersect(body.expand(4.0));
         if sel.is_positive() {
-            bp.rect_filled(sel, 0.0, accent.gamma_multiply(0.22));
+            bp.rect_filled(sel, 0.0, accent.gamma_multiply(0.1));
             bp.rect_stroke(sel, 0.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
         }
     }
@@ -335,7 +336,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
                 continue;
             }
             if formula {
-                bp.rect_filled(rect.shrink(1.0), 0.0, accent.gamma_multiply(0.12));
+                bp.rect_filled(rect.shrink(1.0), 0.0, accent.gamma_multiply(0.08));
             } else if doc.view.is_edited(r, c) {
                 let t = rect.right_top();
                 bp.add(egui::Shape::convex_polygon(vec![t, t - vec2(6.0, 0.0), t + vec2(0.0, 6.0)], vis.warn_fg_color, Stroke::NONE));
@@ -369,12 +370,16 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
     gp.rect_filled(gutter_rect, 0.0, vis.faint_bg_color);
     for r in rows.clone() {
         let on = sel_r.contains(&r);
+        if on {
+            gp.rect_filled(Rect::from_min_size(pos2(gutter_rect.min.x, y_of(r)), vec2(gutter, ROW_H)), 0.0, accent.gamma_multiply(0.18));
+        }
+        gp.hline(gutter_rect.x_range(), y_of(r) + ROW_H, line);
         gp.text(
-            pos2(gutter_rect.max.x - 7.0, y_of(r) + ROW_H / 2.0),
-            Align2::RIGHT_CENTER,
+            pos2(gutter_rect.center().x, y_of(r) + ROW_H / 2.0),
+            Align2::CENTER_CENTER,
             r + 1,
-            FontId::monospace(11.0),
-            if on { text } else { weak },
+            FontId::proportional(11.5),
+            if on { accent } else { weak },
         );
     }
     let gr = ui.interact(gutter_rect, id.with("zeilen"), Sense::click_and_drag());
@@ -399,14 +404,24 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
         if sel_c.contains(&c) {
             hp.rect_filled(rect, 0.0, accent.gamma_multiply(0.18));
         }
-        let clip = hp.with_clip_rect(rect.shrink2(vec2(5.0, 0.0)).intersect(head));
-        clip.text(rect.min + vec2(6.0, 12.0), Align2::LEFT_CENTER, doc.view.col_name(c), FontId::proportional(13.0), text);
         let unit = doc.view.col_unit(c);
         let fx = if matches!(doc.view.col_src(c), ColSrc::Virt(k) if formulas.contains(&Target::Col(k))) { " · fx" } else { "" };
-        let sub = if unit.is_empty() { format!("{}{fx}", letters(c)) } else { format!("{}{fx} · {unit}", letters(c)) };
-        clip.text(rect.min + vec2(6.0, 28.0), Align2::LEFT_CENTER, sub, FontId::proportional(11.0), weak);
+        let ink = if sel_c.contains(&c) { accent } else { weak };
+        hp.with_clip_rect(rect.intersect(head)).text(
+            pos2(rect.center().x, rect.min.y + 9.0),
+            Align2::CENTER_CENTER,
+            format!("{}{fx}", letters(c)),
+            FontId::proportional(11.5),
+            ink,
+        );
+        let name = doc.view.col_name(c);
+        let title = if unit.is_empty() { name } else { format!("{name} [{unit}]") };
+        let bold = super::kit::bold(13.0);
+        let title = super::kit::clip(ui, &title, rect.width() - 12.0, bold.clone(), true);
+        hp.text(pos2(rect.min.x + 6.0, rect.min.y + 28.5), Align2::LEFT_CENTER, title, bold, text);
         hp.vline(rect.max.x, rect.y_range(), line);
     }
+    hp.hline(head.x_range(), head.min.y + 18.0, line);
     painter.hline(full.x_range(), body.min.y, Stroke::new(1.0, vis.widgets.noninteractive.bg_stroke.color));
     let hr = ui.interact(head, id.with("kopf"), Sense::click_and_drag());
     if let Some(p) = hr.interact_pointer_pos().filter(|_| n_rows > 0 && n_cols > 0) {

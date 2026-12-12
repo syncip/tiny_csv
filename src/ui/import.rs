@@ -6,7 +6,7 @@ use crate::core::doc::Document;
 use crate::core::parse::civil_from_days;
 use crate::core::timefmt::Pattern;
 use crate::core::view::{ColType, View};
-use eframe::egui::{self, Align2, Color32, ComboBox, FontId, RichText, Sense, Ui, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -233,10 +233,13 @@ impl Import {
             super::pick_files(ui, "Gilt für", files, self.doc, &mut self.files);
         });
         ui.separator();
-        ui.checkbox(&mut self.remember, "Für Dateien mit diesem Aufbau merken und beim Öffnen anwenden");
-        ui.add_space(4.0);
         let bad = self.types.values().any(|e| Self::col_type(e).is_err());
-        if !ui.add_enabled(!bad, egui::Button::new(RichText::new("Anwenden").strong())).clicked() {
+        let mut go = false;
+        super::kit::row(ui, |ui| {
+            ui.checkbox(&mut self.remember, "Für Dateien mit diesem Aufbau merken und beim Öffnen anwenden");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| go = super::kit::primary(ui, "Anwenden", !bad));
+        });
+        if !go {
             return None;
         }
         let mut r = self.read_as(d);
@@ -251,62 +254,47 @@ impl Import {
     }
 
     fn general(&mut self, ui: &mut Ui, d: &Document) {
+        use super::kit;
+        const W: f32 = 112.0;
         let f = &mut self.fmt;
-        egui::Grid::new("einlesen").num_columns(2).show(ui, |ui| {
-            ui.label("Trennzeichen");
-            ui.horizontal(|ui| {
-                super::app::delim_combo(ui, "fd", &mut f.delim);
-                let own = !DELIMS.contains(&f.delim);
-                let mut t = if own { (f.delim as char).to_string() } else { String::new() };
-                let r = ui.add(egui::TextEdit::singleline(&mut t).desired_width(48.0).hint_text("eig."));
-                if r.on_hover_text("Eigenes Trennzeichen").changed() {
-                    if let Some(c) = t.chars().last().filter(|c| c.is_ascii() && !c.is_ascii_alphanumeric() && !"\"\r\n".contains(*c)) {
-                        f.delim = c as u8;
-                    }
+        kit::prop_w(ui, W, "Trennzeichen", "", |ui| {
+            ui.allocate_ui(vec2(ui.available_width() - 60.0, kit::ROW - 2.0), |ui| super::app::delim_combo(ui, "fd", &mut f.delim));
+            let own = !DELIMS.contains(&f.delim);
+            let mut t = if own { (f.delim as char).to_string() } else { String::new() };
+            let r = kit::wide(ui, egui::TextEdit::singleline(&mut t).hint_text("eig."));
+            if r.on_hover_text("Eigenes Trennzeichen").changed() {
+                if let Some(c) = t.chars().last().filter(|c| c.is_ascii() && !c.is_ascii_alphanumeric() && !"\"\r\n".contains(*c)) {
+                    f.delim = c as u8;
                 }
-            });
-            ui.end_row();
-            ui.label("Dezimaltrenner");
-            super::app::decimal_combo(ui, "fz", &mut f.decimal);
-            ui.end_row();
-            ui.label("Kodierung");
-            super::app::enc_combo(ui, "fk", &mut f.enc);
-            ui.end_row();
-            for (label, r) in [("Kopfzeile", &mut f.header_row), ("Einheitenzeile", &mut f.unit_row)] {
-                ui.label(label);
-                ui.horizontal(|ui| {
-                    let mut on = r.is_some();
-                    if ui.checkbox(&mut on, "").changed() {
-                        *r = on.then_some(0);
-                    }
-                    if let Some(r) = r {
-                        let mut n = *r + 1;
-                        ui.label("Zeile");
-                        if ui.add(super::num(&mut n).range(1..=10_000_000)).changed() {
-                            *r = n - 1;
-                        }
+            }
+        });
+        kit::prop_w(ui, W, "Dezimaltrenner", "", |ui| super::app::decimal_combo(ui, "fz", &mut f.decimal));
+        kit::prop_w(ui, W, "Kodierung", "", |ui| super::app::enc_combo(ui, "fk", &mut f.enc));
+        for (label, r) in [("Kopfzeile", &mut f.header_row), ("Einheitenzeile", &mut f.unit_row)] {
+            kit::prop_w(ui, W, label, "", |ui| {
+                let mut on = r.is_some();
+                if ui.checkbox(&mut on, "").changed() {
+                    *r = on.then_some(0);
+                }
+                let mut n = r.map_or(1, |r| r + 1);
+                ui.add_enabled_ui(on, |ui| {
+                    if kit::wide(ui, super::num(&mut n).range(1..=10_000_000).prefix("Zeile ")).changed() {
+                        *r = Some(n - 1);
                     }
                 });
-                ui.end_row();
-            }
-            ui.label("Daten ab");
-            ui.horizontal(|ui| {
-                ui.add_space(26.0);
-                ui.label("Zeile");
-                let mut n = f.data_start + 1;
-                if ui.add(super::num(&mut n).range(1..=10_000_000)).changed() {
-                    f.data_start = n - 1;
-                }
             });
-            ui.end_row();
-            ui.label("Textfelder");
-            ui.checkbox(&mut f.quoted_newlines, "dürfen Zeilenumbrüche enthalten");
-            ui.end_row();
+        }
+        kit::prop_w(ui, W, "Daten ab", "", |ui| {
+            let mut n = f.data_start + 1;
+            if kit::wide(ui, super::num(&mut n).range(1..=10_000_000).prefix("Zeile ")).changed() {
+                f.data_start = n - 1;
+            }
         });
+        kit::prop_w(ui, W, "Textfelder", "", |ui| ui.checkbox(&mut f.quoted_newlines, "mit Zeilenumbrüchen"));
         if f.delim == b',' && f.decimal == b',' {
             ui.colored_label(ui.visuals().warn_fg_color, "Komma ist Trennzeichen und Dezimaltrenner zugleich.");
         }
-        if ui.button("Automatisch erkennen").on_hover_text("Verwirft die Angaben in diesem Fenster").clicked() {
+        if kit::buttons(ui, &[("Automatisch erkennen", "Verwirft die Angaben in diesem Fenster", true)]).is_some() {
             self.fmt = d.detected.clone();
             self.types.clear();
         }
@@ -315,30 +303,32 @@ impl Import {
     /// Vorschau der ersten Zeilen; ein Klick legt Kopf- oder Datenzeile fest.
     fn rows(&mut self, ui: &mut Ui, v: &View) {
         ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.label("Klick auf eine Zeile setzt:")
-                    .on_hover_text("Ein zweiter Klick auf dieselbe Zeile hebt Kopf- oder Einheitenzeile wieder auf.");
-                for (c, n) in [(Click::Header, "Kopfzeile"), (Click::Unit, "Einheiten"), (Click::Data, "Datenbeginn")] {
-                    ui.selectable_value(&mut self.click, c, n);
-                }
+            ui.set_width(528.0);
+            let hint = "Ein zweiter Klick auf dieselbe Zeile hebt Kopf- oder Einheitenzeile wieder auf.";
+            super::kit::prop_w(ui, 160.0, "Klick auf eine Zeile setzt", hint, |ui| {
+                super::kit::choice(
+                    ui,
+                    &mut self.click,
+                    &[(Click::Header, "Kopfzeile", hint), (Click::Unit, "Einheiten", hint), (Click::Data, "Datenbeginn", "")],
+                )
             });
             const H: f32 = 18.0;
             const W: f32 = 92.0;
             let n = v.n_rows().min(self.fmt.data_start.max(50) + 50) as usize;
             let cols = v.n_cols().min(12);
-            let accent = ui.visuals().selection.bg_fill;
+            let accent = super::kit::of(ui).accent;
             let (text, weak) = (ui.visuals().text_color(), ui.visuals().weak_text_color());
-            egui::ScrollArea::both().id_salt("vorschau").max_height(210.0).max_width(450.0).auto_shrink(false).show_rows(ui, H, n, |ui, rows| {
+            egui::ScrollArea::both().id_salt("vorschau").max_height(210.0).max_width(528.0).auto_shrink(false).show_rows(ui, H, n, |ui, rows| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for r in rows {
                     let row = r as u64;
                     let (rect, resp) = ui.allocate_exact_size(vec2(W * cols as f32 + 100.0, H), Sense::click());
                     let (bg, role) = if Some(row) == self.fmt.header_row {
-                        (accent.gamma_multiply(0.45), "Kopf")
+                        (accent.gamma_multiply(0.3), "Kopf")
                     } else if Some(row) == self.fmt.unit_row {
-                        (accent.gamma_multiply(0.25), "Einheit")
+                        (accent.gamma_multiply(0.18), "Einheit")
                     } else if row == self.fmt.data_start {
-                        (accent.gamma_multiply(0.15), "Daten")
+                        (accent.gamma_multiply(0.1), "Daten")
                     } else if resp.hovered() {
                         (ui.visuals().faint_bg_color, "")
                     } else {
@@ -381,7 +371,7 @@ impl Import {
     fn columns(&mut self, ui: &mut Ui, v: &View) {
         let n = v.n_cols();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Datum und Uhrzeit").strong());
+            ui.label(RichText::new("Datum und Uhrzeit").font(super::kit::bold(13.0)));
             ui.menu_button("Weitere Spalte …", |ui| {
                 egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                     for c in 0..n.min(500) {
@@ -408,16 +398,22 @@ impl Import {
                     let auto = v.guess_kind(c);
                     let name = |k: Kind| Kind::ALL.iter().find(|x| x.0 == k).map_or("", |x| x.1);
                     let mut changed = false;
-                    let r = ui.add_sized([150.0, 18.0], egui::Label::new(v.col_name(c)).truncate());
+                    let (cell, r) = ui.allocate_exact_size(vec2(180.0, super::kit::ROW - 2.0), Sense::hover());
+                    let (full, font) = (v.col_name(c), FontId::proportional(13.0));
+                    let short = super::kit::clip(ui, &full, cell.width(), font.clone(), true);
+                    ui.painter().text(cell.left_center(), Align2::LEFT_CENTER, short, font, ui.visuals().text_color());
+                    let r = r.on_hover_text(full);
                     if std::mem::take(&mut self.scroll) {
                         r.scroll_to_me(None);
                     }
                     let title = e.kind.map_or_else(|| format!("Automatisch ({})", name(auto)), |k| name(k).to_owned());
-                    ComboBox::from_id_salt(("typ", c)).width(150.0).selected_text(title).show_ui(ui, |ui| {
-                        changed |= ui.selectable_value(&mut e.kind, None, "Automatisch").changed();
-                        for (k, n) in Kind::ALL {
-                            changed |= ui.selectable_value(&mut e.kind, Some(k), n).changed();
-                        }
+                    ui.allocate_ui(vec2(170.0, super::kit::ROW - 2.0), |ui| {
+                        super::kit::combo(ui, ("typ", c), title, |ui| {
+                            changed |= ui.selectable_value(&mut e.kind, None, "Automatisch").changed();
+                            for (k, n) in Kind::ALL {
+                                changed |= ui.selectable_value(&mut e.kind, Some(k), n).changed();
+                            }
+                        });
                     });
                     ui.horizontal(|ui| {
                         changed |= ui
@@ -430,7 +426,7 @@ impl Import {
                             .changed();
                         let editing = self.edit == Some(c);
                         if ui
-                            .selectable_label(editing, "✏ Selbst festlegen")
+                            .selectable_label(editing, "Selbst festlegen")
                             .on_hover_text("Format aus Bausteinen zusammenstellen oder frei eintippen")
                             .clicked()
                         {

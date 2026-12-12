@@ -96,7 +96,7 @@ fn names(ctx: &Context, d: &Document) -> Arc<Vec<String>> {
 /// Einzeiliges Feld. Ohne `always` gibt es Vorschläge nur, wenn der Text mit `=` beginnt.
 pub fn formula_edit(ui: &mut Ui, id: Id, text: &mut String, width: f32, d: &Document, always: bool) -> Response {
     let ctx = ui.ctx().clone();
-    let edit = TextEdit::singleline(text).desired_width(width).font(egui::TextStyle::Monospace);
+    let edit = TextEdit::singleline(text).desired_width(width).margin(egui::Margin::symmetric(6, 4)).font(egui::TextStyle::Monospace);
     let align = RectAlign { parent: Align2::LEFT_BOTTOM, child: Align2::LEFT_TOP };
     let popup = CompletionPopup::new(id).word_boundary(|_| false).align(align).max_height(260.0);
     let out = popup.show(ui, edit, |q| {

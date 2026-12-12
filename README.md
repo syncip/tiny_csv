@@ -16,6 +16,7 @@ On company computers a policy may block the program. The user interface is in Ge
 
 ![Heatmap of a scanner file with Y taken from the encoder](docs/heatmap.png)
 ![The same data in 3D](docs/3d.png)
+![Outlier removal with a preview of the affected points](docs/ausreisser.png)
 ![Two test runs with the same header, selected together](docs/diagramm.png)
 ![Table with a calculated column and summary rows](docs/tabelle.png)
 ![Column names are suggested while typing a formula, which can be added to several files](docs/formel.png)
@@ -24,6 +25,9 @@ On company computers a policy may block the program. The user interface is in Ge
 *All images show synthetic data.*
 
 ## Features
+
+**Layout.** Tabs switch between table, chart, heatmap and 3D. A ribbon shows the commands of the current view, side panels hold
+the settings, and the status bar describes the file.
 
 **Reading files.** Delimiter, decimal point or comma, encoding (UTF-8, ANSI, UTF-16), metadata, header row, unit row and
 the first data row are detected, even if a parameter block sits between the header and the data.
@@ -63,17 +67,27 @@ The Z range can also be given like in a spreadsheet (`V22:AM500`) or taken from 
 X and Y can each be taken from a column; point lists (`X;Y;Z`) work as well. Zooming in loads the original values.
 Dropouts such as −999 are detected and can be hidden. Plane levelling and profile sections are included.
 
+**Is anything hidden?** A bar below every plot states how many profiles or points are shown, how many lie outside the view, and how many are
+combined into one line of the image. It turns green as soon as each profile is drawn individually. "Alle Profile laden"
+shows the largest deviation instead of the mean, so that a single spike among a million profiles stays visible.
+
+**Outliers and smoothing in heatmap and 3D.** Outlier removal offers Hampel (moving median), MAD, standard deviation,
+interquartile range and jump height, with threshold, direction, smallest deviation and the kind of replacement. A preview shows
+the affected points of a profile and can jump to the strongest deviation in the file. Mean, Gaussian, median, Savitzky-Golay, low-pass,
+high-pass and band-pass can be combined, each with its own size in X and Y.
+
 ## Performance
 
-Measured on the development machine with version 0.1 and 2050 × 1,000,000 values (14.3 GB). The file was probably already
+Measured on the development machine with version 0.4 (saving: version 0.1) and 2050 × 1,000,000 values (14.3 GB). The file was already
 in the Windows file cache; when a file is opened for the first time, the drive is the limit.
 
 | | Time |
 |---|---|
-| First rows visible | 21 ms |
-| All rows indexed | 2.1 s |
-| Reading one column (1 million values) | 0.24 s |
-| Heatmap: first preview / all 2 billion values | 20 ms / 4.1 s |
+| First rows visible | 41 ms |
+| All rows indexed | 1.2 s |
+| Reading one column (1 million values) | 0.21 s |
+| Heatmap: first preview / all 2 billion values | 12 ms / 2.0 s |
+| Heatmap with outliers removed (Hampel) from all 2 billion values | 9.2 s |
 | Saving after changing single cells and rows | 8 s |
 | Saving after deleting a column | 15 s |
 
@@ -87,7 +101,7 @@ cargo test --release
 cargo run --release --example testdaten -- testdaten 20000
 ```
 
-To publish a new version, raise `version` in `Cargo.toml`, commit, and push a matching tag (`v0.3.0`).
+To publish a new version, raise `version` in `Cargo.toml`, commit, and push a matching tag (`v0.4.0`).
 GitHub Actions then builds all three variants, and installed copies offer the update.
 
 ## License

@@ -1,6 +1,6 @@
 //! Linien-, Punkt-, Balkendiagramme und Histogramme über mehrere Dateien.
 
-use super::colors;
+use super::{colors, icons, kit};
 use crate::core::calc::Names;
 use crate::core::detect::Kind;
 use crate::core::doc::Document;
@@ -69,6 +69,14 @@ impl Curve {
             b = [b[0].min(x), b[1].max(x), b[2].min(y), b[3].max(y)];
         }
         Self { sorted: x.windows(2).all(|w| w[0] <= w[1]), ext: Extremes { lo, hi }, bounds: (b[0] <= b[1]).then_some(b), x, y }
+    }
+
+    /// Zahl der Messpunkte mit X zwischen `a` und `b`
+    fn within(&self, a: f64, b: f64) -> u64 {
+        if self.sorted {
+            return (self.x.partition_point(|x| *x <= b).saturating_sub(self.x.partition_point(|x| *x < a))) as u64;
+        }
+        self.x.iter().filter(|x| **x >= a && **x <= b).count() as u64
     }
 
     /// Positionen von Minimum und Maximum im Bereich `a..b`.
@@ -193,6 +201,8 @@ pub struct Chart {
     loads: Vec<Load>,
     fit: bool,
     next_id: u64,
+    /// Messpunkte insgesamt, im Ausschnitt und gezeichnet
+    counts: [u64; 3],
     /// Bildschirmbereich für den Bildexport
     pub area: Rect,
 }
@@ -224,6 +234,7 @@ impl Default for Chart {
             loads: vec![],
             fit: true,
             next_id: 1,
+            counts: [0; 3],
             area: Rect::NOTHING,
         }
     }
@@ -449,21 +460,22 @@ impl Chart {
         let (peers, on) = (self.peers(active), self.targets(active));
         let by_doc = self.by_doc();
         let mut pick = None;
-        super::section(ui, "dateien", format!("Gilt für {} von {} Dateien", on.len(), docs.len()), true, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let hint = "Alle offenen Dateien mit denselben Spaltennamen anhaken";
-                if peers.len() > 1 && ui.button(format!("Gleicher Kopf ({})", peers.len())).on_hover_text(hint).clicked() {
+        kit::section(ui, "dateien", format!("Dateien ({} von {} gemeinsam)", on.len(), docs.len()), true, |ui| {
+            let all = format!("Gleicher Kopf ({})", peers.len());
+            let hints = ["Alle offenen Dateien mit denselben Spaltennamen anhaken", "Die gewählte Datei wieder einzeln einstellen"];
+            match kit::buttons(ui, &[(&all, hints[0], peers.len() > 1), ("Nur diese", hints[1], on.len() > 1)]) {
+                Some(0) => {
                     for id in peers.iter().filter(|id| !on.contains(id)) {
                         self.join(docs, active, *id);
                     }
                 }
-                if on.len() > 1 && ui.button("Nur diese").on_hover_text("Die gewählte Datei wieder einzeln einstellen").clicked() {
-                    self.leave(active);
-                }
-            });
-            egui::ScrollArea::vertical().id_salt("dateiliste").max_height(190.0).show(ui, |ui| {
+                Some(_) => self.leave(active),
+                None => {}
+            }
+            egui::ScrollArea::vertical().id_salt("dateiliste").max_height(180.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
                 for d in docs {
-                    ui.horizontal(|ui| {
+                    kit::row(ui, |ui| {
                         let mut v = on.contains(&d.id);
                         let hint = if d.id == active {
                             "Die gewählte Datei gehört immer dazu."
@@ -475,29 +487,23 @@ impl Chart {
                             if v { self.join(docs, active, d.id) } else { self.leave(d.id) }
                         }
                         if let Some(slot) = self.doc_slots.get(&d.id).filter(|_| by_doc) {
-                            let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
-                            ui.painter().rect_filled(r, 3.0, colors::series(*slot, dark));
+                            kit::swatch(ui, colors::series(*slot, dark));
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.series.iter().any(|s| s.doc == d.id) {
-                                let shown = !self.hidden.contains(&d.id);
-                                let eye = RichText::new("👁").small();
-                                let r = ui.add(egui::Button::selectable(shown, eye)).on_hover_text("Kurven dieser Datei ein- oder ausblenden");
-                                if r.clicked() {
-                                    if shown {
-                                        self.hidden.insert(d.id)
-                                    } else {
-                                        self.hidden.remove(&d.id)
-                                    };
-                                }
+                        let drawn = self.series.iter().any(|s| s.doc == d.id);
+                        if kit::entry(ui, &d.name, d.id == active, if drawn { 28.0 } else { 0.0 }).clicked() {
+                            pick = Some(d.id);
+                        }
+                        if drawn {
+                            let shown = !self.hidden.contains(&d.id);
+                            let eye = if shown { icons::EYE } else { icons::EYE_OFF };
+                            if kit::icon(ui, eye, false).on_hover_text("Kurven dieser Datei ein- oder ausblenden").clicked() {
+                                if shown {
+                                    self.hidden.insert(d.id)
+                                } else {
+                                    self.hidden.remove(&d.id)
+                                };
                             }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                let r = ui.add(egui::Button::selectable(d.id == active, &d.name).truncate());
-                                if r.on_hover_text(d.path.display().to_string()).clicked() {
-                                    pick = Some(d.id);
-                                }
-                            });
-                        });
+                        }
                     });
                 }
             });
@@ -734,179 +740,319 @@ impl Chart {
 
     // ---- Bedienfelder ----------------------------------------------------------------
 
-    pub fn toolbar(&mut self, ui: &mut Ui, docs: &[&Document], table: &mut bool) {
-        let forms =
-            [(Form::Line, "Linie"), (Form::Scatter, "Punkte"), (Form::Bar, "Balken"), (Form::Histogram, "Histogramm"), (Form::Spectrum, "Spektrum")];
-        let name = forms.iter().find(|f| f.0 == self.form).unwrap().1;
-        super::sticky_menu(ui, format!("Diagramm: {name}"), |ui| {
-            ui.label(RichText::new("Art").weak());
-            for (f, n) in forms {
-                if ui.radio_value(&mut self.form, f, n).changed() {
-                    self.fit = true;
+    /// Gruppen im Menüband für Diagramme
+    pub fn ribbon(&mut self, ui: &mut Ui, table: &mut bool) {
+        kit::group(ui, "Diagrammtyp", |ui| {
+            let form = self.form;
+            let mut pick = |ui: &mut Ui, list: &[(Form, icons::Icon, &str)]| {
+                for (f, icon, n) in list {
+                    if kit::small(ui, icon, n, form == *f).clicked() {
+                        self.form = *f;
+                        self.fit = true;
+                    }
                 }
+            };
+            kit::column(ui, |ui| {
+                pick(ui, &[(Form::Line, icons::LINE, "Linie"), (Form::Scatter, icons::SCATTER, "Punkte"), (Form::Bar, icons::BAR, "Balken")]);
+            });
+            kit::column(ui, |ui| {
+                pick(ui, &[(Form::Histogram, icons::HISTOGRAM, "Histogramm"), (Form::Spectrum, icons::SPECTRUM, "Spektrum")]);
+                if form == Form::Histogram {
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.label("Klassen ");
+                        ui.add(super::num(&mut self.bins).range(2..=2000));
+                    });
+                }
+            });
+        });
+        kit::group(ui, "Aufteilung", |ui| {
+            let now = self.stacking();
+            kit::column(ui, |ui| {
+                for (s, icon, n) in [
+                    (Stack::Together, icons::ONE, "Ein Diagramm"),
+                    (Stack::Unit, icons::PER_UNIT, "Je Einheit"),
+                    (Stack::Column, icons::PER_COLUMN, "Je Spalte"),
+                ] {
+                    if kit::small(ui, icon, n, now == s).on_hover_text("Mehrere Diagramme untereinander teilen sich die X-Achse.").clicked() {
+                        self.stack = Some(s);
+                        self.fit = true;
+                    }
+                }
+            });
+        });
+        kit::group(ui, "Ansicht", |ui| {
+            if kit::big(ui, icons::FIT, "Alles\nzeigen", false).on_hover_text("Auch per Doppelklick ins Diagramm").clicked() {
+                self.fit = true;
             }
-            if self.form == Form::Histogram {
-                ui.horizontal(|ui| {
-                    ui.label("Klassen");
-                    ui.add(super::num(&mut self.bins).range(2..=2000));
+            let wheel = "Geht auch mit dem Mausrad, mit Strg nur in X, mit Umschalt nur in Y";
+            kit::column(ui, |ui| {
+                let hint =
+                    "Rechteck mit der linken Maustaste aufziehen. Mit der rechten Maustaste geht das immer, die mittlere verschiebt die Ansicht.";
+                if kit::small(ui, icons::REGION, "Ausschnitt", self.box_zoom).on_hover_text(hint).clicked() {
+                    self.box_zoom = !self.box_zoom;
+                }
+                if kit::small(ui, icons::ZOOM_IN, "Vergrößern", false).on_hover_text(wheel).clicked() {
+                    self.zoom = 1.4;
+                }
+                if kit::small(ui, icons::ZOOM_OUT, "Verkleinern", false).on_hover_text(wheel).clicked() {
+                    self.zoom = 1.0 / 1.4;
+                }
+            });
+            kit::column(ui, |ui| {
+                let hint = "Passt Y an die Werte im sichtbaren X-Bereich an";
+                if kit::small(ui, icons::FIT_Y, "Höhe anpassen", false).on_hover_text(hint).clicked() {
+                    self.fit_y = true;
+                }
+                if kit::small(ui, icons::SCATTER, "Messpunkte", self.markers).on_hover_text("Punkte auf Linien zeigen").clicked() {
+                    self.markers = !self.markers;
+                }
+                if kit::small(ui, icons::IMPORT, "Tabelle darunter", *table).clicked() {
+                    *table = !*table;
+                }
+            });
+        });
+        let at = self.series.iter().position(|s| Some(s.id) == self.selected).or((!self.series.is_empty()).then_some(0));
+        kit::group(ui, "Kurven", |ui| {
+            ui.add_enabled_ui(at.is_some(), |ui| {
+                let hint = "Glätten, Tiefpass, Hochpass, Ausreißer und mehr. Einstellen und entfernen rechts unter „Vorverarbeitung“.";
+                let b = kit::big(ui, icons::FILTER, "Filter\n⏷", at.is_some_and(|i| !self.series[i].steps.is_empty())).on_hover_text(hint);
+                let Some(i) = at else { return };
+                let picked = kit::menu(&b, |ui| {
+                    ui.label(RichText::new(format!("Für „{}“", self.series[i].name)).weak());
+                    step_menu(ui, self.series[i].auto_rate)
                 });
-            }
-            if self.form == Form::Line {
-                ui.checkbox(&mut self.markers, "Messpunkte zeigen");
-            }
-            ui.separator();
-            ui.label(RichText::new("Aufteilung").weak()).on_hover_text("Mehrere Diagramme untereinander teilen sich die X-Achse.");
-            let mut stack = self.stacking();
-            for (s, n) in [(Stack::Together, "Ein Diagramm"), (Stack::Unit, "Je Einheit eines"), (Stack::Column, "Je Spalte eines")] {
-                if ui.radio_value(&mut stack, s, n).changed() {
-                    self.stack = Some(s);
-                    self.fit = true;
-                }
-            }
-        });
-        super::sticky_menu(ui, "Ansicht", |ui| {
-            let hint = "Geht auch mit dem Mausrad, mit Strg nur in X, mit Umschalt nur in Y";
-            if ui.button("➕ Vergrößern").on_hover_text(hint).clicked() {
-                self.zoom = 1.4;
-            }
-            if ui.button("➖ Verkleinern").on_hover_text(hint).clicked() {
-                self.zoom = 1.0 / 1.4;
-            }
-            if ui.button("Höhe anpassen").on_hover_text("Passt Y an die Werte im sichtbaren X-Bereich an").clicked() {
-                self.fit_y = true;
-            }
-            ui.separator();
-            ui.checkbox(table, "Tabelle darunter einblenden");
-        });
-        ui.separator();
-        let i = self.series.iter().position(|s| Some(s.id) == self.selected).or((!self.series.is_empty()).then_some(0));
-        ui.add_enabled_ui(i.is_some(), |ui| {
-            ui.menu_button("Filter ⏷", |ui| {
-                let i = i.unwrap();
-                ui.label(RichText::new(format!("Für „{}“", self.series[i].name)).weak());
-                if let Some(step) = step_menu(ui, self.series[i].auto_rate) {
+                if let Some(Some(step)) = picked {
                     self.selected = Some(self.series[i].id);
                     self.series[i].steps.push(step);
                     self.series[i].stale = true;
                     self.propagate(i);
                 }
-            })
-            .response
-            .on_hover_text("Glätten, Tiefpass, Hochpass und mehr. Einstellen und entfernen rechts unter „Vorverarbeitung“.");
+            });
+            ui.add_enabled_ui(!matches!(self.form, Form::Histogram | Form::Spectrum), |ui| {
+                let hint = "Kurve mit der Maus ziehen, um sie auszurichten. Geht auch ohne diesen Schalter mit gedrückter Umschalttaste. \
+                            Die mittlere Maustaste verschiebt weiterhin die Ansicht.";
+                if kit::big(ui, icons::MOVE, "Ver-\nschieben", self.moving).on_hover_text(hint).clicked() {
+                    self.moving = !self.moving;
+                }
+                kit::column(ui, |ui| {
+                    for (l, icon, n) in [(Lock::X, icons::MOVE_X, "Nur X"), (Lock::Y, icons::FIT_Y, "Nur Y")] {
+                        if kit::small(ui, icon, n, self.lock == l).on_hover_text("Verschieben auf eine Richtung beschränken").clicked() {
+                            self.lock = if self.lock == l { Lock::Free } else { l };
+                        }
+                    }
+                    let hint = "Rastet ein, wenn Spitzen, Täler oder Knicke zweier Kurven nah beieinanderliegen und ähnlich aussehen. \
+                                Mit gedrückter Alt-Taste ziehst du kurz ohne Einrasten.";
+                    if kit::small(ui, icons::SNAP, "Einrasten", self.snap).on_hover_text(hint).clicked() {
+                        self.snap = !self.snap;
+                    }
+                });
+            });
         });
-        ui.separator();
-        if !matches!(self.form, Form::Histogram | Form::Spectrum) {
-            ui.toggle_value(&mut self.moving, "✋ Kurven verschieben")
-                .on_hover_text("Kurve mit der Maus ziehen, um sie auszurichten. Geht auch ohne diesen Schalter mit gedrückter Umschalttaste. Die mittlere Maustaste verschiebt weiterhin die Ansicht.");
-            if self.moving {
-                ui.selectable_value(&mut self.lock, Lock::Free, "frei");
-                ui.selectable_value(&mut self.lock, Lock::X, "nur X");
-                ui.selectable_value(&mut self.lock, Lock::Y, "nur Y");
-                ui.checkbox(&mut self.snap, "Einrasten").on_hover_text(
-                    "Rastet ein, wenn Spitzen, Täler oder Knicke zweier Kurven nah beieinanderliegen und ähnlich aussehen. \
-                     Mit gedrückter Alt-Taste ziehst du kurz ohne Einrasten.",
-                );
-            }
-        }
-        ui.separator();
-        ui.toggle_value(&mut self.box_zoom, "🔍 Ausschnitt").on_hover_text(
-            "Rechteck mit der linken Maustaste aufziehen. Mit der rechten Maustaste geht das immer, die mittlere verschiebt die Ansicht.",
-        );
-        if ui.button("Alles zeigen").on_hover_text("Auch per Doppelklick ins Diagramm").clicked() {
-            self.fit = true;
-        }
-        if self.mixed_x() {
-            ui.colored_label(ui.visuals().warn_fg_color, "⚠ Kurven mit verschiedenen X-Achsen");
+    }
+
+    /// Hinweis über dem Diagramm, wenn Kurven verschiedene X-Achsen benutzen.
+    pub fn needs_notice(&self) -> bool {
+        self.mixed_x()
+    }
+
+    pub fn notice(&mut self, ui: &mut Ui, docs: &[&Document]) {
+        kit::row(ui, |ui| {
+            kit::warn(ui, "⚠ Die Kurven haben verschiedene X-Achsen und liegen deshalb nicht vergleichbar übereinander.");
             if ui.button("Angleichen").on_hover_text("Alle Dateien auf die X-Achse der gewählten Kurve umstellen").clicked() {
                 self.equalise_x(docs);
             }
-        }
+        });
+    }
+
+    /// Wie viele Messpunkte im Ausschnitt liegen und wie sie gezeichnet sind.
+    pub fn strip(&self, ui: &mut Ui) {
+        let [all, seen, drawn] = self.counts;
+        let n = super::app::thousands;
+        kit::row(ui, |ui| {
+            if self.series.is_empty() {
+                ui.label("Keine Kurve gewählt");
+                return;
+            }
+            let loading = self.series.iter().any(|s| self.visible(s) && s.unsettled(self.form));
+            let green = Color32::from_rgb(0x2e, 0x9e, 0x5b);
+            let blue = kit::of(ui).accent;
+            let (color, text) = match self.form {
+                _ if loading => (ui.visuals().warn_fg_color, "Messpunkte werden geladen …".to_owned()),
+                Form::Histogram => (green, format!("Vollständig: alle {} Messpunkte gezählt", n(all))),
+                Form::Spectrum => (green, "Spektrum aus allen Messpunkten".to_owned()),
+                _ if drawn >= seen => (green, format!("Vollständig: alle {} Messpunkte im Ausschnitt gezeichnet", n(seen))),
+                Form::Bar => (blue, format!("Alle {} Messpunkte geladen, je Balken der Mittelwert aus {}", n(seen), n((seen / drawn.max(1)).max(2)))),
+                _ => (blue, format!("Alle {} Messpunkte geladen, auf {} verdichtet. Höchst- und Tiefstwerte bleiben sichtbar", n(seen), n(drawn))),
+            };
+            let (dot, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot.center(), 4.5, color);
+            ui.label(text);
+            if !loading && all > seen && !matches!(self.form, Form::Histogram | Form::Spectrum) {
+                ui.label(RichText::new(format!("({} außerhalb des Ausschnitts)", n(all - seen))).weak());
+            }
+        });
     }
 
     pub fn side_panel(&mut self, ui: &mut Ui, docs: &[&Document], dark: bool) -> Option<Request> {
         let mut req = None;
         if self.series.is_empty() {
-            ui.heading("Kurven");
-            ui.label("Wähle links Spalten aus, um sie zu zeichnen.");
+            kit::section(ui, "kurven", "Kurven", true, |ui| kit::note(ui, "Wähle links Spalten aus, um sie zu zeichnen."));
             return None;
         }
         let mut remove = None;
         let many_docs = self.many_docs();
         let slots: Vec<usize> = self.series.iter().map(|s| self.slot(s)).collect();
         let twins: Vec<bool> = self.series.iter().map(|s| self.series.iter().any(|o| o.id != s.id && o.key == s.key)).collect();
+        // Gleiche Spalten verschiedener Dateien stehen beisammen.
+        let mut order: Vec<usize> = (0..self.series.len()).collect();
+        if many_docs {
+            order.sort_by_key(|&i| self.series.iter().position(|s| s.key == self.series[i].key));
+        }
         let title = format!("Kurven ({})", self.series.len());
-        super::section(ui, "kurven", title, true, |ui| {
-            egui::ScrollArea::vertical().id_salt("kurvenliste").max_height(ui.available_height() * 0.35).show(ui, |ui| {
-                for (i, s) in self.series.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
-                        ui.painter().rect_filled(r, 3.0, colors::series(slots[i], dark));
-                        ui.checkbox(&mut s.visible, "").on_hover_text("Anzeigen");
-                        let mut label = s.name.clone();
-                        if many_docs {
-                            if let Some(d) = docs.iter().find(|d| d.id == s.doc) {
-                                label += &format!(" · {}", d.name);
-                            }
+        let max = ui.available_height() * 0.38;
+        kit::section(ui, "kurven", title, true, |ui| {
+            egui::ScrollArea::vertical().id_salt("kurvenliste").max_height(max).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let mut head = None;
+                for i in order {
+                    if many_docs && head.as_ref() != Some(&self.series[i].key) {
+                        head = Some(self.series[i].key.clone());
+                        kit::row(ui, |ui| ui.add(egui::Label::new(RichText::new(&self.series[i].name).font(kit::bold(12.5))).truncate()));
+                    }
+                    let s = &mut self.series[i];
+                    let file = docs.iter().find(|d| d.id == s.doc).map_or("", |d| d.name.as_str());
+                    let label = if many_docs { file } else { &s.name };
+                    kit::row(ui, |ui| {
+                        kit::swatch(ui, colors::series(slots[i], dark));
+                        let eye = if s.visible { icons::EYE } else { icons::EYE_OFF };
+                        if kit::icon(ui, eye, false).on_hover_text("Kurve ein- oder ausblenden").clicked() {
+                            s.visible = !s.visible;
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✕").on_hover_text("Entfernen").clicked() {
-                                remove = Some(s.id);
-                            }
-                            if s.job.is_some() || s.curve.is_none() {
-                                ui.spinner();
-                            }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                let l = ui.add(egui::Button::selectable(self.selected == Some(s.id), label).truncate());
-                                if l.clicked() {
-                                    self.selected = Some(s.id);
-                                }
-                            });
-                        });
+                        let busy = s.job.is_some() || s.curve.is_none();
+                        if kit::entry(ui, label, self.selected == Some(s.id), if busy { 50.0 } else { 28.0 }).clicked() {
+                            self.selected = Some(s.id);
+                        }
+                        if busy {
+                            ui.add(egui::Spinner::new().size(14.0));
+                        }
+                        if kit::icon(ui, icons::CLOSE, false).on_hover_text("Entfernen").clicked() {
+                            remove = Some(s.id);
+                        }
                     });
                 }
-            })
+            });
+            if slots.iter().any(|s| *s > 7) {
+                kit::note(ui, "Ab 9 Kurven wiederholen sich Farben.");
+            }
+            if !self.series.iter().any(|s| Some(s.id) == self.selected) {
+                kit::note(ui, "Klicke eine Kurve an, um sie zu bearbeiten.");
+            }
         });
         if let Some(id) = remove {
             self.series.retain(|s| s.id != id);
         }
-        if slots.iter().any(|s| *s > 7) {
-            ui.label(RichText::new("Ab 9 Kurven wiederholen sich Farben.").weak());
-        }
-        ui.separator();
-        let Some(i) = self.series.iter().position(|s| Some(s.id) == self.selected) else {
-            ui.label("Wähle eine Kurve, um sie zu bearbeiten.");
-            return None;
-        };
+        let i = self.series.iter().position(|s| Some(s.id) == self.selected)?;
 
         let before = (self.series[i].steps.clone(), self.series[i].rate);
-        egui::ScrollArea::vertical().id_salt("eigenschaften").show(ui, |ui| {
-            let others: Vec<(u64, String)> = self.series.iter().filter(|o| o.id != self.series[i].id).map(|o| (o.id, o.name.clone())).collect();
-            super::section(ui, "lage", "Lage", false, |ui| {
+        egui::ScrollArea::vertical().id_salt("eigenschaften").auto_shrink(false).show(ui, |ui| {
+            let others: Vec<(u64, String)> = self
+                .series
+                .iter()
+                .filter(|o| o.id != self.series[i].id)
+                .map(|o| {
+                    (
+                        o.id,
+                        if many_docs {
+                            docs.iter().find(|d| d.id == o.doc).map_or(o.name.clone(), |d| format!("{} · {}", o.name, d.name))
+                        } else {
+                            o.name.clone()
+                        },
+                    )
+                })
+                .collect();
+            let shared = self.targets(self.series[i].doc).len();
+            kit::section(ui, "vorverarbeitung", "Vorverarbeitung", true, |ui| {
+                let s = &mut self.series[i];
+                if twins[i] {
+                    kit::note(
+                        ui,
+                        if shared > 1 {
+                            format!("Gilt für diese Spalte in {shared} angehakten Dateien.")
+                        } else {
+                            "Gilt nur für diese Datei.".into()
+                        },
+                    );
+                }
+                if steps_ui(ui, &mut s.steps, s.auto_rate) {
+                    s.stale = true;
+                }
+                if s.steps.iter().any(Step::needs_rate) || self.form == Form::Spectrum {
+                    kit::prop(ui, "Abtastrate", "Werte je X-Einheit, bei Zeitachsen in Hz", |ui| {
+                        let mut auto = s.rate.is_none();
+                        if ui.checkbox(&mut auto, "aus X").changed() {
+                            s.rate = if auto { None } else { Some(s.auto_rate.unwrap_or(1000.0)) };
+                            s.stale = true;
+                        }
+                        match &mut s.rate {
+                            Some(r) => s.stale |= kit::wide(ui, super::num(r).speed(1.0).range(1e-9..=1e12).suffix(" Hz")).changed(),
+                            None => {
+                                ui.label(s.auto_rate.map_or("unbekannt".into(), fmt_num));
+                            }
+                        }
+                    });
+                    if s.x == Axis::Row {
+                        kit::note(ui, "X ist die Zeilennummer: Frequenzen gelten je Zeile, sofern du keine Abtastrate angibst.");
+                    }
+                }
+                if let Some(e) = &s.error {
+                    kit::error(ui, e);
+                }
+                let steps = s.steps.clone();
+                if !steps.is_empty() && !others.is_empty() && kit::buttons(ui, &[("Auf alle Kurven anwenden", "", true)]).is_some() {
+                    for o in &mut self.series {
+                        o.steps = steps.clone();
+                        o.stale = true;
+                    }
+                }
+                let s = &self.series[i];
+                if let Some(c) = &s.curve {
+                    let can = (!s.steps.is_empty() || s.dy != 0.0) && s.error.is_none();
+                    let hint = "Schreibt das Ergebnis samt Verschiebung in Y in die Tabelle. Die Verschiebung in X bleibt eine reine Anzeigeoption.";
+                    if kit::buttons(ui, &[("Als neue Spalte übernehmen", hint, can)]).is_some() {
+                        req = Some(Request::AddColumn {
+                            doc: s.doc,
+                            name: format!("{} (bearbeitet)", s.name),
+                            unit: s.unit.clone(),
+                            vals: c.y.iter().map(|v| v + s.dy).collect(),
+                        });
+                    }
+                }
+            });
+            kit::section(ui, "lage", "Verschiebung", false, |ui| {
                 let s = &mut self.series[i];
                 let (wx, wy) = s.curve.as_ref().and_then(|c| c.bounds).map_or((1.0, 1.0), |b| (b[1] - b[0], b[3] - b[2]));
-                egui::Grid::new("lage").num_columns(3).show(ui, |ui| {
-                    for (n, v, w) in [("ΔX", &mut s.dx, wx), ("ΔY", &mut s.dy, wy)] {
-                        ui.label(n);
-                        ui.add(super::num(v).speed((w / 1000.0).max(1e-9)).max_decimals(6));
-                        if ui.small_button("⟲").on_hover_text("Auf 0 zurücksetzen").clicked() {
+                let first = |v: &Col| -v.iter().copied().find(|v| v.is_finite()).unwrap_or(0.0);
+                let start = s.curve.as_ref().map(|c| [first(&c.x), first(&c.y)]);
+                for (k, (n, v, w)) in [("in X", &mut s.dx, wx), ("in Y", &mut s.dy, wy)].into_iter().enumerate() {
+                    kit::prop_w(ui, 40.0, n, "", |ui| {
+                        let room = vec2(ui.available_width() - 112.0, kit::ROW - 2.0);
+                        ui.add_sized(room, super::num(v).speed((w / 1000.0).max(1e-9)).max_decimals(6));
+                        if let Some(a) = start {
+                            let b = egui::Button::new(RichText::new("Anfang auf 0").size(12.0));
+                            if ui.add_sized(vec2(78.0, kit::ROW - 2.0), b).clicked() {
+                                *v = a[k];
+                            }
+                        }
+                        if kit::icon(ui, icons::RESET, false).on_hover_text("Verschiebung aufheben").clicked() {
                             *v = 0.0;
                         }
-                        ui.end_row();
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(c) = s.curve.clone() {
-                        if ui.button("X-Anfang auf 0").clicked() {
-                            s.dx = -c.x.iter().copied().find(|v| v.is_finite()).unwrap_or(0.0);
-                        }
-                        if ui.button("Y-Anfang auf 0").clicked() {
-                            s.dy = -c.y.iter().copied().find(|v| v.is_finite()).unwrap_or(0.0);
-                        }
-                    }
-                });
+                    });
+                }
                 if !others.is_empty() {
                     let mut target = None;
-                    ui.menu_button("Ausrichten an …", |ui| {
+                    let b = kit::wide(ui, egui::Button::new("Ausrichten an ⏷"));
+                    kit::menu(&b, |ui| {
                         for (id, name) in &others {
                             ui.menu_button(name, |ui| {
                                 for (n, x, y) in [("in X und Y", true, true), ("nur in X", true, false), ("nur in Y", false, true)] {
@@ -916,77 +1062,16 @@ impl Chart {
                                 }
                             });
                         }
-                    })
-                    .response
-                    .on_hover_text("Findet die Verschiebung, bei der sich die Kurvenformen am besten decken.");
+                    });
+                    b.on_hover_text("Findet die Verschiebung, bei der sich die Kurvenformen am besten decken.");
                     if let Some((id, x, y)) = target {
                         self.align(i, id, x, y);
                     }
                 }
             });
-
-            let shared = self.targets(self.series[i].doc).len();
-            super::section(ui, "vorverarbeitung", "Vorverarbeitung", true, |ui| {
-                let s = &mut self.series[i];
-                if twins[i] {
-                    let n = if shared > 1 {
-                        format!("Gilt für diese Spalte in {shared} angehakten Dateien.")
-                    } else {
-                        "Gilt nur für diese Datei.".into()
-                    };
-                    ui.label(RichText::new(n).weak());
-                }
-                if steps_ui(ui, &mut s.steps, s.auto_rate) {
-                    s.stale = true;
-                }
-                if s.steps.iter().any(Step::needs_rate) || self.form == Form::Spectrum {
-                    ui.horizontal(|ui| {
-                        ui.label("Abtastrate");
-                        let mut auto = s.rate.is_none();
-                        if ui.checkbox(&mut auto, "aus X").changed() {
-                            s.rate = if auto { None } else { Some(s.auto_rate.unwrap_or(1000.0)) };
-                            s.stale = true;
-                        }
-                        match &mut s.rate {
-                            Some(r) => s.stale |= ui.add(super::num(r).speed(1.0).range(1e-9..=1e12).suffix(" Hz")).changed(),
-                            None => {
-                                ui.label(s.auto_rate.map_or("unbekannt".into(), |r| format!("{} je X-Einheit", fmt_num(r))));
-                            }
-                        }
-                    });
-                    if s.x == Axis::Row {
-                        ui.label(RichText::new("X ist die Zeilennummer: Frequenzen gelten je Zeile, sofern du keine Abtastrate angibst.").weak());
-                    }
-                }
-                if let Some(e) = &s.error {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
-                }
-                let steps = s.steps.clone();
-                ui.horizontal_wrapped(|ui| {
-                    if !steps.is_empty() && others.iter().any(|_| true) && ui.button("Auf alle Kurven anwenden").clicked() {
-                        for o in &mut self.series {
-                            o.steps = steps.clone();
-                            o.stale = true;
-                        }
-                    }
-                    let s = &self.series[i];
-                    if let Some(c) = &s.curve {
-                        let changed = !s.steps.is_empty() || s.dy != 0.0;
-                        let b = ui.add_enabled(changed && s.error.is_none(), egui::Button::new("Als neue Spalte übernehmen"));
-                        if b.on_hover_text("Schreibt das Ergebnis samt ΔY in die Tabelle. ΔX bleibt eine reine Anzeigeoption.").clicked() {
-                            req = Some(Request::AddColumn {
-                                doc: s.doc,
-                                name: format!("{} (bearbeitet)", s.name),
-                                unit: s.unit.clone(),
-                                vals: c.y.iter().map(|v| v + s.dy).collect(),
-                            });
-                        }
-                    }
-                });
-            });
             let s = &self.series[i];
             if let Some(c) = &s.curve {
-                super::section(ui, "kennwerte", "Kennwerte", true, |ui| {
+                kit::section(ui, "kennwerte", "Kennwerte", true, |ui| {
                     let (mut n, mut mean, mut m2) = (0.0, 0.0, 0.0);
                     let key = Id::unique(("kennwerte", Arc::as_ptr(c) as usize));
                     let stats: [f64; 3] = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| {
@@ -1000,21 +1085,18 @@ impl Chart {
                     });
                     ui.data_mut(|d| d.insert_temp(key, stats));
                     if let Some(b) = c.bounds {
-                        egui::Grid::new("kenn").num_columns(2).show(ui, |ui| {
-                            for (k, v) in [
-                                ("Anzahl", stats[0]),
-                                ("Minimum", b[2] + s.dy),
-                                ("Maximum", b[3] + s.dy),
-                                ("Mittelwert", stats[1] + s.dy),
-                                ("Standardabw.", stats[2]),
-                            ] {
-                                ui.label(k);
-                                ui.monospace(fmt_num(v));
-                                ui.end_row();
-                            }
-                        });
+                        kit::value(ui, "Anzahl", &super::app::thousands(stats[0] as u64));
+                        for (k, v) in [
+                            ("Minimum", b[2] + s.dy),
+                            ("Maximum", b[3] + s.dy),
+                            ("Spanne", b[3] - b[2]),
+                            ("Mittelwert", stats[1] + s.dy),
+                            ("Standardabweichung", stats[2]),
+                        ] {
+                            kit::value(ui, k, &fmt_num(v));
+                        }
                     } else {
-                        ui.label("Die Spalte enthält keine Zahlen.");
+                        kit::note(ui, "Die Spalte enthält keine Zahlen.");
                     }
                 });
             }
@@ -1085,6 +1167,7 @@ impl Chart {
         }
         let many_docs = self.many_docs();
         let (zoom, fit_y) = (std::mem::replace(&mut self.zoom, 1.0), std::mem::take(&mut self.fit_y));
+        self.counts = [0; 3];
         for (k, g) in groups.iter().enumerate() {
             self.plot(ui, docs, dark, g, k, n, h, View { fit, fit_y, zoom }, many_docs);
         }
@@ -1112,6 +1195,7 @@ impl Chart {
         let time = !hist && !spec && group.iter().all(|&i| self.series[i].x_kind.is_time());
 
         let id = ui.scope_id().with(("diagramm", k, hist));
+        let kind = if time { first.x_kind } else { Kind::Number };
         let fmt_x = move |v: f64, step: f64| if time { super::fmt_time(v, step) } else { fmt_num(v) };
         let mut plot = Plot::new(id)
             .id(id)
@@ -1129,7 +1213,7 @@ impl Chart {
                 String::new()
             })
             .y_axis_label(if hist { "Anzahl".to_owned() } else { y_label })
-            .x_axis_formatter(move |m: GridMark, _: &_| fmt_x(m.value, m.step_size))
+            .x_axis_formatter(move |m: GridMark, r: &_| super::fmt_mark(m, r, kind, fmt_num))
             .y_axis_formatter(|m: GridMark, _: &_| fmt_num(m.value))
             .y_axis_min_width(68.0)
             .grid_color(grid_color(dark))
@@ -1159,6 +1243,7 @@ impl Chart {
         let markers = self.markers;
         let selected = self.selected;
         let series = &mut self.series;
+        let mut counts = [0u64; 3];
         let out = plot.show(ui, |pui| {
             let px = pui.transform().frame().size();
             super::middle_pan(pui);
@@ -1212,11 +1297,14 @@ impl Chart {
                 if c.bounds.is_none() {
                     continue;
                 }
+                counts[0] += c.x.len() as u64;
                 if hist {
                     histogram(pui, &c, s.dy, bins, &name, color, s.id);
                     continue;
                 }
                 let geo = s.geometry(&c, &bounds, px, if spec { Form::Line } else { form });
+                counts[1] += c.within(bounds.min()[0] - s.offset(form).0, bounds.max()[0] - s.offset(form).0);
+                counts[2] += geo.iter().map(|g| g.len() as u64).sum::<u64>();
                 let hl = selected == Some(s.id) && group.len() > 1;
                 match form {
                     Form::Line | Form::Spectrum => {
@@ -1248,6 +1336,7 @@ impl Chart {
                 }
             }
         });
+        self.counts = std::array::from_fn(|i| self.counts[i] + counts[i]);
         #[cfg(test)]
         if k == 0 {
             let b = out.transform.bounds();
@@ -1686,36 +1775,25 @@ fn step_menu(ui: &mut Ui, rate: Option<f64>) -> Option<Step> {
 }
 
 pub fn steps_ui(ui: &mut Ui, steps: &mut Vec<Step>, rate: Option<f64>) -> bool {
+    const L: f32 = 104.0;
     let mut changed = false;
-    let (mut remove, mut up) = (None, None);
+    let mut act = None;
     for (i, s) in steps.iter_mut().enumerate() {
-        ui.group(|ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(format!("{}. {}", i + 1, s.name()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("✕").on_hover_text("Schritt entfernen").clicked() {
-                        remove = Some(i);
-                    }
-                    if i > 0 && ui.small_button("⬆").on_hover_text("Früher ausführen").clicked() {
-                        up = Some(i);
-                    }
-                });
-            });
-            ui.horizontal_wrapped(|ui| {
-                let mut num = |ui: &mut Ui, label: &str, v: &mut usize, lo: usize, hi: usize| {
-                    ui.label(label);
-                    changed |= ui.add(super::num(v).range(lo..=hi)).changed();
-                };
-                match s {
-                    Step::Zero(z) => {
-                        let pick = |z: &ZeroRef| match z {
-                            ZeroRef::FirstN(_) => "Erste n Werte",
-                            ZeroRef::Range(..) => "X-Bereich",
-                            ZeroRef::Mean => "Mittelwert",
-                            ZeroRef::Min => "Minimum",
-                        };
-                        egui::ComboBox::from_id_salt(("null", i)).selected_text(pick(z)).show_ui(ui, |ui| {
+        let a = kit::card(ui, &format!("{}. {}", i + 1, s.name()), i > 0, |ui| {
+            let mut num = |ui: &mut Ui, label: &str, v: &mut usize, lo: usize, hi: usize| {
+                changed |= kit::prop_w(ui, L, label, "", |ui| kit::wide(ui, super::num(v).range(lo..=hi))).changed();
+            };
+            let real = |ui: &mut Ui, label: &str, d: DragValue<'_>| kit::prop_w(ui, L, label, "", |ui| kit::wide(ui, d)).changed();
+            match s {
+                Step::Zero(z) => {
+                    let pick = |z: &ZeroRef| match z {
+                        ZeroRef::FirstN(_) => "Erste n Werte",
+                        ZeroRef::Range(..) => "X-Bereich",
+                        ZeroRef::Mean => "Mittelwert",
+                        ZeroRef::Min => "Minimum",
+                    };
+                    kit::prop_w(ui, L, "Null ist", "", |ui| {
+                        kit::combo(ui, ("null", i), pick(z), |ui| {
                             for o in [ZeroRef::FirstN(100), ZeroRef::Range(0.0, 1.0), ZeroRef::Mean, ZeroRef::Min] {
                                 if ui.selectable_label(pick(z) == pick(&o), pick(&o)).clicked() {
                                     *z = o;
@@ -1723,67 +1801,62 @@ pub fn steps_ui(ui: &mut Ui, steps: &mut Vec<Step>, rate: Option<f64>) -> bool {
                                 }
                             }
                         });
-                        match z {
-                            ZeroRef::FirstN(n) => changed |= ui.add(super::num(n).range(1..=100_000_000)).changed(),
-                            ZeroRef::Range(a, b) => {
-                                for v in [a, b] {
-                                    changed |= ui.add(super::num(v).speed(0.01).max_decimals(6)).changed();
-                                }
-                            }
-                            _ => {}
+                    });
+                    match z {
+                        ZeroRef::FirstN(n) => changed |= real(ui, "Anzahl", super::num(n).range(1..=100_000_000)),
+                        ZeroRef::Range(a, b) => {
+                            changed |= real(ui, "X von", super::num(a).speed(0.01).max_decimals(6));
+                            changed |= real(ui, "X bis", super::num(b).speed(0.01).max_decimals(6));
                         }
+                        _ => {}
                     }
-                    Step::MovingAvg(n) | Step::Median(n) | Step::Rms(n) => num(ui, "Fenster", n, 1, 1_000_001),
-                    Step::SavGol { window, order } => {
-                        num(ui, "Fenster", window, 3, 9999);
-                        num(ui, "Ordnung", order, 1, 6);
-                    }
-                    Step::Lowpass { hz, order } | Step::Highpass { hz, order } => {
-                        num(ui, "Ordnung", order, 1, 8);
-                        ui.label("Grenzfrequenz");
-                        changed |= ui.add(freq(hz)).changed();
-                    }
-                    Step::Exponential(a) => {
-                        ui.label("Gewicht neuer Werte");
-                        changed |= ui.add(super::num(a).speed(0.005).range(1e-6..=1.0).max_decimals(6)).changed();
-                    }
-                    Step::Hampel { window, sigma } => {
-                        num(ui, "Fenster", window, 3, 9999);
-                        ui.label("Schwelle (σ)");
-                        changed |= ui.add(super::num(sigma).speed(0.05).range(0.1..=100.0).max_decimals(2)).changed();
-                    }
-                    Step::Bandpass { lo, hi, order } | Step::Bandstop { lo, hi, order } => {
-                        num(ui, "Ordnung", order, 1, 8);
-                        ui.label("von");
-                        changed |= ui.add(freq(lo)).changed();
-                        ui.label("bis");
-                        changed |= ui.add(freq(hi)).changed();
-                    }
-                    Step::Scale { factor, offset } => {
-                        ui.label("×");
-                        changed |= ui.add(super::num(factor).speed(0.01).max_decimals(9)).changed();
-                        ui.label("+");
-                        changed |= ui.add(super::num(offset).speed(0.01).max_decimals(9)).changed();
-                    }
-                    Step::Detrend | Step::Derivative | Step::Integral | Step::Abs | Step::Normalize => {}
                 }
-            });
+                Step::MovingAvg(n) | Step::Median(n) | Step::Rms(n) => num(ui, "Fenster", n, 1, 1_000_001),
+                Step::SavGol { window, order } => {
+                    num(ui, "Fenster", window, 3, 9999);
+                    num(ui, "Ordnung", order, 1, 6);
+                }
+                Step::Lowpass { hz, order } | Step::Highpass { hz, order } => {
+                    num(ui, "Ordnung", order, 1, 8);
+                    changed |= real(ui, "Grenzfrequenz", freq(hz));
+                }
+                Step::Exponential(a) => changed |= real(ui, "Gewicht neu", super::num(a).speed(0.005).range(1e-6..=1.0).max_decimals(6)),
+                Step::Hampel { window, sigma } => {
+                    num(ui, "Fenster", window, 3, 9999);
+                    changed |= real(ui, "Schwelle (σ)", super::num(sigma).speed(0.05).range(0.1..=100.0).max_decimals(2));
+                }
+                Step::Bandpass { lo, hi, order } | Step::Bandstop { lo, hi, order } => {
+                    num(ui, "Ordnung", order, 1, 8);
+                    changed |= real(ui, "Frequenz von", freq(lo));
+                    changed |= real(ui, "Frequenz bis", freq(hi));
+                }
+                Step::Scale { factor, offset } => {
+                    changed |= real(ui, "Faktor", super::num(factor).speed(0.01).max_decimals(9));
+                    changed |= real(ui, "Zuschlag", super::num(offset).speed(0.01).max_decimals(9));
+                }
+                Step::Detrend | Step::Derivative | Step::Integral | Step::Abs | Step::Normalize => {}
+            }
         });
+        if let Some(a) = a {
+            act = Some((i, a));
+        }
     }
-    if let Some(i) = remove {
-        steps.remove(i);
-        changed = true;
-    }
-    if let Some(i) = up {
-        steps.swap(i, i - 1);
-        changed = true;
-    }
-    ui.menu_button("➕ Schritt hinzufügen", |ui| {
-        if let Some(s) = step_menu(ui, rate) {
-            steps.push(s);
+    match act {
+        Some((i, kit::CardAct::Remove)) => {
+            steps.remove(i);
             changed = true;
         }
-    });
+        Some((i, kit::CardAct::Up)) => {
+            steps.swap(i, i - 1);
+            changed = true;
+        }
+        None => {}
+    }
+    let b = kit::wide(ui, egui::Button::new("Schritt hinzufügen ⏷"));
+    if let Some(Some(s)) = kit::menu(&b, |ui| step_menu(ui, rate)) {
+        steps.push(s);
+        changed = true;
+    }
     changed
 }
 

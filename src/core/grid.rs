@@ -5,19 +5,22 @@
 //! und Maximum zusammen. Reicht ihre Auflösung nicht, wird der sichtbare Ausschnitt
 //! direkt aus der Datei gelesen.
 
+use super::clean::{Clean, Smooth, Work, reach, smooth};
 use super::job::Progress;
 use super::layout::{Cloud, Form, Layout, Order};
 use super::view::{Axis, RowSrc, View};
 use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Agg {
     Mean,
     Min,
     Max,
+    /// Wert mit der größten Abweichung vom Mittel, damit keine Spitze untergeht
+    Peak,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -28,16 +31,18 @@ pub struct GridSpec {
     pub valid: (f32, f32),
     pub x: Axis,
     pub y: Axis,
+    /// Ausreißer, die je Profil entfernt werden
+    pub clean: Option<Clean>,
     /// Abstand der Z-Spalten in X; nur von Belang, wenn X und Y aus Spalten kommen.
     pub dx: f64,
 }
 
 impl GridSpec {
     pub fn new(cols: Range<usize>) -> Self {
-        Self { cols, valid: (f32::NEG_INFINITY, f32::INFINITY), x: Axis::Row, y: Axis::Row, dx: 1.0 }
+        Self { cols, valid: (f32::NEG_INFINITY, f32::INFINITY), clean: None, x: Axis::Row, y: Axis::Row, dx: 1.0 }
     }
 
-    /// Was die Zuordnung bestimmt, also alles außer dem Gültigkeitsbereich.
+    /// Was die Zuordnung bestimmt, also alles außer Gültigkeitsbereich und Ausreißern.
     pub fn same_layout(&self, o: &Self) -> bool {
         (&self.cols, self.x, self.y, self.dx.to_bits()) == (&o.cols, o.x, o.y, o.dx.to_bits())
     }
@@ -55,6 +60,8 @@ pub struct Overview {
     pub mean: Vec<f32>,
     pub min: Vec<f32>,
     pub max: Vec<f32>,
+    /// Zahl der entfernten Ausreißer
+    pub removed: u64,
 }
 
 /// Ausschnitt in Rastereinheiten, X und Y wie angezeigt.
@@ -175,6 +182,21 @@ impl Acc {
             Agg::Mean => (self.sum / self.n as f64) as f32,
             Agg::Min => self.min,
             Agg::Max => self.max,
+            Agg::Peak => {
+                let m = (self.sum / self.n as f64) as f32;
+                if self.max - m >= m - self.min { self.max } else { self.min }
+            }
+        }
+    }
+
+    /// Nimmt eine schon verdichtete Zelle auf.
+    #[inline]
+    fn join(&mut self, mean: f32, min: f32, max: f32) {
+        if !mean.is_nan() {
+            self.sum += mean as f64;
+            self.n += 1;
+            self.min = self.min.min(min);
+            self.max = self.max.max(max);
         }
     }
 }
@@ -197,15 +219,17 @@ impl Raster {
     }
 }
 
-fn read_row(v: &View, s: &GridSpec, row: u64, src: RowSrc, line: &[u8], buf: &mut [f32]) {
+/// Liest die Z-Werte einer Zeile, ohne ungültige Werte und Ausreißer. Liefert die Zahl der Ausreißer.
+pub fn read_row(v: &View, s: &GridSpec, row: u64, src: RowSrc, line: &[u8], buf: &mut [f32], w: &mut Work) -> usize {
     v.row_f32(row, src, line, s.cols.clone(), buf);
     if s.valid != (f32::NEG_INFINITY, f32::INFINITY) {
-        for x in buf {
+        for x in &mut *buf {
             if !(*x >= s.valid.0 && *x <= s.valid.1) {
                 *x = f32::NAN;
             }
         }
     }
+    s.clean.map_or(0, |c| c.apply(buf, w))
 }
 
 /// Grobe Sofortansicht aus gleichmäßig verteilten Einzelzeilen. Punktwolken haben keine.
@@ -219,8 +243,10 @@ pub fn preview(v: &View, s: &GridSpec, l: &Arc<Layout>, rows: usize) -> Option<O
     let ny = (total as usize).min(rows);
     let fy = total / ny.max(1) as f64;
     let mut mean = vec![f32::NAN; w * ny];
-    mean.par_chunks_mut(w.max(1)).enumerate().for_each(|(j, out)| {
-        let mut read = |r, src, line: &[u8]| read_row(v, s, r, src, line, out);
+    mean.par_chunks_mut(w.max(1)).enumerate().for_each_init(Work::default, |work, (j, out)| {
+        let mut read = |r, src, line: &[u8]| {
+            read_row(v, s, r, src, line, out, work);
+        };
         if let Form::Rows { order, .. } = &l.form {
             let r = order.pick(j as f64 * fy, (j + 1) as f64 * fy);
             let m = (r.start + r.end) / 2;
@@ -233,7 +259,7 @@ pub fn preview(v: &View, s: &GridSpec, l: &Arc<Layout>, rows: usize) -> Option<O
         }
     });
     let (spec, layout) = (s.clone(), l.clone());
-    Some(Overview { spec, layout, nx: w, ny, fx: 1.0, fy, min: mean.clone(), max: mean.clone(), mean })
+    Some(Overview { spec, layout, nx: w, ny, fx: 1.0, fy, min: mean.clone(), max: mean.clone(), mean, removed: 0 })
 }
 
 /// Erkennt Ersatzwerte für Aussetzer (z. B. −999): mehrfach exakt gleich und weit ab vom Rest.
@@ -284,46 +310,46 @@ pub fn build(v: &View, s: &GridSpec, l: &Arc<Layout>, budget: usize, p: &Progres
         mean: vec![f32::NAN; nx * ny],
         min: vec![f32::NAN; nx * ny],
         max: vec![f32::NAN; nx * ny],
+        removed: 0,
     };
+    let removed = AtomicU64::new(0);
     if nx == 0 {
         return Some(o);
     }
-    o.mean
-        .par_chunks_mut(nx)
-        .zip(o.min.par_chunks_mut(nx))
-        .zip(o.max.par_chunks_mut(nx))
-        .enumerate()
-        .for_each_init(
-            || (vec![0f32; w], vec![Acc::EMPTY; nx]),
-            |(buf, acc), (j, ((mean, min), max))| {
-                if p.cancelled() {
-                    return;
+    o.mean.par_chunks_mut(nx).zip(o.min.par_chunks_mut(nx)).zip(o.max.par_chunks_mut(nx)).enumerate().for_each_init(
+        || (vec![0f32; w], vec![Acc::EMPTY; nx], Work::default()),
+        |(buf, acc, work), (j, ((mean, min), max))| {
+            if p.cancelled() {
+                return;
+            }
+            acc.fill(Acc::EMPTY);
+            let n = fy.min(rows - j * fy);
+            let mut cut = 0;
+            let mut read = |r, src, line: &[u8]| {
+                cut += read_row(v, s, r, src, line, buf, work);
+                for (i, x) in buf.iter().enumerate() {
+                    acc[i / fx].add(*x);
                 }
-                acc.fill(Acc::EMPTY);
-                let n = fy.min(rows - j * fy);
-                let mut read = |r, src, line: &[u8]| {
-                    read_row(v, s, r, src, line, buf);
-                    for (i, x) in buf.iter().enumerate() {
-                        acc[i / fx].add(*x);
-                    }
-                };
-                let n = if let Some(order) = order {
-                    let r = order.pick((j * fy) as f64, (j * fy + n) as f64);
-                    order.visit(v, r.clone(), read);
-                    r.len()
-                } else {
-                    let a = v.fmt.data_start + (j * fy) as u64;
-                    v.for_rows(a..a + n as u64, &mut read);
-                    n
-                };
-                for (i, a) in acc.iter().enumerate() {
-                    mean[i] = a.get(Agg::Mean);
-                    min[i] = a.get(Agg::Min);
-                    max[i] = a.get(Agg::Max);
-                }
-                p.add(n as u64);
-            },
-        );
+            };
+            let n = if let Some(order) = order {
+                let r = order.pick((j * fy) as f64, (j * fy + n) as f64);
+                order.visit(v, r.clone(), read);
+                r.len()
+            } else {
+                let a = v.fmt.data_start + (j * fy) as u64;
+                v.for_rows(a..a + n as u64, &mut read);
+                n
+            };
+            for (i, a) in acc.iter().enumerate() {
+                mean[i] = a.get(Agg::Mean);
+                min[i] = a.get(Agg::Min);
+                max[i] = a.get(Agg::Max);
+            }
+            removed.fetch_add(cut as u64, Relaxed);
+            p.add(n as u64);
+        },
+    );
+    o.removed = removed.into_inner();
     (!p.cancelled()).then_some(o)
 }
 
@@ -337,9 +363,18 @@ fn cloud(v: &View, s: &GridSpec, l: &Arc<Layout>, c: &Cloud, budget: usize, p: &
     p.total.store(c.order.len() as u64, Relaxed);
     let mut cells = vec![[f32::NAN; 3]; nx * ny];
     let ok = |z: f32| z >= s.valid.0 && z <= s.valid.1;
+    let removed = AtomicU64::new(0);
+    // Einzelpunkte haben kein Profil: Hier gilt die Reihenfolge in der Datei.
+    let points = c.zs.as_ref().map(|zs| {
+        let mut z: Vec<f32> = zs.iter().map(|z| if ok(*z) { *z } else { f32::NAN }).collect();
+        if let Some(c) = s.clean {
+            removed.store(c.apply(&mut z, &mut Work::default()) as u64, Relaxed);
+        }
+        z
+    });
     cells.par_chunks_mut(nx).enumerate().for_each_init(
-        || (vec![0f32; s.cols.len()], vec![Acc::EMPTY; nx]),
-        |(buf, acc), (j, out)| {
+        || (vec![0f32; s.cols.len()], vec![Acc::EMPTY; nx], Work::default()),
+        |(buf, acc, work), (j, out)| {
             if p.cancelled() {
                 return;
             }
@@ -351,13 +386,13 @@ fn cloud(v: &View, s: &GridSpec, l: &Arc<Layout>, c: &Cloud, budget: usize, p: &
                     a.add(z);
                 }
             };
-            if let Some(zs) = &c.zs {
+            if let Some(zs) = &points {
                 for r in ranks.map(|r| c.order.row(r) as usize) {
-                    put(c.xs[r] as f64, if ok(zs[r]) { zs[r] } else { f32::NAN });
+                    put(c.xs[r] as f64, zs[r]);
                 }
             } else {
                 c.order.visit(v, ranks, |r, src, line| {
-                    read_row(v, s, r, src, line, buf);
+                    removed.fetch_add(read_row(v, s, r, src, line, buf, work) as u64, Relaxed);
                     let x = c.xs[(r - v.fmt.data_start) as usize] as f64;
                     for (i, z) in buf.iter().enumerate() {
                         put(x + i as f64 * c.dx, *z);
@@ -378,7 +413,7 @@ fn cloud(v: &View, s: &GridSpec, l: &Arc<Layout>, c: &Cloud, budget: usize, p: &
     let part = |k: usize| cells.par_iter().map(|c| c[k]).collect::<Vec<f32>>();
     let (mean, min, max) = (part(0), part(1), part(2));
     let (spec, layout) = (s.clone(), l.clone());
-    (!p.cancelled()).then_some(Overview { spec, layout, nx, ny, fx: fx as f64, fy: fy as f64, mean, min, max })
+    (!p.cancelled()).then_some(Overview { spec, layout, nx, ny, fx: fx as f64, fy: fy as f64, mean, min, max, removed: removed.into_inner() })
 }
 
 /// Füllt leere Zellen, die überwiegend von Werten umgeben sind, mit deren Mittel.
@@ -408,6 +443,62 @@ impl Overview {
         Rect { x0: 0.0, x1: self.layout.size[0], y0: 0.0, y1: self.layout.size[1] }
     }
 
+    /// Zahl der Tabellenzeilen im Ausschnitt.
+    pub fn profiles(&self, r: Rect) -> u64 {
+        let r = if self.layout.flipped() { r.swap() } else { r };
+        match &self.layout.form {
+            Form::Plain => (r.y1.ceil().min(self.layout.size[1]) - r.y0.floor().max(0.0)).max(0.0) as u64,
+            Form::Rows { order, .. } => order.within(r.y0, r.y1).len() as u64,
+            Form::Cloud(c) => c.order.within(r.y0, r.y1).len() as u64,
+        }
+    }
+
+    /// Zeile und Z-Spalte (ab 0) des Werts, der am stärksten von seinen Nachbarn abweicht.
+    pub fn strongest(&self, v: &View) -> Option<(u64, usize)> {
+        let order = match &self.layout.form {
+            Form::Plain => None,
+            Form::Rows { order, .. } => Some(order),
+            Form::Cloud(_) => return None,
+        };
+        let near = |line: &[f32], i: usize, win: &mut Vec<f32>| {
+            win.clear();
+            win.extend(line[i.saturating_sub(3)..(i + 4).min(line.len())].iter().copied().filter(|v| v.is_finite()));
+            let m = win.len() / 2;
+            (!win.is_empty()).then(|| *win.select_nth_unstable_by(m, f32::total_cmp).1)
+        };
+        let nx = self.nx;
+        let best = (0..self.ny)
+            .into_par_iter()
+            .map_init(Vec::new, |win, j| {
+                let at = j * nx..(j + 1) * nx;
+                let (mean, min, max) = (&self.mean[at.clone()], &self.min[at.clone()], &self.max[at]);
+                let dev = |(i, win): (usize, &mut Vec<f32>)| near(mean, i, win).map_or(0.0, |m| (max[i] - m).max(m - min[i]));
+                (0..nx).map(|i| (dev((i, win)), j)).fold((0.0f32, j), |a, b| if b.0 > a.0 { b } else { a })
+            })
+            .reduce(|| (0.0, 0), |a, b| if b.0 > a.0 { b } else { a });
+        // In der Zelle stecken mehrere Zeilen: den Wert selbst in der Datei suchen.
+        let (a, b) = (best.1 as f64 * self.fy, (best.1 + 1) as f64 * self.fy);
+        let rows: Vec<u64> = match order {
+            Some(o) => o.pick(a, b).map(|k| o.row(k)).collect(),
+            None => (a as u64..(b as u64).min(v.n_data_rows())).collect(),
+        };
+        let (mut buf, mut work, mut win) = (vec![f32::NAN; self.spec.cols.len()], Work::default(), vec![]);
+        let mut hit = (0.0, None);
+        for r in rows {
+            let r = v.fmt.data_start + r;
+            v.for_rows(r..r + 1, |r, src, line| {
+                read_row(v, &self.spec, r, src, line, &mut buf, &mut work);
+            });
+            for (i, z) in buf.iter().enumerate().filter(|(_, z)| z.is_finite()) {
+                let d = near(&buf, i, &mut win).map_or(0.0, |m| (z - m).abs());
+                if d > hit.0 {
+                    hit = (d, Some((r, i)));
+                }
+            }
+        }
+        hit.1
+    }
+
     /// Rastert einen Ausschnitt aus der Übersicht.
     pub fn sample(&self, r: Rect, w: usize, h: usize, agg: Agg) -> Raster {
         if self.layout.flipped() { self.sample_table(r.swap(), h, w, agg).transpose() } else { self.sample_table(r, w, h, agg) }
@@ -415,7 +506,7 @@ impl Overview {
 
     fn sample_table(&self, r: Rect, w: usize, h: usize, agg: Agg) -> Raster {
         let src = match agg {
-            Agg::Mean => &self.mean,
+            Agg::Mean | Agg::Peak => &self.mean,
             Agg::Min => &self.min,
             Agg::Max => &self.max,
         };
@@ -439,6 +530,20 @@ impl Overview {
         let xs = bins(r.x0, r.x1, w, self.fx, self.nx);
         let ys = bins(r.y0, r.y1, h, self.fy, self.ny);
         let mut vals = vec![f32::NAN; w * h];
+        if agg == Agg::Peak {
+            vals.par_chunks_mut(w.max(1)).zip(ys).for_each(|(out, ry)| {
+                let mut acc = vec![Acc::EMPTY; w];
+                for y in ry {
+                    for (a, rx) in acc.iter_mut().zip(&xs) {
+                        for i in rx.clone().map(|x| y * self.nx + x) {
+                            a.join(self.mean[i], self.min[i], self.max[i]);
+                        }
+                    }
+                }
+                out.iter_mut().zip(&acc).for_each(|(o, a)| *o = a.get(agg));
+            });
+            return Raster { w, h, rect: r, vals };
+        }
         vals.par_chunks_mut(w.max(1)).zip(ys).for_each(|(out, ry)| {
             if ry.len() == 1 {
                 let line = &src[ry.start * self.nx..][..self.nx];
@@ -481,10 +586,82 @@ impl Overview {
             Form::Cloud(_) => None,
             Form::Plain => detail(v, &self.spec, None, r, w, h, agg, p),
             Form::Rows { order, flip: false } => detail(v, &self.spec, Some((order, self.layout.size[1])), r, w, h, agg, p),
-            Form::Rows { order, flip: true } => {
-                Some(detail(v, &self.spec, Some((order, self.layout.size[0])), r.swap(), h, w, agg, p)?.transpose())
-            }
+            Form::Rows { order, flip: true } => Some(detail(v, &self.spec, Some((order, self.layout.size[0])), r.swap(), h, w, agg, p)?.transpose()),
         }
+    }
+}
+
+/// Was ein Bild zeigt: Ausschnitt, Auflösung und die Schritte bis zum fertigen Wert.
+#[derive(Clone, PartialEq)]
+pub struct Shot {
+    pub rect: Rect,
+    pub w: usize,
+    pub h: usize,
+    pub agg: Agg,
+    /// Wird vor dem Filtern abgezogen
+    pub plane: [f64; 3],
+    pub steps: Arc<Vec<Smooth>>,
+}
+
+/// Mehr Bildpunkte werden auch für große Filterfenster nicht gerechnet.
+const MAX_CELLS: f64 = 8e6;
+
+impl Overview {
+    /// Rechnet ein Bild, mit `v` in voller Auflösung aus der Datei, sonst aus der Übersicht.
+    pub fn shot(&self, s: &Shot, v: Option<&View>, p: &Progress) -> Option<Raster> {
+        let get = |r: Rect, w: usize, h: usize| match v {
+            Some(v) => self.detail(v, r, w, h, s.agg, p),
+            None => Some(self.sample(r, w, h, s.agg)),
+        };
+        let (full, r) = (self.full(), s.rect);
+        let pad = reach(&s.steps);
+        if pad == [0.0; 2] {
+            let mut out = get(r, s.w, s.h)?;
+            if s.plane != [0.0; 3] {
+                out.subtract(s.plane);
+            }
+            return Some(out);
+        }
+        // Rand mitrechnen, damit die Filter am Bildrand dieselben Nachbarn sehen wie in der Mitte.
+        let px = [s.w as f64 / (r.x1 - r.x0), s.h as f64 / (r.y1 - r.y0)];
+        let size = |k: f64| {
+            let e = Rect {
+                x0: (r.x0 - pad[0] * k).max(full.x0.min(r.x0)),
+                x1: (r.x1 + pad[0] * k).min(full.x1.max(r.x1)),
+                y0: (r.y0 - pad[1] * k).max(full.y0.min(r.y0)),
+                y1: (r.y1 + pad[1] * k).min(full.y1.max(r.y1)),
+            };
+            (e, ((e.x1 - e.x0) * px[0]).round().max(1.0), ((e.y1 - e.y0) * px[1]).round().max(1.0))
+        };
+        let mut k = 1.0;
+        let (mut e, mut w, mut h) = size(k);
+        while w * h > MAX_CELLS.max((s.w * s.h) as f64 * 1.5) {
+            k *= 0.8;
+            (e, w, h) = size(k);
+        }
+        let mut wide = get(e, w as usize, h as usize)?;
+        if s.plane != [0.0; 3] {
+            wide.subtract(s.plane);
+        }
+        smooth(&mut wide, &s.steps);
+        Some(wide.crop(r))
+    }
+}
+
+impl Raster {
+    /// Schneidet auf ganze Bildpunkte zu.
+    fn crop(self, r: Rect) -> Raster {
+        let (a, sx) = (self.rect, (self.rect.x1 - self.rect.x0) / self.w as f64);
+        let sy = (a.y1 - a.y0) / self.h as f64;
+        let cut = |lo: f64, hi: f64, o: f64, s: f64, n: usize| {
+            let i = (((lo - o) / s + 1e-6).floor().max(0.0) as usize).min(n - 1);
+            i..(((hi - o) / s - 1e-6).ceil().max(1.0) as usize).clamp(i + 1, n)
+        };
+        let (xs, ys) = (cut(r.x0, r.x1, a.x0, sx, self.w), cut(r.y0, r.y1, a.y0, sy, self.h));
+        let vals = ys.clone().flat_map(|y| self.vals[y * self.w + xs.start..y * self.w + xs.end].iter().copied()).collect();
+        let rect =
+            Rect { x0: a.x0 + xs.start as f64 * sx, x1: a.x0 + xs.end as f64 * sx, y0: a.y0 + ys.start as f64 * sy, y1: a.y0 + ys.end as f64 * sy };
+        Raster { w: xs.len(), h: ys.len(), rect, vals }
     }
 }
 
@@ -510,20 +687,24 @@ fn detail(v: &View, s: &GridSpec, order: Option<(&Order, f64)>, r: Rect, w: usiz
         y0: order.map_or(ya as f64, |o| clamp(r.y0, o.1)),
         y1: order.map_or(yb.max(ya + 1) as f64, |o| clamp(r.y1, o.1)),
     };
+    // Für Ausreißer zählt das ganze Profil, sonst hinge das Ergebnis vom Ausschnitt ab.
+    let whole = s.clean.is_some();
     let sub = GridSpec { cols: s.cols.start + rect.x0 as usize..s.cols.start + rect.x1 as usize, ..s.clone() };
     let sw = sub.cols.len();
+    let skip = if whole { rect.x0 as usize } else { 0 };
+    let sub = if whole { s.clone() } else { sub };
     let rows = yb - ya;
     let mut vals = vec![f32::NAN; w * h];
     vals.par_chunks_mut(w).enumerate().for_each_init(
-        || (vec![0f32; sw], vec![Acc::EMPTY; w]),
-        |(buf, acc), (j, out)| {
+        || (vec![0f32; sub.cols.len()], vec![Acc::EMPTY; w], Work::default()),
+        |(buf, acc, work), (j, out)| {
             if p.cancelled() {
                 return;
             }
             acc.fill(Acc::EMPTY);
             let mut read = |row, src, line: &[u8]| {
-                read_row(v, &sub, row, src, line, buf);
-                for (i, &x) in buf.iter().enumerate() {
+                read_row(v, &sub, row, src, line, buf, work);
+                for (i, &x) in buf[skip..skip + sw].iter().enumerate() {
                     acc[i * w / sw].add(x);
                 }
             };

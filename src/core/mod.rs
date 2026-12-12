@@ -1,4 +1,5 @@
 pub mod calc;
+pub mod clean;
 pub mod detect;
 pub mod doc;
 pub mod grid;

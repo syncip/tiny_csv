@@ -178,7 +178,18 @@ fn heatmap_laedt_details_beim_zoomen() {
     }
     assert!(s.is_complete());
     assert!(s.shown_max().unwrap() < 10.0, "Mittelwert der Übersicht glättet die Spitze");
-    let c = pos2(530.0, 330.0);
+    let (total, read, out, per) = s.counts();
+    assert_eq!((total, read, out), (10_000, 10_000, 0));
+    assert!(per > 5.0, "je Bildzeile {per} Profile");
+
+    // „Alle Profile laden“ zeigt die Spitze auch in der Gesamtansicht.
+    s.set_all(true);
+    for _ in 0..40 {
+        run(&mut b, &mut s, vec![]);
+    }
+    assert_eq!(s.shown_max(), Some(77.0));
+    s.set_all(false);
+    let c = pos2(491.0, 330.0); // Mitte des Bilds neben der Farbleiste
     run(&mut b, &mut s, vec![Event::PointerMoved(c)]);
     for _ in 0..8 {
         run(&mut b, &mut s, vec![Event::Zoom(1.5)]);
@@ -190,6 +201,14 @@ fn heatmap_laedt_details_beim_zoomen() {
     assert!(v.1 - v.0 < 600.0, "hineingezoomt: {v:?}");
     if v.0 < 5000.0 && v.1 > 5001.0 {
         assert_eq!(s.shown_max(), Some(77.0), "Originalwert erscheint");
+        let (total, read, out, per) = s.counts();
+        assert!(total == read && total + out == 10_000 && per <= 1.01, "{total} {read} {out} {per}");
+        // Derselbe Wert gilt als Ausreißer.
+        s.set_clean(Default::default());
+        for _ in 0..100 {
+            run(&mut b, &mut s, vec![]);
+        }
+        assert!(s.shown_max().unwrap() < 10.0);
     } else {
         panic!("Ausschnitt verfehlt die Spitze: {v:?}");
     }

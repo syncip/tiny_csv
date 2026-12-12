@@ -2,11 +2,14 @@
 
 use super::colors::Map;
 use super::gpu::{Camera, Look, Renderer, Vec3, project};
+use super::icons;
+use super::kit;
 use crate::core::calc::{letters, parse_range};
+use crate::core::clean::{Clean, Method, Replace, Side, Smooth, Work, smooth};
 use crate::core::detect::Kind;
 use crate::core::doc::Document;
-use crate::core::grid::{self, Agg, GridSpec, Overview, Raster, Rect};
-use crate::core::job::{Job, Poll};
+use crate::core::grid::{self, Agg, GridSpec, Overview, Raster, Rect, Shot};
+use crate::core::job::{Job, Poll, Progress};
 use crate::core::layout::{self, Form, Layout};
 use crate::core::view::{Axis, View};
 use eframe::egui::{
@@ -27,11 +30,7 @@ pub enum Level {
 
 #[derive(Clone, PartialEq)]
 struct Want {
-    rect: Rect,
-    w: usize,
-    h: usize,
-    agg: Agg,
-    level: Level,
+    shot: Shot,
     generation: u64,
 }
 
@@ -40,15 +39,17 @@ struct Want {
 struct Feed {
     want: Option<Want>,
     since: Option<Instant>,
-    coarse: Option<(Want, Job<Raster>)>,
+    coarse: Option<(Want, Job<Option<Raster>>)>,
     fine: Option<Job<Option<Raster>>>,
     fine_done: bool,
+    /// Das gezeigte Raster stammt direkt aus der Datei.
+    exact: bool,
     raster: Option<Arc<Raster>>,
     version: u64,
 }
 
 impl Feed {
-    fn request(&mut self, ctx: &egui::Context, want: Want, o: &Arc<Overview>, v: &View, plane: [f64; 3]) {
+    fn request(&mut self, ctx: &egui::Context, want: Want, o: &Arc<Overview>, v: &View) {
         if self.want.as_ref() != Some(&want) {
             self.want = Some(want);
             self.since = Some(Instant::now());
@@ -56,7 +57,7 @@ impl Feed {
             self.fine_done = false;
             // Ein laufendes Grobbild fertig werden lassen, sonst ruckelt schnelles Zoomen.
             if self.coarse.is_none() {
-                self.start_coarse(o, plane);
+                self.start_coarse(o);
             }
         }
         let want = self.want.clone().unwrap();
@@ -65,10 +66,12 @@ impl Feed {
                 Poll::Pending => {}
                 Poll::Ready(r) => {
                     let current = *job_want == want;
-                    self.publish(r);
+                    if let Some(r) = r {
+                        self.publish(r, false);
+                    }
                     self.coarse = None;
                     if !current {
-                        self.start_coarse(o, plane);
+                        self.start_coarse(o);
                     }
                 }
                 Poll::Failed => self.coarse = None,
@@ -79,7 +82,7 @@ impl Feed {
                 Poll::Pending => {}
                 Poll::Ready(r) => {
                     if let Some(r) = r {
-                        self.publish(r);
+                        self.publish(r, true);
                     }
                     self.fine = None;
                     self.fine_done = true;
@@ -91,14 +94,10 @@ impl Feed {
             }
         }
         let settled = self.since.is_some_and(|t| t.elapsed() > Duration::from_millis(120));
-        if self.coarse.is_none() && self.fine.is_none() && !self.fine_done && o.needs_detail(want.rect, want.w, want.h) {
+        if self.coarse.is_none() && self.fine.is_none() && !self.fine_done && o.needs_detail(want.shot.rect, want.shot.w, want.shot.h) {
             if settled {
                 let (v, o) = (v.clone(), o.clone());
-                self.fine = Some(Job::spawn("Details laden", move |p| {
-                    let mut r = o.detail(&v, want.rect, want.w, want.h, want.agg, p)?;
-                    r.subtract(plane);
-                    Some(r)
-                }));
+                self.fine = Some(Job::spawn("Details laden", move |p| o.shot(&want.shot, Some(&v), p)));
             }
             ctx.request_repaint_after(Duration::from_millis(40));
         }
@@ -107,21 +106,15 @@ impl Feed {
         }
     }
 
-    fn start_coarse(&mut self, o: &Arc<Overview>, plane: [f64; 3]) {
+    fn start_coarse(&mut self, o: &Arc<Overview>) {
         let (o, w) = (o.clone(), self.want.clone().unwrap());
         let key = w.clone();
-        let job = Job::spawn("Ansicht berechnen", move |_| {
-            let mut r = o.sample(w.rect, w.w, w.h, w.agg);
-            if plane != [0.0; 3] {
-                r.subtract(plane);
-            }
-            r
-        });
-        self.coarse = Some((key, job));
+        self.coarse = Some((key, Job::spawn("Ansicht berechnen", move |p| o.shot(&w.shot, None, p))));
     }
 
-    fn publish(&mut self, r: Raster) {
+    fn publish(&mut self, r: Raster, exact: bool) {
         self.raster = Some(Arc::new(r));
+        self.exact = exact;
         self.version += 1;
     }
 
@@ -129,6 +122,13 @@ impl Feed {
         self.coarse.is_some() || self.fine.is_some()
     }
 }
+
+/// Ab diesem Betrag gilt eine Grenze des gültigen Bereichs als offen.
+const OPEN: f32 = 1e9;
+/// Platz für die Farbleiste
+const SCALE_W: f32 = 78.0;
+/// Mehr Netzpunkte überfordern einfache Grafikkarten.
+const MAX_MESH: usize = 6_000_000;
 
 pub struct Surface {
     pub spec: GridSpec,
@@ -139,6 +139,15 @@ pub struct Surface {
     use_valid: bool,
     valid: (f32, f32),
     agg: Agg,
+    /// Alle Profile in die Ansicht holen: feinstes Netz, und beim Zusammenfassen zählt die größte Abweichung.
+    all: bool,
+    clean_on: bool,
+    clean: Clean,
+    /// Fenster „Ausreißer entfernen“ offen?
+    clean_open: bool,
+    /// Profil in der Vorschau des Fensters, als Dateizeile ab Datenbeginn
+    probe: u64,
+    steps: Arc<Vec<Smooth>>,
     level: Level,
     map: Map,
     reverse: bool,
@@ -158,7 +167,7 @@ pub struct Surface {
     preview_job: Option<Job<Option<Overview>>>,
     build_job: Option<Job<Option<Overview>>>,
     generation: u64,
-    plane_for: Option<(u64, Level)>,
+    plane_for: Option<(u64, Level, Arc<Vec<Smooth>>)>,
     plane: [f64; 3],
     auto: Option<(f32, f32)>,
     /// Erkannter Ersatzwert für Aussetzer und passender Gültigkeitsbereich
@@ -247,6 +256,12 @@ impl Surface {
             use_valid: false,
             valid: (-1000.0, 1000.0),
             agg: Agg::Mean,
+            all: false,
+            clean_on: false,
+            clean: Clean::default(),
+            clean_open: false,
+            probe: 0,
+            steps: Arc::default(),
             level: Level::None,
             map: Map::Viridis,
             reverse: false,
@@ -365,7 +380,9 @@ impl Surface {
         }
         self.spec.cols.end = self.spec.cols.end.min(doc.view.n_cols());
         self.spec.cols.start = self.spec.cols.start.min(self.spec.cols.end.saturating_sub(1));
-        self.spec.valid = if self.use_valid { self.valid } else { (f32::NEG_INFINITY, f32::INFINITY) };
+        let open = |v: f32| if v.abs() >= OPEN { v.signum() * f32::INFINITY } else { v };
+        self.spec.valid = if self.use_valid { (open(self.valid.0), open(self.valid.1)) } else { (f32::NEG_INFINITY, f32::INFINITY) };
+        self.spec.clean = self.clean_on.then_some(self.clean);
         // Der Punktabstand geht nur bei versetzten Profilen in das Raster selbst ein.
         let offset = self.spec.x != Axis::Row && self.spec.y != Axis::Row && self.spec.cols.len() > 1;
         self.spec.dx = if offset { self.pitch[0] } else { 1.0 };
@@ -429,8 +446,9 @@ impl Surface {
             None => {}
         }
         if let Some(o) = &self.overview {
-            if self.plane_for != Some((self.generation, self.level)) {
-                self.plane_for = Some((self.generation, self.level));
+            let key = (self.generation, self.level, self.steps.clone());
+            if self.plane_for.as_ref() != Some(&key) {
+                self.plane_for = Some(key);
                 let mut r = o.sample(o.full(), 600, 600, Agg::Mean);
                 self.plane = match self.level {
                     Level::None => [0.0; 3],
@@ -441,6 +459,7 @@ impl Surface {
                     }
                 };
                 r.subtract(self.plane);
+                smooth(&mut r, &self.steps);
                 self.auto = r.quantiles(0.002);
             }
         }
@@ -468,7 +487,7 @@ impl Surface {
             self.cursor = None;
         }
         // Nur die rohe Übersicht verrät Ersatzwerte.
-        if o.spec.valid == (f32::NEG_INFINITY, f32::INFINITY) && (fresh || self.dropouts.is_none()) {
+        if o.spec.valid == (f32::NEG_INFINITY, f32::INFINITY) && o.spec.clean.is_none() && (fresh || self.dropouts.is_none()) {
             self.dropouts = grid::find_dropouts(&o.mean);
         }
         self.overview = Some(Arc::new(o));
@@ -514,76 +533,244 @@ impl Surface {
     }
 
     fn want(&self, rect: Rect, w: usize, h: usize) -> Want {
-        Want { rect, w, h, agg: self.agg, level: self.level, generation: self.generation }
+        Want { shot: self.shot(rect, w, h), generation: self.generation }
+    }
+
+    fn shot(&self, rect: Rect, w: usize, h: usize) -> Shot {
+        let agg = if self.all && self.agg == Agg::Mean { Agg::Peak } else { self.agg };
+        Shot { rect, w, h, agg, plane: self.plane, steps: self.steps.clone() }
     }
 
     // ---- Einstellungen ---------------------------------------------------------------
 
+    /// Gruppen im Menüband für Heatmap und 3D
+    pub fn ribbon(&mut self, ui: &mut Ui, three_d: bool) {
+        if three_d {
+            kit::group(ui, "Blickrichtung", |ui| {
+                let d = Camera::default();
+                for (n, icon, yaw, pitch) in [
+                    ("Schräg", icons::VIEW_3D, d.yaw, d.pitch),
+                    ("Oben", icons::VIEW_TOP, 0.0, 1.57),
+                    ("Vorne", icons::VIEW_FRONT, 0.0, 0.0),
+                    ("Seite", icons::VIEW_SIDE, 1.5708, 0.0),
+                ] {
+                    let on = (self.camera.yaw - yaw).abs() < 0.01 && (self.camera.pitch - pitch).abs() < 0.01;
+                    if kit::big(ui, icon, n, on).clicked() {
+                        self.camera = Camera { yaw, pitch, ..d };
+                    }
+                }
+            });
+        } else {
+            kit::group(ui, "Ansicht", |ui| {
+                if kit::big(ui, icons::FIT, "Alles\nzeigen", false).on_hover_text("Auch per Doppelklick ins Bild").clicked() {
+                    self.reset_view = true;
+                }
+                let r = kit::big(ui, icons::REGION, "Gleicher\nMaßstab", self.equal);
+                if r.on_hover_text("X und Y im selben Maßstab zeigen").clicked() {
+                    self.equal = !self.equal;
+                }
+            });
+        }
+        kit::group(ui, "Profile", |ui| {
+            if kit::big(ui, icons::PER_COLUMN, "Alle Profile\nladen", self.all).on_hover_text(ALL_HINT).clicked() {
+                self.all = !self.all;
+            }
+            kit::column(ui, |ui| {
+                for (a, icon, n, hint) in [
+                    (Agg::Mean, icons::MEAN, "Mittelwert", "Fallen mehrere Profile auf eine Bildzeile, wird ihr Mittelwert gezeigt."),
+                    (Agg::Min, icons::LOW, "Kleinster Wert", "Fallen mehrere Profile auf eine Bildzeile, wird ihr kleinster Wert gezeigt."),
+                    (Agg::Max, icons::HIGH, "Größter Wert", "Fallen mehrere Profile auf eine Bildzeile, wird ihr größter Wert gezeigt."),
+                ] {
+                    if kit::small(ui, icon, n, self.agg == a).on_hover_text(hint).clicked() {
+                        self.agg = a;
+                    }
+                }
+            });
+        });
+        kit::group(ui, "Daten aufbereiten", |ui| {
+            let r = kit::big(ui, icons::OUTLIER, "Ausreißer\nentfernen", self.clean_on);
+            if r.on_hover_text("Methode, Schwelle und Ersatzwerte einstellen, mit Vorschau an einem Profil").clicked() {
+                self.clean_open = true;
+            }
+            for (smoothers, icon, n, hint) in [
+                (true, icons::FILTER, "Glätten\n⏷", "Mittelwert, Gauß, Median oder Savitzky-Golay über die Fläche"),
+                (false, icons::SPECTRUM, "Filter\n⏷", "Tiefpass, Hochpass oder Bandpass nach Wellenlänge"),
+            ] {
+                let used = self.steps.iter().any(|s| (s.index() < Smooth::SMOOTHERS) == smoothers);
+                let b = kit::big(ui, icon, n, used).on_hover_text(hint);
+                if let Some(Some(s)) = kit::menu(&b, |ui| smooth_menu(ui, smoothers)) {
+                    Arc::make_mut(&mut self.steps).push(s);
+                }
+            }
+        });
+        kit::group(ui, "Nullabgleich", |ui| {
+            kit::column(ui, |ui| {
+                for (l, icon, n, hint) in [
+                    (Level::None, icons::CLOSE, "Aus", "Werte wie in der Datei"),
+                    (Level::Mean, icons::MEAN, "Mittelwert", "Zieht den Mittelwert aller Werte ab"),
+                    (Level::Plane, icons::PLANE, "Ebene", "Entfernt Schieflage durch eine Ausgleichsebene"),
+                ] {
+                    if kit::small(ui, icon, n, self.level == l).on_hover_text(hint).clicked() {
+                        self.level = l;
+                    }
+                }
+            });
+        });
+    }
+
+    /// Wie viele Profile zu sehen sind und was mit den übrigen geschieht.
+    pub fn strip(&mut self, ui: &mut Ui, three_d: bool) {
+        let c = self.cover(three_d);
+        kit::row(ui, |ui| {
+            let Some(c) = c else {
+                ui.label("Profile werden gelesen …");
+                return;
+            };
+            let w = &c.word;
+            let n = super::app::thousands;
+            let (color, text) = if c.read < c.total {
+                let t = format!("Vorschau: erst {} von {} {w} geladen, {} fehlen noch", n(c.read), n(c.total), n(c.total - c.read));
+                (ui.visuals().warn_fg_color, t)
+            } else if c.per > 1.01 {
+                let how = match (self.agg, self.all) {
+                    (Agg::Mean, true) => "die größte Abweichung",
+                    (Agg::Min, _) => "der kleinste Wert",
+                    (Agg::Max, _) => "der größte Wert",
+                    _ => "der Mittelwert",
+                };
+                let per = if c.per < 10.0 { super::fmt_num(c.per, 1..=1) } else { n(c.per.round() as u64) };
+                (kit::of(ui).accent, format!("Alle {} {w} geladen, je {per} in einer {}: gezeigt wird {how}", n(c.total), c.line))
+            } else {
+                (Color32::from_rgb(0x2e, 0x9e, 0x5b), format!("Vollständig: alle {} {w} einzeln gezeigt", n(c.total)))
+            };
+            let (dot, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 4.5, color);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let t = if self.all { "Mittelwerte zeigen" } else { "Alle Profile laden" };
+                if (c.per > 1.01 || self.all) && self.agg == Agg::Mean && ui.button(t).on_hover_text(ALL_HINT).clicked() {
+                    self.all = !self.all;
+                }
+                if let Some((a, b)) = c.range {
+                    ui.label(RichText::new(format!("Z {} bis {}", num(a as f64), num(b as f64))).weak())
+                        .on_hover_text("Kleinster und größter gezeigter Wert");
+                }
+                if c.loading {
+                    ui.add(egui::Spinner::new().size(13.0));
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let out = if c.out > 0 { format!("  ({} außerhalb des Ausschnitts)", n(c.out)) } else { String::new() };
+                    let r = ui.add(egui::Label::new(text + &out).truncate());
+                    if c.per > 1.01 && self.agg == Agg::Mean && !self.all {
+                        r.on_hover_text("Einzelne Spitzen können im Mittelwert untergehen. „Alle Profile laden“ macht sie sichtbar.");
+                    }
+                });
+            });
+        });
+    }
+
+    fn cover(&self, three_d: bool) -> Option<Cover> {
+        let (o, feed) = (self.overview.as_ref()?, if three_d { &self.solid } else { &self.heat });
+        let r = feed.raster.as_ref()?;
+        let flip = o.layout.flipped();
+        let (lines, span) = if flip { (r.w, r.rect.x1 - r.rect.x0) } else { (r.h, r.rect.y1 - r.rect.y0) };
+        let (total, all) = (o.profiles(r.rect), o.profiles(o.full()));
+        // Die Übersicht löst höchstens ihre eigenen Zellen auf.
+        let cells = if feed.exact { lines as f64 } else { (span / o.fy).ceil().min(lines as f64) }.max(1.0);
+        let read = if self.complete || feed.exact { total } else { total.min(cells as u64) };
+        let cloud = matches!(o.layout.form, Form::Cloud(_));
+        Some(Cover {
+            total,
+            read,
+            out: all - total.min(all),
+            per: total as f64 / cells,
+            loading: !self.complete || feed.busy(),
+            word: if cloud { "Zeilen" } else { "Profile" },
+            line: if three_d { "Netzzeile" } else { "Bildzeile" },
+            range: r.range(),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn counts(&self) -> (u64, u64, u64, f64) {
+        self.cover(false).map(|c| (c.total, c.read, c.out, c.per)).unwrap()
+    }
+    #[cfg(test)]
+    pub fn set_all(&mut self, on: bool) {
+        self.all = on;
+    }
+    #[cfg(test)]
+    pub fn set_clean(&mut self, c: Clean) {
+        (self.clean_on, self.clean) = (true, c);
+    }
+
     pub fn side_panel(&mut self, ui: &mut Ui, doc: &Document, three_d: bool, marked: (Range<u64>, Range<usize>)) {
-        ui.heading(if three_d { "3D-Ansicht" } else { "Heatmap" });
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let grid = |id: &str| egui::Grid::new(id.to_owned()).num_columns(3).spacing([6.0, 5.0]);
-            super::section(ui, "z", "Z-Werte", true, |ui| {
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            kit::section(ui, "z", "Z-Werte", true, |ui| {
                 let id = ui.make_persistent_id("bereich");
                 if !ui.memory(|m| m.has_focus(id)) && self.range_error.is_none() {
                     self.range_text = self.range(doc);
                 }
                 let mut go = None;
-                ui.horizontal(|ui| {
-                    ui.label("Bereich");
-                    let t = egui::TextEdit::singleline(&mut self.range_text).id(id).desired_width(140.0).hint_text("A22:Z500");
-                    let r = ui.add(t).on_hover_text(
-                        "Erste und letzte Zelle der Messwerte wie in Excel, z. B. A22:Z500. Nur Spalten gehen auch: A:Z. Enter übernimmt.",
-                    );
-                    if r.lost_focus() {
+                let hint = "Erste und letzte Zelle der Messwerte wie in Excel, z. B. A22:Z500. Nur Spalten gehen auch: A:Z. Enter übernimmt.";
+                kit::prop(ui, "Bereich", hint, |ui| {
+                    let t = egui::TextEdit::singleline(&mut self.range_text).id(id).hint_text("A22:Z500");
+                    if kit::wide(ui, t).on_hover_text(hint).lost_focus() {
                         go = Some(self.range_text.clone());
                     }
                 });
                 let (mr, mc) = marked;
-                ui.horizontal_wrapped(|ui| {
-                    let hint = "Markiere die Werte in der Tabelle und übernimm sie hier als Bereich.";
-                    let b = ui.add_enabled(mc.len() > 1 || mr.end - mr.start > 1, egui::Button::new("Markierung übernehmen"));
-                    if b.on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
-                        go = Some(range_text(&mr, &mc));
-                    }
-                    if ui.button("Erkennen").on_hover_text("Bereich und Achsen wieder automatisch bestimmen").clicked() {
+                let mark = "Markiere die Werte in der Tabelle und übernimm sie hier als Bereich.";
+                let auto = "Bereich und Achsen wieder automatisch bestimmen";
+                match kit::buttons(ui, &[("Markierung", mark, mc.len() > 1 || mr.end - mr.start > 1), ("Erkennen", auto, true)]) {
+                    Some(0) => go = Some(range_text(&mr, &mc)),
+                    Some(_) => {
                         let s = layout::guess(&doc.view);
                         go = Some(range_text(&(0..1), &s.cols));
                         (self.spec.x, self.spec.y) = (s.x, s.y);
                     }
-                });
+                    None => {}
+                }
                 if let Some(t) = go {
                     self.range_error = self.set_range(doc, &t).err();
                 }
                 if let Some(e) = &self.range_error {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
+                    kit::error(ui, e);
                 }
                 if doc.view.fmt.header_row.is_some() {
                     let c = &self.spec.cols;
-                    let (a, b) = (doc.view.col_name(c.start), doc.view.col_name(c.end.max(1) - 1));
-                    let t = if c.len() == 1 { a } else { format!("{a}\nbis {b}\n({} Spalten)", c.len()) };
-                    ui.label(RichText::new(t).weak());
+                    let last = c.end.max(1) - 1;
+                    kit::prop(ui, "Spalten", "", |ui| ui.label(super::app::thousands(c.len() as u64)));
+                    kit::prop(ui, "von", "", |ui| ui.add(egui::Label::new(doc.view.col_name(c.start)).truncate()));
+                    if c.len() > 1 {
+                        kit::prop(ui, "bis", "", |ui| ui.add(egui::Label::new(doc.view.col_name(last)).truncate()));
+                    }
                 }
             });
             let many = self.spec.cols.len() > 1;
-            let (x_own, y_own) = (self.spec.x != Axis::Row, self.spec.y != Axis::Row);
-            super::section(ui, "achsen", "Achsen und Abstände", true, |ui| {
+            kit::section(ui, "achsen", "Achsen und Abstände", true, |ui| {
                 let place = "Nummer der Z-Spalte";
-                let mut changed = false;
-                for (k, name, row) in [(0, "X-Achse", place), (1, "Y-Achse", if x_own && !y_own { place } else { "Zeilennummer" })] {
-                    ui.horizontal(|ui| {
-                        ui.label(name);
-                        ui.vertical(|ui| {
-                            let a = if k == 0 { &mut self.spec.x } else { &mut self.spec.y };
-                            changed |= super::axis_picker(ui, name, &doc.view, a, row);
-                        });
-                    });
-                }
+                let (x_own, y_own) = (self.spec.x != Axis::Row, self.spec.y != Axis::Row);
+                let mut changed = super::axis_picker(ui, "X-Achse", &doc.view, &mut self.spec.x, place);
+                changed |= super::axis_picker(ui, "Y-Achse", &doc.view, &mut self.spec.y, if x_own && !y_own { place } else { "Zeilennummer" });
                 if changed {
                     self.axis_error = None;
                 }
                 if let Some(e) = &self.axis_error {
-                    ui.colored_label(ui.visuals().warn_fg_color, e);
+                    kit::warn(ui, e);
+                }
+                if !(x_own && y_own) || many {
+                    kit::prop(ui, "Abstand X", "Abstand zweier Z-Spalten, z. B. Punktabstand des Scanners in mm", |ui| {
+                        kit::wide(ui, super::num(&mut self.pitch[0]).speed(0.001).range(1e-9..=1e9).max_decimals(9).update_while_editing(false));
+                    });
+                }
+                if !x_own && !y_own {
+                    kit::prop(ui, "Abstand Y", "Abstand zweier Zeilen, z. B. Vorschub je Profil in mm", |ui| {
+                        kit::wide(ui, super::num(&mut self.pitch[1]).speed(0.001).range(1e-9..=1e9).max_decimals(9));
+                    });
+                }
+                if !(x_own && y_own) {
+                    kit::prop(ui, "Einheit", "Einheit der Abstände", |ui| kit::wide(ui, egui::TextEdit::singleline(&mut self.unit).hint_text("mm")));
                 }
                 let hint = match (x_own, y_own) {
                     (true, true) if many => "Jede Zeile beginnt am Punkt (X, Y), weitere Z-Spalten folgen in X.",
@@ -592,195 +779,383 @@ impl Surface {
                     _ => "",
                 };
                 if !hint.is_empty() {
-                    ui.label(RichText::new(hint).weak());
+                    kit::note(ui, hint);
                 }
                 if matches!(self.layout.as_ref().map(|l| &l.form), Some(Form::Cloud(c)) if c.scattered) {
-                    ui.label(RichText::new("Kleine Lücken zwischen den Messpunkten sind aus den Nachbarn gefüllt.").weak());
+                    kit::note(ui, "Kleine Lücken zwischen den Messpunkten sind aus den Nachbarn gefüllt.");
                 }
-                grid("abstand").show(ui, |ui| {
-                    if !(x_own && y_own) || many {
-                        ui.label("Abstand Z-Spalten").on_hover_text("Abstand zweier Z-Spalten, z. B. Punktabstand des Scanners in mm");
-                        ui.add(super::num(&mut self.pitch[0]).speed(0.001).range(1e-9..=1e9).max_decimals(9).update_while_editing(false));
-                        ui.end_row();
-                    }
-                    if !x_own && !y_own {
-                        ui.label("Abstand Zeilen").on_hover_text("Abstand zweier Zeilen, z. B. Vorschub je Profil in mm");
-                        ui.add(super::num(&mut self.pitch[1]).speed(0.001).range(1e-9..=1e9).max_decimals(9));
-                        ui.end_row();
-                    }
-                    if !(x_own && y_own) {
-                        ui.label("Einheit");
-                        ui.add(egui::TextEdit::singleline(&mut self.unit).desired_width(60.0).hint_text("mm"));
-                        ui.end_row();
-                    }
-                });
             });
-            let title = if self.dropouts.is_some() && !self.use_valid { "⚠ Aussetzer" } else { "Aussetzer" };
-            super::section(ui, "aussetzer", title, false, |ui| {
-                ui.checkbox(&mut self.use_valid, "Nur gültige Werte").on_hover_text("Blendet Aussetzer des Sensors aus, z. B. −999 oder 0");
-                if let (Some((code, valid)), false) = (self.dropouts, self.use_valid) {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!("Der Wert {} kommt mehrfach vor und sieht nach Aussetzern aus.", num(code as f64)),
-                    );
-                    if ui.button("Aussetzer ausblenden").clicked() {
+            let alert = self.dropouts.is_some() && !self.use_valid;
+            kit::section(ui, "ausreisser", if alert { "Ausreißer und Aussetzer ⚠" } else { "Ausreißer und Aussetzer" }, true, |ui| {
+                if let (Some((code, valid)), true) = (self.dropouts, alert) {
+                    kit::warn(ui, format!("Der Wert {} kommt mehrfach vor und sieht nach Aussetzern aus.", num(code as f64)));
+                    if kit::buttons(ui, &[("Aussetzer ausblenden", "", true)]).is_some() {
                         self.hide_dropouts(valid);
                     }
                 }
+                let hint = "Blendet alles außerhalb des Bereichs aus, z. B. −999 bei Aussetzern des Sensors";
+                kit::check_row(ui, &mut self.use_valid, "Nur gültige Werte").on_hover_text(hint);
                 if self.use_valid {
-                    ui.horizontal(|ui| {
-                        ui.label("von");
-                        ui.add(super::num(&mut self.valid.0).speed(0.1).update_while_editing(false));
-                        ui.label("bis");
-                        ui.add(super::num(&mut self.valid.1).speed(0.1).update_while_editing(false));
+                    let (mut a, mut b) = self.valid;
+                    kit::prop(ui, "Gültig von", hint, |ui| {
+                        kit::span(ui, |ui, k| {
+                            let end = if k == 0 { -OPEN } else { OPEN } as f64;
+                            let d = super::num(if k == 0 { &mut a } else { &mut b }).speed(0.1).update_while_editing(false);
+                            let d = d.custom_formatter(|v, dec| if v.abs() >= OPEN as f64 { "offen".into() } else { super::fmt_num(v, dec) });
+                            ui.add(d.custom_parser(move |t| if matches!(t.trim(), "" | "offen") { Some(end) } else { super::parse_num(t) }))
+                                .on_hover_text("Leer lassen: keine Grenze")
+                        })
                     });
+                    self.valid = (a, b);
+                }
+                kit::check_row(ui, &mut self.clean_on, "Ausreißer entfernen");
+                if self.clean_on {
+                    kit::prop(ui, "Methode", "", |ui| ui.add(egui::Label::new(Method::ALL[self.clean.method.index()].0).truncate()));
+                    self.removed_row(ui);
+                }
+                if kit::buttons(ui, &[("Einstellungen …", "Methode, Schwelle, Richtung und Ersatzwerte mit Vorschau", true)]).is_some() {
+                    self.clean_open = true;
                 }
             });
+            kit::section(ui, "filter", "Glätten und filtern", true, |ui| self.steps_ui(ui));
 
-            super::section(ui, "auswertung", "Auswertung", false, |ui| {
-                ui.label("Zusammengefasste Werte zeigen");
-                ui.horizontal(|ui| {
-                    for (a, n) in [(Agg::Mean, "Mittel"), (Agg::Min, "Minimum"), (Agg::Max, "Maximum")] {
-                        ui.selectable_value(&mut self.agg, a, n)
-                            .on_hover_text("Gilt, wenn mehrere Messwerte auf einen Bildpunkt fallen. Min/Max machen einzelne Spitzen sichtbar.");
-                    }
+            kit::section(ui, "farben", "Farben", true, |ui| {
+                kit::prop(ui, "Farbskala", "", |ui| {
+                    kit::combo(ui, "farbskala", self.map.name(), |ui| {
+                        for (m, n) in Map::ALL {
+                            ui.selectable_value(&mut self.map, m, n);
+                        }
+                    });
                 });
-                ui.label("Nullabgleich");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.level, Level::None, "Aus");
-                    ui.selectable_value(&mut self.level, Level::Mean, "Mittelwert");
-                    ui.selectable_value(&mut self.level, Level::Plane, "Ebene").on_hover_text("Entfernt Schieflage durch eine Ausgleichsebene");
-                });
-            });
-            super::section(ui, "farben", "Farben", true, |ui| {
-                egui::ComboBox::from_label("Farbskala").selected_text(self.map.name()).show_ui(ui, |ui| {
-                    for (m, n) in Map::ALL {
-                        ui.selectable_value(&mut self.map, m, n);
-                    }
-                });
-                ui.checkbox(&mut self.reverse, "Farben umkehren");
+                kit::check_row(ui, &mut self.reverse, "Farben umkehren");
                 let lim = self.limits();
-                if ui.checkbox(&mut self.auto_range, "Farbbereich automatisch").changed() && !self.auto_range {
+                if kit::check_row(ui, &mut self.auto_range, "Farbbereich automatisch").changed() && !self.auto_range {
                     self.range = lim;
                 }
-                if !self.auto_range {
-                    let speed = ((lim.1 - lim.0) / 300.0).max(1e-6);
-                    ui.horizontal(|ui| {
-                        ui.add(super::num(&mut self.range.0).speed(speed));
-                        ui.label("bis");
-                        ui.add(super::num(&mut self.range.1).speed(speed));
+                let (mut a, mut b) = if self.auto_range { lim } else { self.range };
+                let speed = ((lim.1 - lim.0) / 300.0).max(1e-6);
+                ui.add_enabled_ui(!self.auto_range, |ui| {
+                    kit::prop(ui, "Von", "Z-Werte an den Enden der Farbskala", |ui| {
+                        kit::span(ui, |ui, k| ui.add(super::num(if k == 0 { &mut a } else { &mut b }).speed(speed).max_decimals(4)))
                     });
-                }
-                let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width().min(230.0), 12.0), Sense::hover());
-                let lut = self.lut();
-                for i in 0..64 {
-                    let x = bar.min.x + bar.width() * i as f32 / 64.0;
-                    let r = egui::Rect::from_min_size(pos2(x, bar.min.y), vec2(bar.width() / 64.0 + 0.5, bar.height()));
-                    ui.painter().rect_filled(r, 0.0, lut[i * 255 / 63]);
-                }
-                ui.horizontal(|ui| {
-                    ui.set_width(bar.width());
-                    ui.label(num(lim.0 as f64));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(num(lim.1 as f64)));
                 });
+                if !self.auto_range {
+                    self.range = (a, b);
+                }
             });
 
             if three_d {
-                super::section(ui, "ausschnitt", "Ausschnitt", false, |ui| {
-                    let full = self.overview.as_ref().map_or(self.region, |o| o.full());
-                    let axes = self.overview.as_ref().map(|o| self.axes(&o.layout));
-                    let r = &mut self.region;
-                    grid("ausschnitt").show(ui, |ui| {
-                        let parts = [(&mut r.x0, &mut r.x1, full.x1), (&mut r.y0, &mut r.y1, full.y1)];
-                        for (k, (a, b, max)) in parts.into_iter().enumerate() {
-                            let Some(ax) = axes.as_ref().map(|a| &a[k]) else { continue };
-                            ui.label(["X", "Y"][k]).on_hover_text(&ax.name);
-                            // Nummern zählen in ganzen Schritten, Spaltenwerte in ihrer eigenen Einheit.
-                            let own = ax.index.is_none();
-                            let show = |u: f64| if own { ax.value(u) } else { u };
-                            let min = (max * 0.001).max(if own { 1e-6 } else { 2.0 }).min(max);
-                            let speed = (show(max) - show(0.0)) / 1000.0;
-                            let (a_max, b_min) = ((*b - min).max(0.0), (*a + min).min(max));
-                            for (lo, v, hi) in [(0.0, &mut *a, a_max), (b_min, &mut *b, max)] {
-                                let mut t = show(*v);
-                                let mut d = super::num(&mut t).range(show(lo)..=show(hi)).speed(speed).max_decimals(if own { 4 } else { 0 });
-                                if ax.kind.is_time() {
-                                    d = d.custom_formatter(move |v, _| super::fmt_time(v, 1.0)).custom_parser(move |t| {
-                                        let t = crate::core::parse::parse_time(t.as_bytes())?;
-                                        // Nur eine Uhrzeit getippt: Tag des Anfangs beibehalten
-                                        Some(if t < 86400.0 { (show(0.0) / 86400.0).floor() * 86400.0 + t } else { t })
-                                    });
-                                }
-                                if ui.add(d).changed() {
-                                    *v = if own { ax.unit(t) } else { t }.clamp(lo, hi.max(lo));
-                                }
-                            }
-                            ui.end_row();
-                        }
+                kit::section(ui, "darstellung", "Darstellung", true, |ui| {
+                    ui.add_enabled_ui(!self.true_scale, |ui| {
+                        kit::prop(ui, "Überhöhung", "Höhe der Fläche im Verhältnis zur längeren Seite", |ui| {
+                            ui.spacing_mut().slider_width = (ui.available_width() - 56.0).max(40.0);
+                            let s = egui::Slider::new(&mut self.height, 0.02..=1.5).custom_parser(super::parse_num);
+                            ui.add(s.custom_formatter(super::fmt_num).max_decimals(2));
+                        });
                     });
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Alles").clicked() {
-                            self.region = full;
-                        }
-                        if ui.button("Wie Heatmap").on_hover_text("Übernimmt den in der Heatmap gezoomten Bereich").clicked() {
-                            let v = self.view;
-                            let r = Rect {
-                                x0: v.x0.max(0.0).floor(),
-                                x1: v.x1.min(full.x1).ceil(),
-                                y0: v.y0.max(0.0).floor(),
-                                y1: v.y1.min(full.y1).ceil(),
-                            };
-                            if r.x1 - r.x0 >= 2.0 && r.y1 - r.y0 >= 2.0 {
-                                self.region = r;
-                            }
-                        }
+                    let hint = "X, Y und Z im selben Maßstab. Dafür müssen Abstand X und Y in der Einheit der Z-Werte angegeben sein.";
+                    kit::check_row(ui, &mut self.true_scale, "Maßstäblich").on_hover_text(hint);
+                    kit::check_row(ui, &mut self.shade, "Schattierung");
+                    ui.add_enabled_ui(!self.all, |ui| {
+                        kit::prop(ui, "Netz", "Beim Heranzoomen wird das Netz von selbst feiner.", |ui| {
+                            kit::choice(ui, &mut self.quality, &[(400, "schnell", ""), (700, "mittel", ""), (1400, "fein", "")])
+                        });
                     });
+                    kit::note(ui, "Links ziehen: drehen. Mittlere oder rechte Taste: verschieben. Mausrad: zoomen.");
                 });
-                super::section(ui, "ansicht3d", "Ansicht", true, |ui| {
-                    ui.add_enabled(
-                        !self.true_scale,
-                        egui::Slider::new(&mut self.height, 0.02..=1.5)
-                            .custom_parser(super::parse_num)
-                            .custom_formatter(super::fmt_num)
-                            .text("Überhöhung"),
-                    );
-                    ui.checkbox(&mut self.true_scale, "Maßstäblich")
-                        .on_hover_text("X, Y und Z im selben Maßstab. Dafür müssen Abstand X und Y in der Einheit der Z-Werte angegeben sein.");
-                    ui.checkbox(&mut self.shade, "Schattierung");
-                    ui.horizontal(|ui| {
-                        ui.label("Netz");
-                        for (q, n) in [(400, "schnell"), (700, "mittel"), (1400, "fein")] {
-                            ui.selectable_value(&mut self.quality, q, n);
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        let d = Camera::default();
-                        for (n, yaw, pitch) in [("Schräg", d.yaw, d.pitch), ("Oben", 0.0, 1.57), ("Vorne", 0.0, 0.0), ("Seite", 1.5708, 0.0)] {
-                            if ui.button(n).clicked() {
-                                self.camera = Camera { yaw, pitch, ..d };
-                            }
-                        }
-                    });
-                    ui.label(RichText::new("Links ziehen: drehen. Mittlere oder rechte Taste: verschieben. Mausrad: zoomen.").weak());
-                });
+                kit::section(ui, "ausschnitt", "Ausschnitt", false, |ui| self.region_ui(ui));
             } else {
-                ui.checkbox(&mut self.equal, "X und Y gleicher Maßstab");
-                if ui.button("Alles zeigen").clicked() {
-                    self.reset_view = true;
-                }
-                ui.label(
-                    RichText::new(
-                        "Links oder mit der mittleren Taste ziehen: verschieben. Mausrad: zoomen. Klick: Profil- und Längsschnitt an dieser Stelle.",
-                    )
-                    .weak(),
-                );
+                kit::section(ui, "bedienung", "Bedienung", false, |ui| {
+                    kit::note(
+                        ui,
+                        "Ziehen: verschieben. Mausrad: zoomen. Klick: Profil- und Längsschnitt an dieser Stelle. Doppelklick: alles zeigen.",
+                    );
+                });
             }
-            if let (true, Some(o)) = (self.complete, &self.overview) {
-                if o.fy > 1.0 && !matches!(o.layout.form, Form::Cloud(_)) {
-                    let t = format!("Übersicht fasst je {} Profile zusammen. Beim Hineinzoomen werden die Originalwerte nachgeladen.", o.fy);
-                    ui.label(RichText::new(t).weak());
+        });
+    }
+
+    fn removed_row(&self, ui: &mut Ui) {
+        let Some(o) = self.overview.as_ref().filter(|o| o.spec.clean.is_some() && self.complete) else {
+            kit::prop(ui, "Entfernt", "", |ui| ui.label("wird gezählt …"));
+            return;
+        };
+        let all = (o.profiles(o.full()) * o.spec.cols.len() as u64).max(1);
+        let share = super::fmt_num(o.removed as f64 * 100.0 / all as f64, 0..=3);
+        kit::prop(ui, "Entfernt", "Entfernte Werte in der ganzen Datei", |ui| {
+            ui.label(format!("{} Werte ({share} %)", super::app::thousands(o.removed)))
+        });
+    }
+
+    fn region_ui(&mut self, ui: &mut Ui) {
+        let full = self.overview.as_ref().map_or(self.region, |o| o.full());
+        let Some(axes) = self.overview.as_ref().map(|o| self.axes(&o.layout)) else { return };
+        let r = &mut self.region;
+        let parts = [(&mut r.x0, &mut r.x1, full.x1), (&mut r.y0, &mut r.y1, full.y1)];
+        for (k, (a, b, max)) in parts.into_iter().enumerate() {
+            let ax = &axes[k];
+            // Nummern zählen in ganzen Schritten, Spaltenwerte in ihrer eigenen Einheit.
+            let own = ax.index.is_none();
+            let show = |u: f64| if own { ax.value(u) } else { u };
+            let min = (max * 0.001).max(if own { 1e-6 } else { 2.0 }).min(max);
+            let speed = (show(max) - show(0.0)) / 1000.0;
+            let (a_max, b_min) = ((*b - min).max(0.0), (*a + min).min(max));
+            kit::prop_w(ui, 24.0, ["X", "Y"][k], &ax.name, |ui| {
+                kit::span(ui, |ui, i| {
+                    let (lo, v, hi) = if i == 0 { (0.0, &mut *a, a_max) } else { (b_min, &mut *b, max) };
+                    let mut t = show(*v);
+                    let mut d = super::num(&mut t).range(show(lo)..=show(hi)).speed(speed).max_decimals(if own { 4 } else { 0 });
+                    if ax.kind.is_time() {
+                        d = d.custom_formatter(move |v, _| super::fmt_time(v, 1.0)).custom_parser(move |t| {
+                            let t = crate::core::parse::parse_time(t.as_bytes())?;
+                            // Nur eine Uhrzeit getippt: Tag des Anfangs beibehalten
+                            Some(if t < 86400.0 { (show(0.0) / 86400.0).floor() * 86400.0 + t } else { t })
+                        });
+                    }
+                    let r = ui.add(d);
+                    if r.changed() {
+                        *v = if own { ax.unit(t) } else { t }.clamp(lo, hi.max(lo));
+                    }
+                    r
+                })
+            });
+        }
+        match kit::buttons(ui, &[("Alles", "", true), ("Wie Heatmap", "Übernimmt den in der Heatmap gezoomten Bereich", true)]) {
+            Some(0) => self.region = full,
+            Some(_) => {
+                let v = self.view;
+                let r = Rect { x0: v.x0.max(0.0).floor(), x1: v.x1.min(full.x1).ceil(), y0: v.y0.max(0.0).floor(), y1: v.y1.min(full.y1).ceil() };
+                if r.x1 - r.x0 >= 2.0 && r.y1 - r.y0 >= 2.0 {
+                    self.region = r;
                 }
             }
+            None => {}
+        }
+    }
+
+    /// Kette der Glättungen und Filter
+    fn steps_ui(&mut self, ui: &mut Ui) {
+        let mut steps = (*self.steps).clone();
+        let mut act = None;
+        for (i, s) in steps.iter_mut().enumerate() {
+            let (name, _, hint) = Smooth::ALL[s.index()];
+            let a = kit::card(ui, &format!("{}. {name}", i + 1), i > 0, |ui| {
+                let size = |ui: &mut Ui, v: &mut [f64; 2], what: &str| {
+                    let hint = format!("{hint} Angabe in Messpunkten; 1 lässt diese Richtung aus.");
+                    for (k, axis) in ["X", "Y"].into_iter().enumerate() {
+                        kit::prop_w(ui, 104.0, &format!("{what} {axis}"), &hint, |ui| {
+                            kit::wide(ui, super::num(&mut v[k]).range(1.0..=1e6).speed(0.2).max_decimals(0).update_while_editing(false));
+                        });
+                    }
+                };
+                match s {
+                    Smooth::Mean(v) | Smooth::Gauss(v) | Smooth::Median(v) => size(ui, v, "Fenster"),
+                    Smooth::Lowpass(v) | Smooth::Highpass(v) => size(ui, v, "Wellenlänge"),
+                    Smooth::SavGol { size: v, order } => {
+                        size(ui, v, "Fenster");
+                        kit::prop_w(ui, 104.0, "Ordnung", "Grad des Polynoms", |ui| kit::wide(ui, super::num(order).range(1..=6)));
+                    }
+                    Smooth::Bandpass { short, long } => {
+                        for (v, n) in [(short, "Kürzeste Welle"), (long, "Längste Welle")] {
+                            kit::prop_w(ui, 104.0, n, hint, |ui| {
+                                kit::wide(ui, super::num(v).range(1.0..=1e6).speed(0.2).update_while_editing(false))
+                            });
+                        }
+                    }
+                }
+            });
+            if let Some(a) = a {
+                act = Some((i, a));
+            }
+        }
+        match act {
+            Some((i, kit::CardAct::Remove)) => {
+                steps.remove(i);
+            }
+            Some((i, kit::CardAct::Up)) => steps.swap(i, i - 1),
+            None => {}
+        }
+        let b = kit::wide(ui, egui::Button::new("Schritt hinzufügen ⏷"));
+        if let Some(Some(s)) = kit::menu(&b, |ui| {
+            let a = smooth_menu(ui, true);
+            ui.separator();
+            a.or(smooth_menu(ui, false))
+        }) {
+            steps.push(s);
+        }
+        if steps != *self.steps {
+            self.steps = Arc::new(steps);
+        }
+    }
+
+    /// Fenster „Ausreißer entfernen“ mit Vorschau an einem Profil
+    pub fn windows(&mut self, ctx: &egui::Context, doc: &Document) {
+        if !self.clean_open {
+            return;
+        }
+        let mut open = true;
+        let w = kit::window("Ausreißer entfernen").open(&mut open).default_pos(pos2(470.0, 420.0));
+        w.show(ctx, |ui| {
+            ui.set_width(560.0);
+            const L: f32 = 170.0;
+            let c = &mut self.clean;
+            kit::prop_w(ui, L, "Methode", "", |ui| {
+                kit::combo(ui, "methode", Method::ALL[c.method.index()].0, |ui| {
+                    for (n, m, hint) in Method::ALL {
+                        if ui.selectable_label(m.index() == c.method.index(), n).on_hover_text(hint).clicked() && m.index() != c.method.index() {
+                            c.method = m;
+                            if let (Method::Spike { height, .. }, Some((a, b))) = (&mut c.method, self.auto) {
+                                // Ein Zehntel der üblichen Spanne als Anfang
+                                *height = format!("{:.1e}", (b - a) / 10.0).parse().unwrap_or(1.0);
+                            }
+                            self.clean_on = true;
+                        }
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(L + 6.0);
+                ui.vertical(|ui| {
+                    ui.set_min_height(34.0);
+                    kit::note(ui, Method::ALL[c.method.index()].2);
+                });
+            });
+            let width =
+                "Nachbarpunkte im Profil, aus denen Median und Streuung bestimmt werden. Muss mehr als doppelt so breit sein wie ein Ausreißer.";
+            let sigma = "Kleiner: mehr Werte gelten als Ausreißer. Üblich sind 3 bis 5.";
+            match &mut c.method {
+                Method::Hampel { window, limit } => {
+                    kit::prop_w(ui, L, "Fensterbreite in Punkten", width, |ui| {
+                        kit::wide(ui, super::num(window).range(3..=1001).update_while_editing(false))
+                    });
+                    kit::prop_w(ui, L, "Schwelle in Streuungen (σ)", sigma, |ui| {
+                        kit::wide(ui, super::num(limit).range(0.5..=100.0).speed(0.02).max_decimals(2).update_while_editing(false))
+                    });
+                }
+                Method::Mad { limit } | Method::Sigma { limit } => {
+                    kit::prop_w(ui, L, "Schwelle in Streuungen (σ)", sigma, |ui| {
+                        kit::wide(ui, super::num(limit).range(0.5..=100.0).speed(0.02).max_decimals(2).update_while_editing(false))
+                    });
+                }
+                Method::Iqr { factor } => {
+                    kit::prop_w(ui, L, "Faktor für den Quartilsabstand", "1,5 für Ausreißer, 3 für extreme Ausreißer", |ui| {
+                        kit::wide(ui, super::num(factor).range(0.1..=100.0).speed(0.02).max_decimals(2).update_while_editing(false))
+                    });
+                }
+                Method::Spike { height, width } => {
+                    kit::prop_w(ui, L, "Mindesthöhe der Spitze", "In der Einheit der Z-Werte", |ui| {
+                        kit::wide(ui, super::num(height).range(1e-6..=1e9).speed(0.01).update_while_editing(false))
+                    });
+                    kit::prop_w(ui, L, "Größte Breite in Punkten", "Breitere Erhebungen bleiben als echte Form stehen.", |ui| {
+                        kit::wide(ui, super::num(width).range(1..=1000).update_while_editing(false))
+                    });
+                }
+            }
+            kit::prop_w(ui, L, "Richtung", "", |ui| {
+                kit::choice(ui, &mut c.side, &[(Side::Both, "Beide", ""), (Side::Up, "Nur nach oben", ""), (Side::Down, "Nur nach unten", "")])
+            });
+            kit::prop_w(ui, L, "Kleinste Abweichung", "Kleinere Abweichungen bleiben immer stehen, auch bei sehr glatten Profilen.", |ui| {
+                kit::wide(ui, super::num(&mut c.tolerance).range(0.0..=1e9).speed(0.005).update_while_editing(false))
+            });
+            kit::prop_w(ui, L, "Nachbarn mit entfernen", "So viele Punkte links und rechts jedes Ausreißers werden mit entfernt.", |ui| {
+                kit::wide(ui, super::num(&mut c.grow).range(0..=100).update_while_editing(false))
+            });
+            kit::prop_w(ui, L, "Ersetzen durch", "", |ui| {
+                let items = [
+                    (Replace::Linear, "Verbinden", "Gerade zwischen den gültigen Nachbarn"),
+                    (Replace::Median, "Median", "Median der nächsten gültigen Nachbarn"),
+                    (Replace::Limit, "Grenzwert", "Auf die überschrittene Grenze setzen"),
+                    (Replace::Gap, "Lücke", "Wert weglassen"),
+                ];
+                kit::choice(ui, &mut c.replace, &items)
+            });
+            ui.add_space(4.0);
+            self.probe_ui(ui, doc);
+            ui.separator();
+            kit::row(ui, |ui| {
+                ui.checkbox(&mut self.clean_on, "In Heatmap und 3D anwenden").on_hover_text("Die Datei selbst bleibt unverändert.");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let done = self.overview.as_ref().filter(|o| o.spec.clean.is_some() && self.complete && self.clean_on);
+                    if let Some(o) = done {
+                        let all = (o.profiles(o.full()) * o.spec.cols.len() as u64).max(1);
+                        let share = super::fmt_num(o.removed as f64 * 100.0 / all as f64, 0..=3);
+                        ui.label(format!("{} von {} Werten entfernt ({share} %)", super::app::thousands(o.removed), super::app::thousands(all)));
+                    } else if self.clean_on {
+                        ui.label("Alle Profile werden bereinigt …");
+                        ui.add(egui::Spinner::new().size(13.0));
+                    }
+                });
+            });
+        });
+        self.clean_open = open;
+    }
+
+    /// Ein Profil vor und nach der Bereinigung
+    fn probe_ui(&mut self, ui: &mut Ui, doc: &Document) {
+        let data = self.data(doc);
+        let n = data.n_data_rows();
+        if self.spec.cols.len() < 3 || n == 0 {
+            kit::note(ui, "Mit einer einzelnen Z-Spalte werden die Werte in der Reihenfolge der Datei geprüft. Eine Vorschau gibt es dann nicht.");
+            return;
+        }
+        self.probe = self.probe.min(n - 1);
+        kit::row(ui, |ui| {
+            ui.label("Vorschau an Profil");
+            let mut k = self.probe + 1;
+            if ui.add_sized(vec2(90.0, kit::ROW - 2.0), super::num(&mut k).range(1..=n)).changed() {
+                self.probe = k - 1;
+            }
+            let hint = "Springt zu dem Wert, der in der ganzen Datei am stärksten von seinen Nachbarn abweicht.";
+            if ui.add_enabled(self.complete, egui::Button::new("Stärkste Abweichung suchen")).on_hover_text(hint).clicked() {
+                if let Some((row, _)) = self.overview.as_ref().and_then(|o| o.strongest(&data)) {
+                    self.probe = row - data.fmt.data_start;
+                }
+            }
+        });
+        type Key = (u64, u64, Clean, (f32, f32), Range<usize>);
+        type Probe = Arc<(Vec<f32>, Vec<f32>, usize)>;
+        let spec = GridSpec { clean: None, ..self.spec.clone() };
+        let key: Key = (doc.stamp, data.fmt.data_start + self.probe, self.clean, spec.valid, spec.cols.clone());
+        let id = egui::Id::unique("ausreisservorschau");
+        let cached = ui.data(|d| d.get_temp::<(Key, Probe)>(id)).filter(|c| c.0 == key);
+        let probe = cached.map(|c| c.1).unwrap_or_else(|| {
+            let mut raw = vec![f32::NAN; spec.cols.len()];
+            data.for_rows(key.1..key.1 + 1, |r, src, line| {
+                grid::read_row(&data, &spec, r, src, line, &mut raw, &mut Work::default());
+            });
+            let mut z = raw.clone();
+            let cut = self.clean.apply(&mut z, &mut Work::default());
+            let p: Probe = Arc::new((raw, z, cut));
+            ui.data_mut(|d| d.insert_temp(id, (key, p.clone())));
+            p
+        });
+        let (raw, z, cut) = &*probe;
+        let at = |i: usize, v: f32| [i as f64 + 1.0, v as f64];
+        let line = |v: &[f32]| -> Vec<[f64; 2]> { v.iter().enumerate().map(|(i, v)| at(i, *v)).collect() };
+        let gone: Vec<[f64; 2]> = raw.iter().zip(z).enumerate().filter(|(_, (a, b))| a.is_finite() && a != b).map(|(i, (a, _))| at(i, *a)).collect();
+        let dark = ui.visuals().dark_mode;
+        let (before, after) = (ui.visuals().weak_text_color(), super::colors::series(0, dark));
+        let red = ui.visuals().error_fg_color;
+        Plot::new(("vorschau", doc.id, self.probe))
+            .height(190.0)
+            .width(ui.available_width())
+            .grid_color(super::chart::grid_color(dark))
+            .allow_scroll(false)
+            .y_axis_min_width(48.0)
+            .x_axis_formatter(|m, _| num(m.value))
+            .y_axis_formatter(|m, _| num(m.value))
+            .show(ui, |p| {
+                p.line(Line::new("Original", PlotPoints::new(line(raw))).color(before).width(1.0));
+                p.line(Line::new("Bereinigt", PlotPoints::new(line(z))).color(after).width(1.8));
+                p.points(egui_plot::Points::new("Entfernt", PlotPoints::new(gone)).color(red).radius(4.0).filled(false));
+            });
+        kit::row(ui, |ui| {
+            for (c, n) in [(before, "Original"), (after, "Bereinigt"), (red, "Entfernt")] {
+                kit::swatch(ui, c);
+                ui.label(n);
+                ui.add_space(8.0);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(format!("{cut} Werte in diesem Profil")));
         });
     }
 
@@ -796,14 +1171,18 @@ impl Surface {
         if self.cursor.is_some() {
             egui::Panel::bottom("schnitte").resizable(true).default_size(210.0).min_size(120.0).show(ui, |ui| self.sections(ui, doc, &o));
         }
+        let whole = ui.available_rect_before_wrap();
+        let room = egui::Rect::from_min_max(whole.min, pos2(whole.max.x - SCALE_W, whole.max.y));
+        let outer = ui;
+        let ui = &mut outer.new_child(egui::UiBuilder::new().max_rect(room));
         let full = o.full();
         let [ax, ay] = self.axes(&o.layout);
         let (kx, ky) = (ax.kind, ay.kind);
         let mut plot = Plot::new(("heatmap", doc.id))
             .x_axis_label(ax.name.clone())
             .y_axis_label(ay.name.clone())
-            .x_axis_formatter(move |m, _| super::fmt_axis(m.value, m.step_size, kx, num))
-            .y_axis_formatter(move |m, _| super::fmt_axis(m.value, m.step_size, ky, num))
+            .x_axis_formatter(move |m, r| super::fmt_mark(m, r, kx, num))
+            .y_axis_formatter(move |m, r| super::fmt_mark(m, r, ky, num))
             .y_axis_min_width(56.0)
             .show_grid(false);
         if kx.is_time() {
@@ -853,7 +1232,7 @@ impl Surface {
                 let part = |a: f64, b: f64, n: usize| ((a / b * n as f64).ceil() as usize).clamp(1, 4096);
                 let want = self.want(r, part(r.x1 - r.x0, view.x1 - view.x0, w), part(r.y1 - r.y0, view.y1 - view.y0, h));
                 let data = self.data(doc);
-                self.heat.request(ui.ctx(), want, &o, &data, self.plane);
+                self.heat.request(ui.ctx(), want, &o, &data);
             }
         }
         let pointer = out.response.hover_pos().map(|p| t.value_from_position(p));
@@ -875,14 +1254,35 @@ impl Surface {
                 ui.painter().galley(pos, g, Color32::WHITE);
             }
         }
+        self.scale(outer, frame.y_range(), room.max.x);
         if !self.complete {
-            ui.painter().text(
+            outer.painter().text(
                 frame.right_top() + vec2(-8.0, 8.0),
                 Align2::RIGHT_TOP,
                 "Vorschau aus Stichproben",
                 FontId::proportional(12.0),
-                ui.visuals().warn_fg_color,
+                outer.visuals().warn_fg_color,
             );
+        }
+    }
+
+    /// Farbleiste mit Teilung rechts neben dem Bild
+    fn scale(&self, ui: &Ui, y: egui::Rangef, x: f32) {
+        let bar = egui::Rect::from_x_y_ranges(x + 10.0..=x + 24.0, y);
+        let (p, lut, lim) = (ui.painter(), self.lut(), self.limits());
+        let n = 128;
+        for i in 0..n {
+            let h = bar.height() / n as f32;
+            let top = bar.max.y - (i + 1) as f32 * h;
+            p.rect_filled(egui::Rect::from_min_size(pos2(bar.min.x, top), vec2(bar.width(), h + 0.6)), 0.0, lut[i * 255 / (n - 1)]);
+        }
+        let ink = ui.visuals().text_color();
+        p.rect_stroke(bar, 0.0, Stroke::new(1.0, ink.gamma_multiply(0.5)), egui::StrokeKind::Outside);
+        for v in ticks(lim.0 as f64, lim.1 as f64, (bar.height() as f64 / 45.0).clamp(2.0, 10.0), Kind::Number).0 {
+            let t = ((v - lim.0 as f64) / (lim.1 - lim.0) as f64) as f32;
+            let at = pos2(bar.max.x, bar.max.y - t.clamp(0.0, 1.0) * bar.height());
+            p.hline(at.x..=at.x + 4.0, at.y, Stroke::new(1.0, ink.gamma_multiply(0.6)));
+            p.text(at + vec2(7.0, 0.0), Align2::LEFT_CENTER, num(v), FontId::proportional(11.5), ink);
         }
     }
 
@@ -918,8 +1318,9 @@ impl Surface {
         let axes = self.axes(&o.layout);
         let key = egui::Id::unique(("schnitte", doc.id));
         type Cut = Arc<(Vec<[f64; 2]>, Vec<[f64; 2]>)>;
-        let state = (col as u64, row as u64, self.generation, self.level as u8, self.agg as u8);
-        let cached: Option<((u64, u64, u64, u8, u8), Cut)> = ui.data(|d| d.get_temp(key));
+        type State = (u64, u64, u64, u8, u8, Arc<Vec<Smooth>>);
+        let state: State = (col as u64, row as u64, self.generation, self.level as u8, self.agg as u8 + 8 * self.all as u8, self.steps.clone());
+        let cached: Option<(State, Cut)> = ui.data(|d| d.get_temp(key));
         let cut = match cached {
             Some((s, c)) if s == state => c,
             _ => {
@@ -946,7 +1347,7 @@ impl Surface {
                     .height(h)
                     .x_axis_label(name.clone())
                     .grid_color(super::chart::grid_color(dark))
-                    .x_axis_formatter(move |m, _| super::fmt_axis(m.value, m.step_size, kind, num))
+                    .x_axis_formatter(move |m, r| super::fmt_mark(m, r, kind, num))
                     .y_axis_formatter(|m, _| num(m.value))
                     .label_formatter(move |p| match p {
                         egui_plot::HoverPosition::NearDataPoint { position, .. } => {
@@ -963,44 +1364,58 @@ impl Surface {
     fn cuts(&self, doc: &Document, o: &Overview, x: f64, y: f64) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
         let axes = self.axes(&o.layout);
         let (full, p, l) = (o.full(), self.plane, &o.layout);
-        // Aus der Übersicht, für die Richtung über viele Zeilen
-        let sampled = |k: usize| -> Vec<[f64; 2]> {
-            let (len, n) = (l.size[k], (l.size[k] as usize).clamp(1, 3000));
-            let (rect, w, h) = if k == 0 {
-                (Rect { y0: y.floor(), y1: y.floor() + 1.0, ..full }, n, 1)
+        // Über viele Zeilen aus der Übersicht, ein einzelnes Profil aus der Datei
+        let cut = |k: usize, file: Option<&View>| -> Option<Vec<[f64; 2]>> {
+            let (len, n) = (l.size[k], (l.size[k] as usize).clamp(1, if file.is_some() { 8192 } else { 3000 }));
+            let shot = if k == 0 {
+                self.shot(Rect { y0: y.floor(), y1: y.floor() + 1.0, ..full }, n, 1)
             } else {
-                (Rect { x0: x.floor(), x1: x.floor() + 1.0, ..full }, 1, n)
+                self.shot(Rect { x0: x.floor(), x1: x.floor() + 1.0, ..full }, 1, n)
             };
-            let mut t = o.sample(rect, w, h, self.agg);
-            t.subtract(p);
-            let at = |i: usize| axes[k].value((i as f64 + 0.5) / n as f64 * len);
-            t.vals.iter().enumerate().filter(|(_, v)| v.is_finite()).map(|(i, v)| [at(i), *v as f64]).collect()
+            let t = o.shot(&shot, file, &Progress::default())?;
+            let m = if k == 0 { t.w } else { t.h };
+            let at = |i: usize| axes[k].value((i as f64 + 0.5) / m as f64 * len);
+            Some((0..m).map(|i| (at(i), t.vals[if k == 0 { i } else { i * t.w }])).filter(|p| p.1.is_finite()).map(|p| [p.0, p.1 as f64]).collect())
         };
+        let sampled = |k: usize| cut(k, None).unwrap_or_default();
         // Ein einzelnes Profil kommt unverdichtet aus der Datei.
         let profile = |at: f64| -> Option<Vec<[f64; 2]>> {
             let data = self.data(doc);
+            if !self.steps.is_empty() {
+                // Filter brauchen die Nachbarprofile; sehr große Fenster rechnen mit der Übersicht.
+                let k = l.flipped() as usize;
+                let far = crate::core::clean::reach(&self.steps)[1 - k] > 300.0;
+                return if far { None } else { cut(k, Some(&data)) };
+            }
             let r = data.fmt.data_start + l.file_row(at)?;
             let mut z = vec![f32::NAN; o.spec.cols.len()];
-            data.for_rows(r..r + 1, |r, src, line| data.row_f32(r, src, line, o.spec.cols.clone(), &mut z));
+            data.for_rows(r..r + 1, |r, src, line| {
+                grid::read_row(&data, &o.spec, r, src, line, &mut z, &mut Work::default());
+            });
             let k = if l.flipped() { 1 } else { 0 };
-            let ok = |v: f32| v >= o.spec.valid.0 && v <= o.spec.valid.1;
             let point = |i: usize, v: f32| {
                 let i = i as f64 + 0.5;
                 let (px, py) = if k == 0 { (i, y.floor() + 0.5) } else { (x.floor() + 0.5, i) };
                 [axes[k].value(i), v as f64 - p[0] - p[1] * px - p[2] * py]
             };
-            Some(z.iter().enumerate().filter(|(_, v)| ok(**v)).map(|(i, v)| point(i, *v)).collect())
+            Some(z.iter().enumerate().filter(|(_, v)| v.is_finite()).map(|(i, v)| point(i, *v)).collect())
         };
         if l.flipped() { (sampled(0), profile(x).unwrap_or_else(|| sampled(1))) } else { (profile(y).unwrap_or_else(|| sampled(0)), sampled(1)) }
     }
 
     fn hide_dropouts(&mut self, valid: (f32, f32)) {
-        self.valid = (valid.0.max(-1e9), valid.1.min(1e9));
+        self.valid = (valid.0.max(-OPEN), valid.1.min(OPEN));
         self.use_valid = true;
     }
 
     /// Für automatische Aufnahmen: Aussetzer ausblenden, sobald sie erkannt sind.
-    pub fn demo(&mut self) {
+    pub fn demo(&mut self, mode: &str, frame: u32) {
+        match (mode, frame) {
+            ("ausreisser", 40) => (self.clean_open, self.clean_on) = (true, true),
+            ("glatt", 40) => self.steps = Arc::new(vec![Smooth::ALL[1].1, Smooth::ALL[5].1]),
+            ("3d-alle", 40) => self.all = true,
+            _ => {}
+        }
         if let (Some((_, valid)), false) = (self.dropouts, self.use_valid) {
             self.hide_dropouts(valid);
         }
@@ -1015,7 +1430,10 @@ impl Surface {
             waiting(ui, doc);
             return;
         };
-        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let space = ui.available_size();
+        let (rect, resp) = ui.allocate_exact_size(vec2((space.x - SCALE_W).max(50.0), space.y), Sense::click_and_drag());
+        let h = (rect.height() * 0.6).min(360.0);
+        self.scale(ui, egui::Rangef::new(rect.center().y - h / 2.0, rect.center().y + h / 2.0), rect.max.x);
         if gpu.as_ref().is_none_or(|g| g.0 != doc.id) {
             let r = gpu.take().map_or_else(|| Renderer::new(rs), |g| g.1);
             *gpu = Some((doc.id, r));
@@ -1023,12 +1441,21 @@ impl Surface {
         }
         let renderer = &mut gpu.as_mut().unwrap().1;
 
-        let side = self.quality.min(renderer.max_side());
+        let near = (Camera::default().dist / self.camera.dist).clamp(1.0, 8.0).log2().floor().exp2() as usize;
+        let side = if self.all { renderer.max_side() } else { (self.quality * near).min(renderer.max_side()) };
+        let cells = MAX_MESH.min(renderer.max_side() * renderer.max_side());
         let r = self.region;
-        let fit = |span: f64| (span as usize).clamp(2, side);
-        let want = self.want(r, fit(r.x1 - r.x0), fit(r.y1 - r.y0));
+        let fit = |span: f64| (span.ceil() as usize).clamp(2, side);
+        let (mut w, mut h) = (fit(r.x1 - r.x0), fit(r.y1 - r.y0));
+        if w * h > cells {
+            // Die Punkte des Profils behalten, Profile zusammenfassen.
+            let (long, short) = if o.layout.flipped() { (&mut w, &mut h) } else { (&mut h, &mut w) };
+            *short = (*short).min(cells / 2);
+            *long = (cells / *short).max(2);
+        }
+        let want = self.want(r, w, h);
         let data = self.data(doc);
-        self.solid.request(ui.ctx(), want, &o, &data, self.plane);
+        self.solid.request(ui.ctx(), want, &o, &data);
         if self.solid.version != self.mesh_version {
             if let Some(r) = &self.solid.raster {
                 renderer.set_data(r);
@@ -1108,6 +1535,8 @@ impl Surface {
             let dir = (p - mid).normalized() * out;
             painter.text(p + dir, Align2::CENTER_CENTER, s, font.clone(), if strong { ink } else { ink.gamma_multiply(0.75) });
         };
+        let foot = corner.and_then(|(_, x, y)| at(x, y, floor));
+        let free = |p: Option<egui::Pos2>| p.filter(|p| foot.is_none_or(|f| (*p - f).length() > 26.0));
         let flat = cam.pitch.abs() < 0.08;
         if !(flat && b.x.abs() > 0.95) {
             let (a, e) = (ax.value(shown.x0), ax.value(shown.x1));
@@ -1115,7 +1544,7 @@ impl Surface {
             for v in marks {
                 let x = ((v - a) / (e - a) * 2.0 - 1.0) as f32;
                 seg(at(x, fy, floor), at(x, fy * 1.02, floor));
-                label(at(x, fy, floor), if ax.kind.is_time() { 48.0 } else { 18.0 }, ax.text(v, res), false);
+                label(free(at(x, fy, floor)), if ax.kind.is_time() { 48.0 } else { 18.0 }, ax.text(v, res), false);
             }
             label(at(0.0, fy, floor), if ax.kind.is_time() { 100.0 } else { 52.0 }, ax.name.clone(), true);
         }
@@ -1124,7 +1553,7 @@ impl Surface {
             let (marks, res) = ticks(a, e, 5.0, ay.kind);
             for v in marks {
                 let y = ((v - a) / (e - a) * 2.0 - 1.0) as f32;
-                label(at(fx, y, floor), if ay.kind.is_time() { 48.0 } else { 30.0 }, ay.text(v, res), false);
+                label(free(at(fx, y, floor)), if ay.kind.is_time() { 48.0 } else { 30.0 }, ay.text(v, res), false);
             }
             label(at(fx, 0.0, floor), if ay.kind.is_time() { 100.0 } else { 66.0 }, ay.name.clone(), true);
         }
@@ -1168,4 +1597,34 @@ fn lookup(r: &Raster, x: f64, y: f64) -> Option<f32> {
         return None;
     }
     Some(r.vals[j as usize * r.w + i as usize]).filter(|v| v.is_finite())
+}
+
+const ALL_HINT: &str = "Holt jedes Profil in die Ansicht. Passen nicht alle einzeln ins Bild, zeigt jede Zeile den Wert mit der größten \
+     Abweichung statt des Mittelwerts. So geht kein Ausreißer unter.";
+
+/// Was von den Profilen im Ausschnitt zu sehen ist
+struct Cover {
+    total: u64,
+    read: u64,
+    /// Profile außerhalb des Ausschnitts
+    out: u64,
+    /// Profile je Bildzeile
+    per: f64,
+    loading: bool,
+    word: &'static str,
+    line: &'static str,
+    range: Option<(f32, f32)>,
+}
+
+/// Auswahl einer Glättung oder eines Filters
+fn smooth_menu(ui: &mut Ui, smoothers: bool) -> Option<Smooth> {
+    let n = Smooth::SMOOTHERS;
+    let list = if smoothers { &Smooth::ALL[..n] } else { &Smooth::ALL[n..] };
+    let mut pick = None;
+    for (name, s, hint) in list {
+        if ui.button(*name).on_hover_text(*hint).clicked() {
+            pick = Some(*s);
+        }
+    }
+    pick
 }
