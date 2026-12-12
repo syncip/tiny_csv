@@ -4,6 +4,7 @@ use super::chart::Chart;
 use super::surface::Surface;
 use super::table::{self, TableState};
 use crate::core::doc::Document;
+use crate::core::view::Axis;
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, pos2, vec2};
 use std::time::Duration;
 
@@ -206,4 +207,55 @@ fn zahlenfeld_nimmt_komma_und_punkt() {
         b.key(Key::Enter, Modifiers::NONE, &mut f);
         assert_eq!(v, soll, "{text}");
     }
+}
+
+#[test]
+fn heatmap_mit_achsen_aus_spalten() {
+    let head = (0..20).map(|i| format!("P{i}")).collect::<Vec<_>>().join(";");
+    let row = |y: usize| format!("12.12.2026;08:{:02}:{:02};fest;{},5;", y / 60, y % 60, y) + &(0..20).map(|x| (x + y).to_string()).collect::<Vec<_>>().join(";");
+    let text = format!("Datum;Uhrzeit;Art;Y;{head}\n") + &(0..200).map(|y| row(y) + "\n").collect::<String>();
+    let (_t, d) = doc(&text);
+    let mut b = Bench::new();
+    let mut s = Surface::new(&d);
+    let settle = |b: &mut Bench, s: &mut Surface| {
+        for _ in 0..40 {
+            b.frame(vec![], Modifiers::NONE, &mut |ui| {
+                egui::Panel::right("r").show(ui, |ui| s.side_panel(ui, &d, true));
+                s.heatmap(ui, &d, 1_000_000);
+            });
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    settle(&mut b, &mut s);
+    assert!(s.is_complete());
+    assert_eq!(s.axis_texts()[1], ("Y".into(), 0.5, 1.0));
+
+    // X aus Datum + Uhrzeit, Klick öffnet die Schnitte
+    (s.spec.x, s.spec.y) = (d.view.date_clock().unwrap(), Axis::Row);
+    settle(&mut b, &mut s);
+    let [x, y] = s.axis_texts();
+    assert_eq!((x.0.as_str(), x.2, y.0.as_str()), ("Datum + Uhrzeit", 1.0, "Spalte"));
+    assert_eq!(s.shown_max(), Some(218.0));
+    b.click(pos2(300.0, 300.0), &mut |ui| s.heatmap(ui, &d, 1_000_000));
+    settle(&mut b, &mut s);
+    assert!(s.has_cursor());
+
+    // Unbrauchbare Spalte: Meldung und zurück zur vorigen Auswahl
+    s.spec.x = Axis::Col(d.view.col_src(2));
+    settle(&mut b, &mut s);
+    assert!(s.error().unwrap().contains("Art"), "{:?}", s.error());
+    assert_eq!(s.axis_texts()[0].0, "Datum + Uhrzeit");
+}
+
+#[test]
+fn diagramm_mit_datum_und_uhrzeit() {
+    let text = "Datum;Uhrzeit;Wert\n31.12.2026;23:59:59;1\n01.01.2027;00:00:00;2\n01.01.2027;00:00:01;3\n";
+    let (_t, d) = doc(text);
+    let mut b = Bench::new();
+    let mut c = Chart::default();
+    c.toggle(&d, 2);
+    settle(&mut b, &mut c, &d);
+    assert_eq!(c.default_x[&d.id], Axis::Pair(d.view.col_src(0), d.view.col_src(1)));
+    let x = c.series[0].curve_x().unwrap();
+    assert_eq!((x[1] - x[0], x[2] - x[1]), (1.0, 1.0));
 }

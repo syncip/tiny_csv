@@ -33,8 +33,27 @@ impl Format {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Number,
+    /// Datum mit Uhrzeit, Sekunden seit 1970
     Time,
+    /// Nur Datum, Sekunden seit 1970
+    Date,
+    /// Nur Uhrzeit, Sekunden seit Mitternacht
+    Clock,
     Text,
+}
+
+impl Kind {
+    pub const ALL: [(Kind, &str); 5] = [
+        (Kind::Number, "Zahl"),
+        (Kind::Time, "Datum mit Uhrzeit"),
+        (Kind::Date, "Datum"),
+        (Kind::Clock, "Uhrzeit"),
+        (Kind::Text, "Text"),
+    ];
+
+    pub fn is_time(self) -> bool {
+        matches!(self, Kind::Time | Kind::Date | Kind::Clock)
+    }
 }
 
 pub const DELIMS: [u8; 5] = [b';', b'\t', b',', b'|', b' '];

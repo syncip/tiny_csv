@@ -597,6 +597,26 @@ fn menu(ui: &mut Ui, doc: &mut Document, st: &mut TableState, actions: &mut Vec<
             st.go_to((st.cursor.0, cols.start.min(doc.view.n_cols().saturating_sub(1))));
         }
         ui.separator();
+        let col = |c: usize| doc.view.col_src(c);
+        let set = cols.clone().map(col).find_map(|c| doc.view.types.get(&c).copied());
+        ui.menu_button("Spaltentyp", |ui| {
+            let mut pick = None;
+            if ui.radio(set.is_none(), "Automatisch erkennen").clicked() {
+                pick = Some(None);
+            }
+            for (k, name) in Kind::ALL {
+                if ui.radio(set == Some(k), name).clicked() {
+                    pick = Some(Some(k));
+                }
+            }
+            if let Some(k) = pick {
+                let list: Vec<_> = cols.clone().map(|c| (doc.view.col_src(c), k)).collect();
+                doc.set_types(list);
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Legt fest, wie Diagramme die Werte lesen, z. B. 20261231 als Datum oder 080509 als Uhrzeit. Die Datei bleibt unverändert.");
         ui.menu_button("Zeile festlegen als", |ui| {
             let r = rows.start;
             let mut f = doc.view.fmt.clone();

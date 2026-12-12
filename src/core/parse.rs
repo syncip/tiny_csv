@@ -1,5 +1,6 @@
 //! Schnelle Zerlegung von CSV-Zeilen sowie Parser für Zahlen und Zeitstempel.
 
+use super::detect::Kind;
 use memchr::{memchr, memchr_iter};
 
 /// Entfernt Leerraum und ein umschließendes Anführungszeichen-Paar.
@@ -237,6 +238,57 @@ pub fn parse_time(field: &[u8]) -> Option<f64> {
         None => {}
     }
     s.is_empty().then_some(t)
+}
+
+/// Unterscheidet bei gültigen Zeitangaben zwischen Datum, Uhrzeit und beidem.
+pub fn time_kind(field: &[u8]) -> Option<Kind> {
+    parse_time(field)?;
+    let f = trim_field(field);
+    Some(match (f.iter().position(|&b| b == b':'), f.iter().take_while(|b| b.is_ascii_digit()).count()) {
+        (None, _) => Kind::Date,
+        (Some(p), n) if p == n => Kind::Clock,
+        _ => Kind::Time,
+    })
+}
+
+/// Wert einer Spalte mit festgelegtem Typ. Zusätzlich zu `parse_time` gelten hier kompakte Formen:
+/// `20261231`, `080509` (HHMMSS), Excel-Tageszahlen und Unix-Zeit in s, ms oder µs.
+pub fn parse_as(field: &[u8], kind: Kind, dec: u8) -> Option<f64> {
+    if !kind.is_time() {
+        return parse_num(field, dec);
+    }
+    if let Some(t) = parse_time(field) {
+        return Some(match kind {
+            Kind::Date => (t / 86400.0).floor() * 86400.0,
+            Kind::Clock if t >= 86401.0 => t.rem_euclid(86400.0),
+            _ => t,
+        });
+    }
+    let v = parse_num(field, dec).or_else(|| parse_num(field, b'.')).filter(|v| *v >= 0.0)?;
+    let ymd = |v: f64| {
+        let v = v as i64;
+        let ok = |y: i64, m: i64, d: i64| (1900..2200).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d);
+        let (a, b) = ((v / 10000, v / 100 % 100, v % 100), (v % 10000, v / 10000 % 100, v / 1_000_000));
+        [a, b].into_iter().find(|t| ok(t.0, t.1, t.2)).map(|(y, m, d)| days_from_civil(y, m, d) as f64 * 86400.0)
+    };
+    let hms = |v: f64| {
+        let i = v as i64;
+        let (h, m, s) = (i / 10000, i / 100 % 100, i % 100);
+        (h < 24 && m < 60 && s < 60).then(|| (h * 3600 + m * 60 + s) as f64 + v.fract())
+    };
+    let excel = |v: f64| (20_000.0..80_000.0).contains(&v).then(|| ((v - 25569.0) * 86_400_000.0).round() / 1000.0);
+    match kind {
+        Kind::Clock if v < 1.0 && v > 0.0 => Some((v * 86_400_000.0).round() / 1000.0),
+        Kind::Clock => hms(v),
+        Kind::Date => ymd(v).or_else(|| excel(v.floor())),
+        _ => excel(v).or_else(|| match v {
+            v if (1.9e13..2.2e13).contains(&v) => Some(ymd((v / 1e6).floor())? + hms(v % 1e6)?),
+            v if v > 1e14 => Some(v / 1e6),
+            v if v > 1e11 => Some(v / 1e3),
+            v if v > 1e8 => Some(v),
+            _ => None,
+        }),
+    }
 }
 
 /// Ruft `f(index, feld)` für jedes Feld auf; bei `false` wird abgebrochen.

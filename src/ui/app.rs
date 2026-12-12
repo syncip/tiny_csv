@@ -1,6 +1,6 @@
 //! Anwendungsrahmen: Dateien, Werkzeugleisten, Dialoge, Hintergrundaufgaben.
 
-use super::chart::{Chart, Request, XSource};
+use super::chart::{Chart, Request};
 use super::gpu::Renderer;
 use super::surface::Surface;
 use super::table::{self, Action, TableState};
@@ -9,7 +9,7 @@ use crate::core::doc::Document;
 use crate::core::formula;
 use crate::core::job::{Job, Poll};
 use crate::core::save::{self, SaveOpts};
-use crate::core::view::{ColSrc, Rule};
+use crate::core::view::{Axis, ColSrc, Rule};
 use crate::update::Updater;
 use eframe::egui::{self, Align, Color32, ComboBox, Context, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui};
 use serde::{Deserialize, Serialize};
@@ -483,9 +483,12 @@ impl App {
                 }
                 let Some(i) = self.pos(s.doc) else { return };
                 let fmt = self.open[i].doc.view.fmt.clone();
+                let types = self.open[i].doc.view.types.clone();
                 match Document::open(&s.path) {
                     Ok(mut d) => {
                         d.set_format(fmt);
+                        let pos = |c: &ColSrc| s.order.iter().position(|o| o == c).map(|i| ColSrc::Orig(i as u32));
+                        d.set_types(types.iter().filter_map(|(c, k)| Some((pos(c)?, Some(*k)))));
                         self.chart.rebind(s.doc, &d, &s.order);
                         if self.active == s.doc {
                             self.active = d.id;
@@ -792,26 +795,11 @@ impl App {
             if u.is_empty() { d.view.col_name(c) } else { format!("{} [{u}]", d.view.col_name(c)) }
         };
         ui.label("X-Achse");
-        let x = self.chart.default_x.get(&d.id).copied();
-        let label = match x {
-            None => "automatisch".into(),
-            Some(XSource::Row) => "Zeilennummer".into(),
-            Some(XSource::Col(s)) => (0..n).find(|&c| d.view.col_src(c) == s).map_or("–".into(), &name),
-        };
-        let mut pick = None;
-        ComboBox::from_id_salt("x").selected_text(label).width(ui.available_width() - 8.0).show_ui(ui, |ui| {
-            if ui.selectable_label(x == Some(XSource::Row), "Zeilennummer").clicked() {
-                pick = Some(XSource::Row);
+        if d.ready() {
+            let mut x = *self.chart.default_x.entry(d.id).or_insert_with(|| Chart::guess_x(d));
+            if super::axis_picker(ui, "diagramm", &d.view, &mut x, "Zeilennummer") {
+                self.chart.set_x(d, x);
             }
-            for c in 0..n.min(300) {
-                let s = XSource::Col(d.view.col_src(c));
-                if ui.selectable_label(x == Some(s), name(c)).clicked() {
-                    pick = Some(s);
-                }
-            }
-        });
-        if let Some(x) = pick {
-            self.chart.set_x(d, x);
         }
         ui.add_space(4.0);
         ui.label("Y-Werte");
@@ -857,7 +845,7 @@ impl App {
                     }
                 }
                 Action::PlotX(s) => {
-                    self.chart.set_x(d, XSource::Col(s));
+                    self.chart.set_x(d, Axis::Col(s));
                     self.say("X-Achse gesetzt.");
                 }
                 Action::Formula(c) => {
@@ -1244,8 +1232,8 @@ impl App {
         if frames == 1 {
             self.mode = match mode.as_str() {
                 "tabelle" => Mode::Table,
-                "heatmap" => Mode::Heatmap,
-                "3d" => Mode::Solid,
+                "heatmap" | "heatmap-zeit" => Mode::Heatmap,
+                "3d" | "3d-zeit" => Mode::Solid,
                 _ => Mode::Chart,
             };
             match mode.as_str() {
@@ -1277,6 +1265,13 @@ impl App {
             }
         }
         self.open.iter_mut().filter_map(|o| o.surface.as_mut()).for_each(|s| s.demo());
+        if mode.ends_with("-zeit") && frames == 30 {
+            for o in &mut self.open {
+                if let (Some(s), Some(t)) = (&mut o.surface, o.doc.view.date_clock()) {
+                    (s.spec.x, s.spec.y) = (t, Axis::Row);
+                }
+            }
+        }
         let busy = self.chart.busy() || self.open.iter().any(|o| o.surface.as_ref().is_some_and(|s| s.progress().is_some()));
         if frames >= 90 && !busy && frames % 60 == 30 {
             self.request_image(ctx);

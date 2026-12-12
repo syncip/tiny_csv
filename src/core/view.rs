@@ -6,7 +6,7 @@
 
 use super::detect::{Enc, Format, Kind, decode_cp1252};
 use super::job::Progress;
-use super::parse::{self, nth_field, parse_num, parse_row_f32, parse_time, split_offsets, trim_field};
+use super::parse::{self, nth_field, parse_as, parse_num, parse_row_f32, split_offsets, time_kind, trim_field};
 use memchr::{memchr, memchr_iter, memchr2, memchr2_iter};
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
@@ -285,6 +285,36 @@ struct RowFields {
     offs: Vec<u32>,
 }
 
+/// Herkunft einer Diagrammachse.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Axis {
+    /// Laufende Nummer
+    Row,
+    Col(ColSrc),
+    /// Datum und Uhrzeit aus zwei Spalten, zusammen ein Zeitstempel
+    Pair(ColSrc, ColSrc),
+}
+
+impl Axis {
+    pub fn cols(self) -> impl Iterator<Item = ColSrc> {
+        let (a, b) = match self {
+            Axis::Row => (None, None),
+            Axis::Col(c) => (Some(c), None),
+            Axis::Pair(d, t) => (Some(d), Some(t)),
+        };
+        a.into_iter().chain(b)
+    }
+
+    /// Überträgt die Spalten, z. B. nach dem Speichern; fehlt eine, bleibt `None`.
+    pub fn map(self, f: impl Fn(ColSrc) -> Option<ColSrc>) -> Option<Self> {
+        Some(match self {
+            Axis::Row => Axis::Row,
+            Axis::Col(c) => Axis::Col(f(c)?),
+            Axis::Pair(d, t) => Axis::Pair(f(d)?, f(t)?),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct View {
     pub data: Arc<Data>,
@@ -298,6 +328,8 @@ pub struct View {
     pub virt: Arc<Vec<Arc<VirtCol>>>,
     pub rules: Arc<Vec<Rule>>,
     pub edits: Arc<Edits>,
+    /// Vom Benutzer festgelegte Spaltentypen
+    pub types: Arc<HashMap<ColSrc, Kind>>,
     cache: Arc<Mutex<HashMap<u64, Arc<RowFields>>>>,
 }
 
@@ -314,6 +346,7 @@ impl View {
             virt: Arc::default(),
             rules: Arc::default(),
             edits: Arc::default(),
+            types: Arc::default(),
             cache: Arc::default(),
         }
     }
@@ -531,13 +564,18 @@ impl View {
         })
     }
 
-    /// Datentyp einer Spalte anhand einer Stichprobe.
+    /// Datentyp einer Spalte: festgelegt oder anhand einer Stichprobe erkannt.
     pub fn kind(&self, col: usize) -> Kind {
+        self.types.get(&self.col_src(col)).copied().unwrap_or_else(|| self.guess_kind(col))
+    }
+
+    pub fn guess_kind(&self, col: usize) -> Kind {
         let n = self.n_data_rows();
         if n == 0 {
             return Kind::Text;
         }
-        let (mut num, mut time, mut text) = (0, 0, 0);
+        let (mut num, mut text) = (0, 0);
+        let mut times = [(Kind::Time, 0), (Kind::Date, 0), (Kind::Clock, 0)];
         for i in 0..n.min(24) {
             let row = self.fmt.data_start + if n <= 24 { i } else { i * (n - 1) / 23 };
             let c = self.cell(row, col);
@@ -545,36 +583,90 @@ impl View {
             if b.is_empty() {
             } else if parse_num(b, self.fmt.decimal).is_some() {
                 num += 1;
-            } else if parse_time(b).is_some() {
-                time += 1;
+            } else if let Some(k) = time_kind(b) {
+                times.iter_mut().filter(|t| t.0 == k).for_each(|t| t.1 += 1);
             } else {
                 text += 1;
             }
         }
+        let time: i32 = times.iter().map(|t| t.1).sum();
         if num > 0 && num >= time && num >= text {
             Kind::Number
         } else if time > text {
-            Kind::Time
+            // Gemischt, z. B. „01.02.2026“ um Mitternacht neben vollen Zeitstempeln
+            times.into_iter().find(|t| t.1 == time).map_or(Kind::Time, |t| t.0)
         } else {
             Kind::Text
         }
     }
 
     fn to_value(&self, raw: &[u8], kind: Kind) -> f64 {
-        match kind {
-            Kind::Time => parse_time(raw),
-            _ => parse_num(raw, self.fmt.decimal),
+        parse_as(raw, kind, self.fmt.decimal).unwrap_or(f64::NAN)
+    }
+
+    // ---- Achsen ----------------------------------------------------------------------
+
+    pub fn col_pos(&self, c: ColSrc) -> Option<usize> {
+        (0..self.n_cols()).find(|&i| self.col_src(i) == c)
+    }
+
+    /// Beschriftung und Typ einer Achse; `None`, wenn eine Spalte fehlt.
+    pub fn axis_info(&self, a: Axis) -> Option<(String, Kind)> {
+        let pos: Option<Vec<usize>> = a.cols().map(|c| self.col_pos(c)).collect();
+        Some(match pos?[..] {
+            [] => (String::new(), Kind::Number),
+            [c] => {
+                let (n, u) = (self.col_name(c), self.col_unit(c));
+                (if u.is_empty() { n } else { format!("{n} [{u}]") }, self.kind(c))
+            }
+            [d, t, ..] => (format!("{} + {}", self.col_name(d), self.col_name(t)), Kind::Time),
+        })
+    }
+
+    /// Erste Datums- und Uhrzeitspalte, falls die Datei beides getrennt führt.
+    pub fn date_clock(&self) -> Option<Axis> {
+        let kinds: Vec<Kind> = (0..self.n_cols().min(40)).map(|c| self.kind(c)).collect();
+        let d = kinds.iter().position(|k| *k == Kind::Date)?;
+        // Die nächstgelegene Uhrzeit gehört am ehesten dazu.
+        let t = (0..kinds.len()).filter(|&c| kinds[c] == Kind::Clock).min_by_key(|c| c.abs_diff(d))?;
+        Some(Axis::Pair(self.col_src(d), self.col_src(t)))
+    }
+
+    /// Werte mehrerer Achsen und Spalten in einem Durchlauf.
+    pub fn axis_values(&self, axes: &[Axis], p: &Progress) -> Option<Vec<Vec<f64>>> {
+        let mut need = vec![];
+        for a in axes {
+            let pair = matches!(a, Axis::Pair(..));
+            for (i, c) in a.cols().enumerate() {
+                let c = self.col_pos(c)?;
+                need.push((c, if pair { [Kind::Date, Kind::Clock][i] } else { self.kind(c) }));
+            }
         }
-        .unwrap_or(f64::NAN)
+        let mut vals = self.extract_as(&need, p)?.into_iter();
+        axes.iter()
+            .map(|a| match a {
+                Axis::Row => Some((1..=self.n_data_rows()).map(|i| i as f64).collect()),
+                Axis::Col(_) => vals.next(),
+                Axis::Pair(..) => {
+                    let (mut d, t) = (vals.next()?, vals.next()?);
+                    d.par_iter_mut().zip(t).for_each(|(d, t)| *d += t);
+                    Some(d)
+                }
+            })
+            .collect()
     }
 
     // ---- Numerische Spalten --------------------------------------------------------
 
     /// Liest Spalten über alle Datenzeilen. Mehrere Spalten kosten nur einen Durchlauf.
     pub fn extract(&self, cols: &[usize], p: &Progress) -> Option<Vec<Vec<f64>>> {
+        self.extract_as(&cols.iter().map(|&c| (c, self.kind(c))).collect::<Vec<_>>(), p)
+    }
+
+    pub fn extract_as(&self, cols: &[(usize, Kind)], p: &Progress) -> Option<Vec<Vec<f64>>> {
         let n = self.n_data_rows() as usize;
-        let kinds: Vec<Kind> = cols.iter().map(|&c| self.kind(c)).collect();
-        let srcs: Vec<ColSrc> = cols.iter().map(|&c| self.col_src(c)).collect();
+        let kinds: Vec<Kind> = cols.iter().map(|c| c.1).collect();
+        let srcs: Vec<ColSrc> = cols.iter().map(|c| self.col_src(c.0)).collect();
         let k = cols.len().max(1);
         let chunk = 4096usize;
         p.total.store(n as u64, Relaxed);

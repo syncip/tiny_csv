@@ -37,15 +37,33 @@ fn main() -> std::io::Result<()> {
         std::fs::write(dir.join(format!("Zugversuch_{k}.csv")), s)?;
     }
 
-    // Linienscanner: Zeile = Profil, 2050 Z-Werte, mit Kratzer, Nuten und Aussetzern (-999)
-    let mut w = BufWriter::with_capacity(8 << 20, File::create(dir.join(format!("Scanner_2050x{rows}.csv")))?);
-    let cols = 2050;
+    // Linienscanner: Zeile = Profil. Einmal nur Z-Werte, einmal mit Datum, Uhrzeit, Zähler und Weggeber Y.
+    scanner(&dir.join(format!("Scanner_2050x{rows}.csv")), rows, 2050, false)?;
+    scanner(&dir.join(format!("Scanner_mit_Y_{rows}.csv")), rows, 2049, true)
+}
+
+/// Oberfläche mit Kratzer, Nuten, Kuppel und Aussetzern (-999)
+fn scanner(path: &std::path::Path, rows: usize, cols: usize, axes: bool) -> std::io::Result<()> {
+    let mut w = BufWriter::with_capacity(8 << 20, File::create(path)?);
+    if axes {
+        let names: Vec<String> = (0..cols).map(|i| format!("P{i}")).collect();
+        writeln!(w, "Datum;Uhrzeit;Counter;Y;{}", names.join(";"))?;
+    }
     for block in (0..rows).step_by(2048) {
         let parts: Vec<String> = (block..(block + 2048).min(rows))
             .into_par_iter()
             .map(|y| {
                 let mut s = String::with_capacity(cols * 8);
-                let v = y as f64 / rows as f64;
+                let mut v = y as f64 / rows as f64;
+                if axes {
+                    // Ungleichmäßiger Vorschub: am Anfang langsam, am Ende schnell
+                    let t = y as f64 * 0.01;
+                    let (sec, day) = (86_000.0 + t, 12 + ((86_000.0 + t) / 86_400.0) as u32);
+                    let sec = sec % 86_400.0;
+                    let (h, m) = ((sec / 3600.0) as u32, (sec / 60.0) as u32 % 60);
+                    v = 0.3 * v + 0.7 * v * v;
+                    let _ = write!(s, "{day}.12.2026;{h:02}:{m:02}:{:06.3};{y};{:.4};", sec % 60.0, v * 500.0);
+                }
                 for x in 0..cols {
                     let u = x as f64 / cols as f64;
                     let mut z = 12.0 + 3.0 * u + 1.5 * (v * 12.0).sin() * (u * 3.1).sin();

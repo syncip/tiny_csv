@@ -1,5 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tiny_csv::core::detect::Kind as K;
+use tiny_csv::core::layout::{self, Layout};
+use tiny_csv::core::view::{Axis, View as V};
 use tiny_csv::core::detect::{Enc, Kind};
 use tiny_csv::core::doc::Document;
 use tiny_csv::core::grid::{self, Agg, GridSpec, Rect};
@@ -185,8 +189,11 @@ fn leere_und_kleine_dateien() {
     for s in ["", "\n", "x", "a;b", "1\n2\n3\n"] {
         let (_t, _p, d) = open(s.as_bytes());
         let _ = (d.view.cell(0, 0), d.view.col_name(0), d.view.extract(&[0], &Progress::default()));
-        let g = GridSpec { cols: 0..d.view.n_cols(), valid: (f32::NEG_INFINITY, f32::INFINITY) };
-        grid::preview(&d.view, &g, 10);
+        let g = layout::guess(&d.view);
+        if let Ok(l) = plan(&d.view, &g) {
+            grid::preview(&d.view, &g, &l, 10);
+            grid::build(&d.view, &g, &l, 1000, &Progress::default());
+        }
     }
 }
 
@@ -227,17 +234,18 @@ fn raster_uebersicht_und_detail() {
         .map(|y| (0..nx).map(|x| format!("{:.3}", f(x, y))).collect::<Vec<_>>().join(";") + "\n")
         .collect();
     let (_t, _p, d) = open(s.as_bytes());
-    let spec = GridSpec { cols: 0..nx, valid: (f32::NEG_INFINITY, f32::INFINITY) };
+    let spec = GridSpec::new(0..nx);
+    let l = plan(&d.view, &spec).unwrap();
     let p = Progress::default();
-    let o = grid::build(&d.view, &spec, nx * 100, &p).unwrap();
+    let o = grid::build(&d.view, &spec, &l, nx * 100, &p).unwrap();
     assert_eq!((o.nx, o.ny, o.fy), (200, 100, 10.0));
-    let full = o.full(&d.view, &spec);
+    let full = o.full();
     assert_eq!(o.sample(full, 40, 25, Agg::Max).range().unwrap().1, 500.0, "Spitze bleibt sichtbar");
     assert!(o.needs_detail(Rect { x0: 0.0, x1: 200.0, y0: 700.0, y1: 800.0 }, 200, 100));
     assert!(!o.needs_detail(full, 200, 100));
 
     let r = Rect { x0: 100.0, x1: 180.0, y0: 750.0, y1: 800.0 };
-    let t = grid::detail(&d.view, &spec, r, 400, 400, Agg::Mean, &p).unwrap();
+    let t = o.detail(&d.view, r, 400, 400, Agg::Mean, &p).unwrap();
     assert_eq!((t.w, t.h, t.rect), (80, 50, r));
     assert_eq!(t.vals[27 * 80 + 50], 500.0);
     assert_eq!(t.vals[0], f(100, 750) as f32);
@@ -251,7 +259,7 @@ fn raster_uebersicht_und_detail() {
     assert!(code == -900.0 && valid.0 > -900.0 && valid.0 < 10.0);
 
     let spec = GridSpec { valid: (0.0, 400.0), ..spec };
-    let o = grid::build(&d.view, &spec, usize::MAX, &p).unwrap();
+    let o = grid::build(&d.view, &spec, &l, usize::MAX, &p).unwrap();
     let mut t = o.sample(full, 200, 1000, Agg::Mean);
     assert!(t.vals[777 * 200 + 150].is_nan(), "Aussetzer wird ungültig");
     let pl = t.plane();
@@ -259,4 +267,119 @@ fn raster_uebersicht_und_detail() {
     t.subtract(pl);
     let (a, b) = t.range().unwrap();
     assert!(a > -0.01 && b < 0.01, "{a} {b}");
+}
+
+fn plan(v: &V, s: &GridSpec) -> Result<Arc<Layout>, String> {
+    Layout::new(v, s, &Progress::default()).unwrap().map(Arc::new)
+}
+
+/// Aufbau wie vom Linienscanner: Datum;Uhrzeit;Counter;Y;P0;…;P248
+fn scanner(rows: usize, y: impl Fn(usize) -> f64) -> String {
+    let head: Vec<String> = (0..249).map(|i| format!("P{i}")).collect();
+    let mut s = format!("Datum;Uhrzeit;Counter;Y;{}\n", head.join(";"));
+    for r in 0..rows {
+        let t = 86390.0 + r as f64 * 0.5; // über Mitternacht
+        let (day, t) = (11 + (t / 86400.0) as u32, t % 86400.0);
+        s += &format!("{day}.12.2026;{:02}:{:02}:{:04.1};{r};{:.3}", (t / 3600.0) as u32, (t / 60.0) as u32 % 60, t % 60.0, y(r)).replace('.', ",").replacen(",12,", ".12.", 1);
+        for i in 0..249 {
+            s += &format!(";{}", r * 1000 + i);
+        }
+        s.push('\n');
+    }
+    s
+}
+
+#[test]
+fn scanner_mit_y_spalte() {
+    let (_t, _p, d) = open(scanner(100, |r| 5.0 + r as f64 * 0.25).as_bytes());
+    let v = &d.view;
+    assert_eq!((0..5).map(|c| v.kind(c)).collect::<Vec<_>>(), [K::Date, K::Clock, K::Number, K::Number, K::Number]);
+    let g = layout::guess(v);
+    assert_eq!((g.cols.clone(), g.x, g.y), (4..253, Axis::Row, Axis::Col(v.col_src(3))), "Z und Y werden erkannt");
+    let l = plan(v, &g).unwrap();
+    assert_eq!((l.size, l.step[1], l.origin[1] + 0.5 * l.step[1]), ([249.0, 100.0], 0.25, 5.0));
+    let p = Progress::default();
+    let o = grid::build(v, &g, &l, usize::MAX, &p).unwrap();
+    let r = o.sample(o.full(), 249, 100, Agg::Mean);
+    assert_eq!((r.vals[0], r.vals[42 * 249 + 7]), (0.0, 42007.0));
+
+    // Datum und Uhrzeit zusammen als X: gedreht und über Mitternacht stetig
+    let pair = v.date_clock().unwrap();
+    assert_eq!(pair, Axis::Pair(v.col_src(0), v.col_src(1)));
+    let t = v.axis_values(&[pair], &p).unwrap().remove(0);
+    assert!(t.windows(2).all(|w| (w[1] - w[0] - 0.5).abs() < 1e-5), "{:?}", &t[18..23]);
+    let g = GridSpec { x: pair, y: Axis::Row, ..g };
+    let l = plan(v, &g).unwrap();
+    assert_eq!(l.size, [100.0, 249.0]);
+    let o = grid::build(v, &g, &l, usize::MAX, &p).unwrap();
+    let full = o.sample(o.full(), 100, 249, Agg::Mean);
+    assert_eq!((full.w, full.h, full.vals[7 * 100 + 42]), (100, 249, 42007.0));
+    let part = o.detail(v, Rect { x0: 40.0, x1: 50.0, y0: 0.0, y1: 20.0 }, 10, 20, Agg::Mean, &p).unwrap();
+    assert_eq!((part.w, part.h, part.vals[7 * 10 + 2]), (10, 20, 42007.0));
+}
+
+#[test]
+fn y_spalte_ungleichmaessig_und_unsortiert() {
+    // Vorwärts bis 49, dann rückwärts dazwischen; ein Stück fehlt ganz.
+    let y = |r: usize| if r < 50 { r as f64 } else { 99.5 - r as f64 + if r < 60 { 100.0 } else { 0.0 } };
+    let (_t, _p, d) = open(scanner(100, y).as_bytes());
+    let g = layout::guess(&d.view);
+    let l = plan(&d.view, &g).unwrap();
+    let p = Progress::default();
+    let o = grid::build(&d.view, &g, &l, usize::MAX, &p).unwrap();
+    let at = |y: f64| {
+        let s = (y - l.origin[1]) / l.step[1];
+        o.detail(&d.view, Rect { x0: 0.0, x1: 249.0, y0: s - 0.01, y1: s + 0.01 }, 249, 1, Agg::Mean, &p).unwrap().vals[3]
+    };
+    for r in [0, 10, 33, 49, 55, 70, 99] {
+        assert_eq!(at(y(r)), (r * 1000 + 3) as f32, "Zeile {r}");
+    }
+    assert!(at(100.0).is_nan(), "die Lücke bleibt leer");
+}
+
+#[test]
+fn punktwolke_aus_x_y_z() {
+    // Gitter 40 × 30, Y läuft schneller; ein Punkt fehlt.
+    let mut s = String::from("X [mm];Y [mm];Z [µm]\n");
+    for x in 0..40 {
+        for y in (0..30).filter(|y| (x, *y) != (10, 10)) {
+            s += &format!("{};{};{}\n", x as f64 * 0.5, 100 + y * 2, x * 100 + y);
+        }
+    }
+    let (_t, _p, d) = open(s.replace('.', ",").as_bytes());
+    let g = layout::guess(&d.view);
+    assert_eq!((g.cols.clone(), g.x, g.y), (2..3, Axis::Col(d.view.col_src(0)), Axis::Col(d.view.col_src(1))));
+    let l = plan(&d.view, &g).unwrap();
+    assert_eq!((l.size, l.step), ([40.0, 30.0], [0.5, 2.0]));
+    let o = grid::build(&d.view, &g, &l, usize::MAX, &Progress::default()).unwrap();
+    let r = o.sample(o.full(), 40, 30, Agg::Mean);
+    assert!(r.vals[10 * 40 + 10].is_nan(), "fehlender Punkt wird nicht erfunden");
+    for (x, y) in [(0, 0), (39, 29), (5, 20)] {
+        assert_eq!(r.vals[y * 40 + x], (x * 100 + y) as f32);
+    }
+
+    // Versetzte Bahnen: zwei Profile nebeneinander, Punktabstand 0,5
+    let s = "X;Y;P0;P1;P2;P3;P4;P5;P6;P7\n0;0;0;1;2;3;4;5;6;7\n4;0;8;9;10;11;12;13;14;15\n0;1;0;1;2;3;4;5;6;7\n4;1;8;9;10;11;12;13;14;15\n";
+    let (_t, _p, d) = open(s.as_bytes());
+    let g = GridSpec { dx: 0.5, ..layout::guess(&d.view) };
+    let l = plan(&d.view, &g).unwrap();
+    assert_eq!(l.size, [16.0, 2.0]);
+    let o = grid::build(&d.view, &g, &l, usize::MAX, &Progress::default()).unwrap();
+    assert_eq!(o.sample(o.full(), 16, 2, Agg::Mean).vals[..16], std::array::from_fn::<f32, 16, _>(|i| i as f32));
+}
+
+#[test]
+fn spaltentyp_festlegen() {
+    let (_t, _p, mut d) = open(b"Tag;Zeit;Wert\n20261231;235959;1\n20270101;000001;2\n20270101;3;3\n");
+    assert_eq!(d.view.kind(0), K::Number);
+    let (a, b) = (d.view.col_src(0), d.view.col_src(1));
+    let p = Progress::default();
+    let t = d.view.axis_values(&[Axis::Pair(a, b)], &p).unwrap().remove(0);
+    assert_eq!((t[1] - t[0], t[2] - t[1]), (2.0, 2.0), "als Datum + Uhrzeit auch ohne festgelegten Typ");
+    d.set_types([(a, Some(K::Date)), (b, Some(K::Clock))]);
+    assert!(!d.dirty(), "Typen ändern die Datei nicht");
+    assert_eq!(d.view.date_clock(), Some(Axis::Pair(a, b)));
+    assert_eq!(d.view.axis_values(&[Axis::Col(b)], &p).unwrap()[0], [86399.0, 1.0, 3.0]);
+    d.set_types([(a, None)]);
+    assert_eq!(d.view.kind(0), K::Number);
 }

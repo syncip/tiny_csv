@@ -4,8 +4,10 @@ use super::colors::Map;
 use super::gpu::{Camera, Look, Renderer, Vec3, project};
 use crate::core::doc::Document;
 use crate::core::grid::{self, Agg, GridSpec, Overview, Raster, Rect};
+use crate::core::detect::Kind;
 use crate::core::job::{Job, Poll};
-use crate::core::view::View;
+use crate::core::layout::{self, Form, Layout};
+use crate::core::view::{Axis, View};
 use eframe::egui::{
     self, Align2, Color32, ColorImage, FontId, PointerButton, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui,
     pos2, vec2,
@@ -45,7 +47,7 @@ struct Feed {
 }
 
 impl Feed {
-    fn request(&mut self, ctx: &egui::Context, want: Want, o: &Arc<Overview>, v: &View, s: &GridSpec, plane: [f64; 3]) {
+    fn request(&mut self, ctx: &egui::Context, want: Want, o: &Arc<Overview>, v: &View, plane: [f64; 3]) {
         if self.want.as_ref() != Some(&want) {
             self.want = Some(want);
             self.since = Some(Instant::now());
@@ -90,9 +92,9 @@ impl Feed {
         let settled = self.since.is_some_and(|t| t.elapsed() > Duration::from_millis(120));
         if self.coarse.is_none() && self.fine.is_none() && !self.fine_done && o.needs_detail(want.rect, want.w, want.h) {
             if settled {
-                let (v, s) = (v.clone(), s.clone());
+                let (v, o) = (v.clone(), o.clone());
                 self.fine = Some(Job::spawn("Details laden", move |p| {
-                    let mut r = grid::detail(&v, &s, want.rect, want.w, want.h, want.agg, p)?;
+                    let mut r = o.detail(&v, want.rect, want.w, want.h, want.agg, p)?;
                     r.subtract(plane);
                     Some(r)
                 }));
@@ -141,10 +143,14 @@ pub struct Surface {
     pitch: [f64; 2],
     unit: String,
 
+    /// Datei- und Einstellungsstand, für den zuletzt gerechnet wurde
     built: Option<(u64, GridSpec)>,
+    layout: Option<Arc<Layout>>,
+    layout_job: Option<Job<Option<Result<Layout, String>>>>,
+    axis_error: Option<String>,
     overview: Option<Arc<Overview>>,
     complete: bool,
-    preview_job: Option<Job<Overview>>,
+    preview_job: Option<Job<Option<Overview>>>,
     build_job: Option<Job<Option<Overview>>>,
     generation: u64,
     plane_for: Option<(u64, Level)>,
@@ -172,6 +178,39 @@ pub struct Surface {
     pub area: egui::Rect,
 }
 
+struct AxisView {
+    origin: f64,
+    step: f64,
+    name: String,
+    kind: Kind,
+    /// Laufende Nummer statt Spaltenwert: `true` zählt Z-Spalten, `false` Zeilen
+    index: Option<bool>,
+}
+
+impl AxisView {
+    fn value(&self, s: f64) -> f64 {
+        self.origin + s * self.step
+    }
+
+    fn unit(&self, value: f64) -> f64 {
+        (value - self.origin) / self.step
+    }
+
+    fn text(&self, value: f64, res: f64) -> String {
+        super::fmt_axis(value, res, self.kind, num)
+    }
+
+    /// Beschriftung der Zelle unter dem Zeiger.
+    fn cell(&self, s: f64, doc: &Document, cols: usize) -> String {
+        match self.index {
+            Some(true) if doc.view.fmt.header_row.is_some() => doc.view.col_name(cols + s as usize),
+            Some(true) => format!("Spalte {}", cols + s as usize + 1),
+            Some(false) => format!("Profil {}", s as u64 + 1),
+            None => format!("{} {}", self.name, self.text(self.value(s), self.step.min(1.0))),
+        }
+    }
+}
+
 fn num(v: f64) -> String {
     let d = if v == 0.0 { 0 } else { (4 - v.abs().log10().floor() as i32).clamp(0, 6) as usize };
     let s = format!("{v:.d$}");
@@ -180,27 +219,23 @@ fn num(v: f64) -> String {
 }
 
 /// Runde Teilungswerte zwischen `a` und `b`.
-fn ticks(a: f64, b: f64, n: f64) -> Vec<f64> {
+fn ticks(a: f64, b: f64, n: f64, kind: Kind) -> (Vec<f64>, f64) {
     let raw = (b - a) / n;
     if !(raw > 0.0 && raw.is_finite()) {
-        return vec![];
+        return (vec![], 1.0);
     }
     let p = 10f64.powf(raw.log10().floor());
     let step = [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * p).find(|s| *s >= raw * 0.999).unwrap_or(p * 10.0);
+    let step = if kind.is_time() { super::time_step(raw * 0.7) } else { step };
     let first = (a / step).ceil() as i64;
-    (first..).map(|i| i as f64 * step).take_while(|v| *v <= b + step * 1e-6).take(30).collect()
+    ((first..).map(|i| i as f64 * step).take_while(|v| *v <= b + step * 1e-6).take(30).collect(), step)
 }
 
 impl Surface {
     pub fn new(doc: &Document) -> Self {
-        // Nicht numerische Randspalten (Zeitstempel, Zähler) gehören nicht zum Profil.
-        let n = doc.view.n_cols();
-        let numeric = |c: usize| doc.view.kind(c) == crate::core::detect::Kind::Number;
-        let first = (0..n.min(50)).find(|&c| numeric(c)).unwrap_or(0);
-        let last = (n.saturating_sub(50)..n).rev().find(|&c| numeric(c)).map_or(n, |c| c + 1);
         let empty = Rect { x0: 0.0, x1: 1.0, y0: 0.0, y1: 1.0 };
         Self {
-            spec: GridSpec { cols: first..last.max(first + 1).min(n.max(1)), valid: (f32::NEG_INFINITY, f32::INFINITY) },
+            spec: layout::guess(&doc.view),
             use_valid: false,
             valid: (-1000.0, 1000.0),
             agg: Agg::Mean,
@@ -212,6 +247,9 @@ impl Surface {
             pitch: [1.0, 1.0],
             unit: String::new(),
             built: None,
+            layout: None,
+            layout_job: None,
+            axis_error: None,
             overview: None,
             complete: false,
             preview_job: None,
@@ -245,6 +283,19 @@ impl Surface {
         self.complete
     }
     #[cfg(test)]
+    pub fn axis_texts(&self) -> [(String, f64, f64); 2] {
+        let o = self.overview.as_ref().unwrap();
+        self.axes(&o.layout).map(|a| (a.name.clone(), a.value(0.5), a.step))
+    }
+    #[cfg(test)]
+    pub fn has_cursor(&self) -> bool {
+        self.cursor.is_some()
+    }
+    #[cfg(test)]
+    pub fn error(&self) -> Option<&str> {
+        self.axis_error.as_deref()
+    }
+    #[cfg(test)]
     pub fn shown_max(&self) -> Option<f32> {
         self.heat.raster.as_ref()?.range().map(|r| r.1)
     }
@@ -254,7 +305,8 @@ impl Surface {
     }
 
     pub fn progress(&self) -> Option<(&str, f32)> {
-        self.build_job.as_ref().map(|j| ("Alle Werte einlesen", j.progress.fraction()))
+        let layout = self.layout_job.as_ref().map(|j| ("Achsen einlesen", j.progress.fraction()));
+        layout.or_else(|| self.build_job.as_ref().map(|j| ("Alle Werte einlesen", j.progress.fraction())))
     }
 
     /// Baut die Übersicht auf, sobald sich Datei oder Auswahl geändert haben.
@@ -265,42 +317,62 @@ impl Surface {
         self.spec.cols.end = self.spec.cols.end.min(doc.view.n_cols());
         self.spec.cols.start = self.spec.cols.start.min(self.spec.cols.end.saturating_sub(1));
         self.spec.valid = if self.use_valid { self.valid } else { (f32::NEG_INFINITY, f32::INFINITY) };
+        // Der Punktabstand geht nur bei versetzten Profilen in das Raster selbst ein.
+        let offset = self.spec.x != Axis::Row && self.spec.y != Axis::Row && self.spec.cols.len() > 1;
+        self.spec.dx = if offset { self.pitch[0] } else { 1.0 };
         let key = (doc.revision, self.spec.clone());
         if self.built.as_ref() != Some(&key) {
-            let full = Rect { x0: 0.0, x1: self.spec.cols.len() as f64, y0: 0.0, y1: doc.view.n_data_rows() as f64 };
-            let resized = self.built.is_none() || self.region.x1 > full.x1 || self.region.y1 > full.y1 || {
-                self.built.as_ref().is_some_and(|b| b.1.cols != key.1.cols)
-            };
-            if resized {
-                self.region = full;
-                self.view = full;
-                self.reset_view = true;
-                self.cursor = None;
-            }
+            let keep = self.built.as_ref().is_some_and(|b| b.0 == key.0 && b.1.same_layout(&key.1)) && self.layout.is_some();
             self.built = Some(key);
             self.complete = false;
-            let (v, s) = (doc.view.clone(), self.spec.clone());
-            self.preview_job = Some(Job::spawn("Vorschau", move |_| grid::preview(&v, &s, 1024)));
-            let (v, s) = (doc.view.clone(), self.spec.clone());
-            self.build_job = Some(Job::spawn("Alle Werte einlesen", move |p| grid::build(&v, &s, budget, p)));
+            (self.preview_job, self.build_job) = (None, None);
+            if keep {
+                self.start_build(doc, budget);
+            } else {
+                self.layout = None;
+                let (v, s) = (doc.view.clone(), self.spec.clone());
+                self.layout_job = Some(Job::spawn("Achsen einlesen", move |p| Layout::new(&v, &s, p)));
+            }
         }
-        if let Some(Poll::Ready(o)) = self.preview_job.as_ref().map(Job::poll) {
-            self.preview_job = None;
-            if !self.use_valid {
-                self.dropouts = grid::find_dropouts(&o.mean);
+        match self.layout_job.as_ref().map(Job::poll) {
+            Some(Poll::Ready(l)) => {
+                self.layout_job = None;
+                match l {
+                    Some(Ok(l)) => {
+                        self.layout = Some(Arc::new(l));
+                        self.start_build(doc, budget);
+                    }
+                    Some(Err(e)) => {
+                        self.axis_error = Some(e);
+                        // Zurück zur letzten brauchbaren Auswahl
+                        let bad = (self.spec.x, self.spec.y);
+                        let good = self.overview.as_ref().map(|o| (o.spec.x, o.spec.y)).filter(|g| *g != bad);
+                        (self.spec.x, self.spec.y) = good.unwrap_or((Axis::Row, Axis::Row));
+                        ctx.request_repaint();
+                    }
+                    None => {}
+                }
             }
-            if !self.complete {
-                self.overview = Some(Arc::new(o));
-                self.generation += 1;
+            Some(Poll::Failed) => self.layout_job = None,
+            Some(Poll::Pending) => ctx.request_repaint_after(Duration::from_millis(20)),
+            None => {}
+        }
+        match self.preview_job.as_ref().map(Job::poll) {
+            Some(Poll::Ready(o)) => {
+                self.preview_job = None;
+                if let (Some(o), false) = (o, self.complete) {
+                    self.adopt(o);
+                }
             }
+            Some(Poll::Failed) => self.preview_job = None,
+            _ => {}
         }
         match self.build_job.as_ref().map(Job::poll) {
             Some(Poll::Ready(o)) => {
                 self.build_job = None;
                 if let Some(o) = o {
-                    self.overview = Some(Arc::new(o));
+                    self.adopt(o);
                     self.complete = true;
-                    self.generation += 1;
                 }
             }
             Some(Poll::Failed) => self.build_job = None,
@@ -310,7 +382,7 @@ impl Surface {
         if let Some(o) = &self.overview {
             if self.plane_for != Some((self.generation, self.level)) {
                 self.plane_for = Some((self.generation, self.level));
-                let mut r = o.sample(o.full(&doc.view, &self.spec), 600, 600, Agg::Mean);
+                let mut r = o.sample(o.full(), 600, 600, Agg::Mean);
                 self.plane = match self.level {
                     Level::None => [0.0; 3],
                     Level::Plane => r.plane(),
@@ -323,6 +395,54 @@ impl Surface {
                 self.auto = r.quantiles(0.002);
             }
         }
+    }
+
+    fn start_build(&mut self, doc: &Document, budget: usize) {
+        let Some(l) = self.layout.clone() else { return };
+        let (v, s, k) = (doc.view.clone(), self.spec.clone(), l.clone());
+        self.preview_job = Some(Job::spawn("Vorschau", move |_| grid::preview(&v, &s, &k, 1024)));
+        let (v, s) = (doc.view.clone(), self.spec.clone());
+        self.build_job = Some(Job::spawn("Alle Werte einlesen", move |p| grid::build(&v, &s, &l, budget, p)));
+    }
+
+    /// Übernimmt eine neue Übersicht; bei geänderter Einteilung beginnt die Ansicht von vorn.
+    fn adopt(&mut self, o: Overview) {
+        let full = o.full();
+        let fresh = self.overview.as_ref().is_none_or(|old| {
+            let moved = (old.layout.origin, old.layout.step) != (o.layout.origin, o.layout.step);
+            !old.spec.same_layout(&o.spec) || moved || self.region.x1 > full.x1 || self.region.y1 > full.y1
+        });
+        if fresh {
+            self.region = full;
+            self.view = full;
+            self.reset_view = true;
+            self.cursor = None;
+        }
+        // Nur die rohe Übersicht verrät Ersatzwerte.
+        if o.spec.valid == (f32::NEG_INFINITY, f32::INFINITY) && (fresh || self.dropouts.is_none()) {
+            self.dropouts = grid::find_dropouts(&o.mean);
+        }
+        self.overview = Some(Arc::new(o));
+        self.generation += 1;
+    }
+
+    /// Nullpunkt, Schrittweite, Name und Typ der beiden Anzeigeachsen.
+    fn axes(&self, l: &Layout) -> [AxisView; 2] {
+        std::array::from_fn(|k| {
+            if let Some((name, kind)) = &l.names[k] {
+                return AxisView { origin: l.origin[k], step: l.step[k], name: name.clone(), kind: *kind, index: None };
+            }
+            // Gedreht tauschen Spalten- und Zeilennummer die Plätze.
+            let column = (k == 0) != l.flipped();
+            let step = self.pitch[if column { 0 } else { 1 }];
+            let word = if column { "Spalte" } else { "Profil" };
+            let name = match (self.unit.is_empty(), step == 1.0) {
+                (true, true) => word.to_owned(),
+                (true, false) => format!("{word} × Abstand"),
+                _ => format!("{} [{}]", ["X", "Y"][k], self.unit),
+            };
+            AxisView { origin: 0.0, step, name, kind: Kind::Number, index: Some(column) }
+        })
     }
 
     fn limits(&self) -> (f32, f32) {
@@ -357,7 +477,7 @@ impl Surface {
             let cols = doc.view.n_cols();
             ui.label(RichText::new("Daten").strong());
             grid("daten").show(ui, |ui| {
-                ui.label("Spalten");
+                ui.label("Z-Werte").on_hover_text("Erste und letzte Spalte mit Messwerten");
                 let (mut a, mut b) = (self.spec.cols.start + 1, self.spec.cols.end);
                 let ra = ui.add(super::num(&mut a).range(1..=b));
                 let rb = ui.add(super::num(&mut b).range(a..=cols));
@@ -365,15 +485,60 @@ impl Surface {
                     self.spec.cols = a - 1..b;
                 }
                 ui.end_row();
-                ui.label("Abstand X").on_hover_text("Abstand zweier Spalten, z. B. Punktabstand des Scanners in mm");
-                ui.add(super::num(&mut self.pitch[0]).speed(0.001).range(1e-9..=1e9).max_decimals(9));
-                ui.end_row();
-                ui.label("Abstand Y").on_hover_text("Abstand zweier Zeilen, z. B. Vorschub je Profil in mm");
-                ui.add(super::num(&mut self.pitch[1]).speed(0.001).range(1e-9..=1e9).max_decimals(9));
-                ui.end_row();
-                ui.label("Einheit X/Y");
-                ui.add(egui::TextEdit::singleline(&mut self.unit).desired_width(60.0).hint_text("mm"));
-                ui.end_row();
+            });
+            if doc.view.fmt.header_row.is_some() {
+                let c = &self.spec.cols;
+                let (a, b) = (doc.view.col_name(c.start), doc.view.col_name(c.end.max(1) - 1));
+                let t = if c.len() == 1 { a } else { format!("{a} bis {b}  ({} Spalten)", c.len()) };
+                ui.label(RichText::new(t).weak());
+            }
+            let place = "Nummer der Z-Spalte";
+            let (x_own, y_own) = (self.spec.x != Axis::Row, self.spec.y != Axis::Row);
+            let mut changed = false;
+            for (k, name, row) in [(0, "X-Achse", place), (1, "Y-Achse", if x_own && !y_own { place } else { "Zeilennummer" })] {
+                ui.horizontal(|ui| {
+                    ui.label(name);
+                    ui.vertical(|ui| {
+                        let a = if k == 0 { &mut self.spec.x } else { &mut self.spec.y };
+                        changed |= super::axis_picker(ui, name, &doc.view, a, row);
+                    });
+                });
+            }
+            if changed {
+                self.axis_error = None;
+            }
+            if let Some(e) = &self.axis_error {
+                ui.colored_label(ui.visuals().warn_fg_color, e);
+            }
+            let many = self.spec.cols.len() > 1;
+            let hint = match (x_own, y_own) {
+                (true, true) if many => "Jede Zeile beginnt am Punkt (X, Y), weitere Z-Spalten folgen in X.",
+                (true, true) => "Jede Zeile ist ein Messpunkt (X, Y, Z).",
+                (true, false) => "Gedreht: Jede Zeile steht senkrecht über ihrem X-Wert.",
+                _ => "",
+            };
+            if !hint.is_empty() {
+                ui.label(RichText::new(hint).weak());
+            }
+            if matches!(self.layout.as_ref().map(|l| &l.form), Some(Form::Cloud(c)) if c.scattered) {
+                ui.label(RichText::new("Kleine Lücken zwischen den Messpunkten sind aus den Nachbarn gefüllt.").weak());
+            }
+            grid("abstand").show(ui, |ui| {
+                if !(x_own && y_own) || many {
+                    ui.label("Abstand Z-Spalten").on_hover_text("Abstand zweier Z-Spalten, z. B. Punktabstand des Scanners in mm");
+                    ui.add(super::num(&mut self.pitch[0]).speed(0.001).range(1e-9..=1e9).max_decimals(9).update_while_editing(false));
+                    ui.end_row();
+                }
+                if !x_own && !y_own {
+                    ui.label("Abstand Zeilen").on_hover_text("Abstand zweier Zeilen, z. B. Vorschub je Profil in mm");
+                    ui.add(super::num(&mut self.pitch[1]).speed(0.001).range(1e-9..=1e9).max_decimals(9));
+                    ui.end_row();
+                }
+                if !(x_own && y_own) {
+                    ui.label("Einheit");
+                    ui.add(egui::TextEdit::singleline(&mut self.unit).desired_width(60.0).hint_text("mm"));
+                    ui.end_row();
+                }
             });
             ui.checkbox(&mut self.use_valid, "Nur gültige Werte")
                 .on_hover_text("Blendet Aussetzer des Sensors aus, z. B. −999 oder 0");
@@ -441,17 +606,36 @@ impl Surface {
 
             if three_d {
                 ui.label(RichText::new("Ausschnitt").strong());
-                let full = Rect { x0: 0.0, x1: self.spec.cols.len() as f64, y0: 0.0, y1: doc.view.n_data_rows() as f64 };
+                let full = self.overview.as_ref().map_or(self.region, |o| o.full());
+                let axes = self.overview.as_ref().map(|o| self.axes(&o.layout));
                 let r = &mut self.region;
                 grid("ausschnitt").show(ui, |ui| {
-                    ui.label("Spalten");
-                    ui.add(super::num(&mut r.x0).range(0.0..=r.x1 - 2.0).max_decimals(0));
-                    ui.add(super::num(&mut r.x1).range(r.x0 + 2.0..=full.x1).max_decimals(0));
-                    ui.end_row();
-                    ui.label("Profile");
-                    ui.add(super::num(&mut r.y0).range(0.0..=r.y1 - 2.0).speed(full.y1 / 1000.0).max_decimals(0));
-                    ui.add(super::num(&mut r.y1).range(r.y0 + 2.0..=full.y1).speed(full.y1 / 1000.0).max_decimals(0));
-                    ui.end_row();
+                    let parts = [(&mut r.x0, &mut r.x1, full.x1), (&mut r.y0, &mut r.y1, full.y1)];
+                    for (k, (a, b, max)) in parts.into_iter().enumerate() {
+                        let Some(ax) = axes.as_ref().map(|a| &a[k]) else { continue };
+                        ui.label(["X", "Y"][k]).on_hover_text(&ax.name);
+                        // Nummern zählen in ganzen Schritten, Spaltenwerte in ihrer eigenen Einheit.
+                        let own = ax.index.is_none();
+                        let show = |u: f64| if own { ax.value(u) } else { u };
+                        let min = (max * 0.001).max(if own { 1e-6 } else { 2.0 }).min(max);
+                        let speed = (show(max) - show(0.0)) / 1000.0;
+                        let (a_max, b_min) = ((*b - min).max(0.0), (*a + min).min(max));
+                        for (lo, v, hi) in [(0.0, &mut *a, a_max), (b_min, &mut *b, max)] {
+                            let mut t = show(*v);
+                            let mut d = super::num(&mut t).range(show(lo)..=show(hi)).speed(speed).max_decimals(if own { 4 } else { 0 });
+                            if ax.kind.is_time() {
+                                d = d.custom_formatter(move |v, _| super::fmt_time(v, 1.0)).custom_parser(move |t| {
+                                    let t = crate::core::parse::parse_time(t.as_bytes())?;
+                                    // Nur eine Uhrzeit getippt: Tag des Anfangs beibehalten
+                                    Some(if t < 86400.0 { (show(0.0) / 86400.0).floor() * 86400.0 + t } else { t })
+                                });
+                            }
+                            if ui.add(d).changed() {
+                                *v = if own { ax.unit(t) } else { t }.clamp(lo, hi.max(lo));
+                            }
+                        }
+                        ui.end_row();
+                    }
                 });
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Alles").clicked() {
@@ -497,7 +681,7 @@ impl Surface {
                 ui.label(RichText::new("Ziehen: verschieben. Mausrad: zoomen. Klick: Profil- und Längsschnitt an dieser Stelle.").weak());
             }
             if let (true, Some(o)) = (self.complete, &self.overview) {
-                if o.fy > 1.0 {
+                if o.fy > 1.0 && !matches!(o.layout.form, Form::Cloud(_)) {
                     let t = format!("Übersicht fasst je {} Profile zusammen. Beim Hineinzoomen werden die Originalwerte nachgeladen.", o.fy);
                     ui.label(RichText::new(t).weak());
                 }
@@ -517,17 +701,22 @@ impl Surface {
         if self.cursor.is_some() {
             egui::Panel::bottom("schnitte").resizable(true).default_size(210.0).min_size(120.0).show(ui, |ui| self.sections(ui, doc, &o));
         }
-        let [px, py] = self.pitch;
-        let full = o.full(&doc.view, &self.spec);
-        let axis = |n: &str, u: &str, p: f64| if u.is_empty() { if p == 1.0 { n.to_owned() } else { format!("{n} × Abstand") } } else { format!("{n} [{u}]") };
-        let (xl, yl) = if self.unit.is_empty() { ("Spalte", "Profil") } else { ("X", "Y") };
+        let full = o.full();
+        let [ax, ay] = self.axes(&o.layout);
+        let (kx, ky) = (ax.kind, ay.kind);
         let mut plot = Plot::new(("heatmap", doc.id))
-            .x_axis_label(axis(xl, &self.unit, px))
-            .y_axis_label(axis(yl, &self.unit, py))
-            .x_axis_formatter(|m, _| num(m.value))
-            .y_axis_formatter(|m, _| num(m.value))
+            .x_axis_label(ax.name.clone())
+            .y_axis_label(ay.name.clone())
+            .x_axis_formatter(move |m, _| super::fmt_axis(m.value, m.step_size, kx, num))
+            .y_axis_formatter(move |m, _| super::fmt_axis(m.value, m.step_size, ky, num))
             .y_axis_min_width(56.0)
             .show_grid(false);
+        if kx.is_time() {
+            plot = plot.x_grid_spacer(egui_plot::uniform_grid_spacer(super::time_grid));
+        }
+        if ky.is_time() {
+            plot = plot.y_grid_spacer(egui_plot::uniform_grid_spacer(super::time_grid));
+        }
         if self.equal {
             plot = plot.data_aspect(1.0);
         }
@@ -539,16 +728,16 @@ impl Surface {
         let ink = ui.visuals().strong_text_color();
         let out = plot.show(ui, |p| {
             if reset {
-                p.set_plot_bounds(PlotBounds::from_min_max([0.0, 0.0], [full.x1 * px, full.y1 * py]));
+                p.set_plot_bounds(PlotBounds::from_min_max([ax.value(0.0), ay.value(0.0)], [ax.value(full.x1), ay.value(full.y1)]));
             }
             if let (Some(r), Some(t)) = (&shown, tex) {
-                let c = PlotPoint::new((r.rect.x0 + r.rect.x1) / 2.0 * px, (r.rect.y0 + r.rect.y1) / 2.0 * py);
-                let size = [((r.rect.x1 - r.rect.x0) * px) as f32, ((r.rect.y1 - r.rect.y0) * py) as f32];
+                let c = PlotPoint::new(ax.value((r.rect.x0 + r.rect.x1) / 2.0), ay.value((r.rect.y0 + r.rect.y1) / 2.0));
+                let size = [((r.rect.x1 - r.rect.x0) * ax.step) as f32, ((r.rect.y1 - r.rect.y0) * ay.step) as f32];
                 p.image(PlotImage::new("", t, c, size).allow_hover(false));
             }
             if let Some(c) = cursor {
-                p.vline(VLine::new("", (c[0].floor() + 0.5) * px).color(ink).width(1.0).allow_hover(false));
-                p.hline(HLine::new("", (c[1].floor() + 0.5) * py).color(ink).width(1.0).allow_hover(false));
+                p.vline(VLine::new("", ax.value(c[0].floor() + 0.5)).color(ink).width(1.0).allow_hover(false));
+                p.hline(HLine::new("", ay.value(c[1].floor() + 0.5)).color(ink).width(1.0).allow_hover(false));
             }
         });
         if out.response.double_clicked() {
@@ -557,7 +746,7 @@ impl Surface {
         let t = out.transform;
         let (b, frame) = (*t.bounds(), *t.frame());
         let (lo, hi) = (b.min(), b.max());
-        let view = Rect { x0: lo[0] / px, x1: hi[0] / px, y0: lo[1] / py, y1: hi[1] / py };
+        let view = Rect { x0: ax.unit(lo[0]), x1: ax.unit(hi[0]), y0: ay.unit(lo[1]), y1: ay.unit(hi[1]) };
         if view.x1 > view.x0 && view.y1 > view.y0 {
             self.view = view;
             let scale = ui.ctx().pixels_per_point();
@@ -567,19 +756,22 @@ impl Surface {
             if r.x1 > r.x0 && r.y1 > r.y0 {
                 let part = |a: f64, b: f64, n: usize| ((a / b * n as f64).ceil() as usize).clamp(1, 4096);
                 let want = self.want(r, part(r.x1 - r.x0, view.x1 - view.x0, w), part(r.y1 - r.y0, view.y1 - view.y0, h));
-                self.heat.request(ui.ctx(), want, &o, &doc.view, &self.spec, self.plane);
+                self.heat.request(ui.ctx(), want, &o, &doc.view, self.plane);
             }
         }
         let pointer = out.response.hover_pos().map(|p| t.value_from_position(p));
         if let Some(v) = pointer {
-            let (x, y) = (v.x / px, v.y / py);
+            let (x, y) = (ax.unit(v.x), ay.unit(v.y));
             if x >= 0.0 && y >= 0.0 && x < full.x1 && y < full.y1 {
                 if out.response.clicked() {
                     self.cursor = Some([x, y]);
                 }
                 let z = shown.as_ref().and_then(|r| lookup(r, x, y));
                 let z = z.map_or("ungültig".to_owned(), |z| num(z as f64));
-                let s = format!("Spalte {}   Profil {}   Z {z}", self.spec.cols.start + x as usize + 1, y as u64 + 1);
+                let s = {
+                    let c = o.spec.cols.start;
+                    format!("{}   {}   Z {z}", ax.cell(x, doc, c), ay.cell(y, doc, c))
+                };
                 let pos = frame.left_top() + vec2(10.0, 10.0);
                 let g = ui.painter().layout_no_wrap(s, FontId::proportional(13.0), ui.visuals().text_color());
                 ui.painter().rect_filled(egui::Rect::from_min_size(pos, g.size()).expand(5.0), 4.0, ui.visuals().panel_fill.gamma_multiply(0.9));
@@ -626,6 +818,7 @@ impl Surface {
     fn sections(&mut self, ui: &mut Ui, doc: &Document, o: &Overview) {
         let Some([x, y]) = self.cursor else { return };
         let (col, row) = (x.floor(), y.floor());
+        let axes = self.axes(&o.layout);
         let key = egui::Id::unique(("schnitte", doc.id));
         type Cut = Arc<(Vec<[f64; 2]>, Vec<[f64; 2]>)>;
         let state = (col as u64, row as u64, self.generation, self.level as u8, self.agg as u8);
@@ -633,36 +826,15 @@ impl Surface {
         let cut = match cached {
             Some((s, c)) if s == state => c,
             _ => {
-                let n = self.spec.cols.len();
-                let mut z = vec![f32::NAN; n];
-                let r = doc.view.fmt.data_start + row as u64;
-                doc.view.for_rows(r..r + 1, |r, src, line| doc.view.row_f32(r, src, line, self.spec.cols.clone(), &mut z));
-                let p = self.plane;
-                let ok = |v: f32| v >= self.spec.valid.0 && v <= self.spec.valid.1;
-                let across = z
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| ok(**v))
-                    .map(|(i, v)| [i as f64 * self.pitch[0], *v as f64 - p[0] - p[1] * (i as f64 + 0.5) - p[2] * (row + 0.5)])
-                    .collect();
-                let full = o.full(&doc.view, &self.spec);
-                let h = (full.y1 as usize).min(3000);
-                let mut t = o.sample(Rect { x0: col, x1: col + 1.0, ..full }, 1, h, self.agg);
-                t.subtract(p);
-                let along = t
-                    .vals
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| v.is_finite())
-                    .map(|(i, v)| [(i as f64 + 0.5) / h as f64 * full.y1 * self.pitch[1], *v as f64])
-                    .collect();
+                let (across, along) = self.cuts(doc, o, x, y);
                 let c: Cut = Arc::new((across, along));
                 ui.data_mut(|d| d.insert_temp(key, (state, c.clone())));
                 c
             }
         };
         ui.horizontal(|ui| {
-            ui.label(format!("Schnitte durch Spalte {} und Profil {}", self.spec.cols.start + col as usize + 1, row as u64 + 1));
+            let c = o.spec.cols.start;
+            ui.label(format!("Schnitte bei {} und {}", axes[0].cell(x, doc, c), axes[1].cell(y, doc, c)));
             if ui.small_button("✕").on_hover_text("Schnitte schließen").clicked() {
                 self.cursor = None;
             }
@@ -670,21 +842,62 @@ impl Surface {
         let (w, h) = ((ui.available_width() - 8.0) / 2.0, ui.available_height());
         let dark = ui.visuals().dark_mode;
         ui.horizontal(|ui| {
-            for (k, (pts, name)) in [(&cut.0, "Profil (quer)"), (&cut.1, "Verlauf über alle Profile")].into_iter().enumerate() {
+            for (k, (pts, name)) in [(&cut.0, &axes[0].name), (&cut.1, &axes[1].name)].into_iter().enumerate() {
+                let kind = axes[k].kind;
                 Plot::new(("schnitt", k))
                     .width(w)
                     .height(h)
-                    .x_axis_label(name)
+                    .x_axis_label(name.clone())
                     .grid_color(super::chart::grid_color(dark))
-                    .x_axis_formatter(|m, _| num(m.value))
+                    .x_axis_formatter(move |m, _| super::fmt_axis(m.value, m.step_size, kind, num))
                     .y_axis_formatter(|m, _| num(m.value))
-                    .label_formatter(|p| match p {
-                        egui_plot::HoverPosition::NearDataPoint { position, .. } => Some(format!("{}\nZ: {}", num(position.x), num(position.y))),
+                    .label_formatter(move |p| match p {
+                        egui_plot::HoverPosition::NearDataPoint { position, .. } => {
+                            Some(format!("{}\nZ: {}", super::fmt_axis(position.x, 0.001, kind, num), num(position.y)))
+                        }
                         _ => None,
                     })
                     .show(ui, |p| p.line(Line::new("", PlotPoints::new(pts.clone())).color(super::colors::series(0, dark)).width(1.6)));
             }
         });
+    }
+
+    /// Werte entlang X (bei festem Y) und entlang Y (bei festem X).
+    fn cuts(&self, doc: &Document, o: &Overview, x: f64, y: f64) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
+        let axes = self.axes(&o.layout);
+        let (full, p, l) = (o.full(), self.plane, &o.layout);
+        // Aus der Übersicht, für die Richtung über viele Zeilen
+        let sampled = |k: usize| -> Vec<[f64; 2]> {
+            let (len, n) = (l.size[k], (l.size[k] as usize).clamp(1, 3000));
+            let (rect, w, h) = if k == 0 {
+                (Rect { y0: y.floor(), y1: y.floor() + 1.0, ..full }, n, 1)
+            } else {
+                (Rect { x0: x.floor(), x1: x.floor() + 1.0, ..full }, 1, n)
+            };
+            let mut t = o.sample(rect, w, h, self.agg);
+            t.subtract(p);
+            let at = |i: usize| axes[k].value((i as f64 + 0.5) / n as f64 * len);
+            t.vals.iter().enumerate().filter(|(_, v)| v.is_finite()).map(|(i, v)| [at(i), *v as f64]).collect()
+        };
+        // Ein einzelnes Profil kommt unverdichtet aus der Datei.
+        let profile = |at: f64| -> Option<Vec<[f64; 2]>> {
+            let r = doc.view.fmt.data_start + l.file_row(at)?;
+            let mut z = vec![f32::NAN; o.spec.cols.len()];
+            doc.view.for_rows(r..r + 1, |r, src, line| doc.view.row_f32(r, src, line, o.spec.cols.clone(), &mut z));
+            let k = if l.flipped() { 1 } else { 0 };
+            let ok = |v: f32| v >= o.spec.valid.0 && v <= o.spec.valid.1;
+            let point = |i: usize, v: f32| {
+                let i = i as f64 + 0.5;
+                let (px, py) = if k == 0 { (i, y.floor() + 0.5) } else { (x.floor() + 0.5, i) };
+                [axes[k].value(i), v as f64 - p[0] - p[1] * px - p[2] * py]
+            };
+            Some(z.iter().enumerate().filter(|(_, v)| ok(**v)).map(|(i, v)| point(i, *v)).collect())
+        };
+        if l.flipped() {
+            (sampled(0), profile(x).unwrap_or_else(|| sampled(1)))
+        } else {
+            (profile(y).unwrap_or_else(|| sampled(0)), sampled(1))
+        }
     }
 
     fn hide_dropouts(&mut self, valid: (f32, f32)) {
@@ -720,7 +933,7 @@ impl Surface {
         let r = self.region;
         let fit = |span: f64| (span as usize).clamp(2, side);
         let want = self.want(r, fit(r.x1 - r.x0), fit(r.y1 - r.y0));
-        self.solid.request(ui.ctx(), want, &o, &doc.view, &self.spec, self.plane);
+        self.solid.request(ui.ctx(), want, &o, &doc.view, self.plane);
         if self.solid.version != self.mesh_version {
             if let Some(r) = &self.solid.raster {
                 renderer.set_data(r);
@@ -750,7 +963,8 @@ impl Surface {
 
         // Längere Seite = 2 Einheiten; sehr lange Scans werden auf 1:2 gestaucht.
         let lim = self.limits();
-        let (lx, ly) = ((shown.x1 - shown.x0) * self.pitch[0], (shown.y1 - shown.y0) * self.pitch[1]);
+        let [ax, ay] = self.axes(&o.layout);
+        let (lx, ly) = ((shown.x1 - shown.x0) * ax.step, (shown.y1 - shown.y0) * ay.step);
         let unit = 2.0 / lx.max(ly);
         let squeeze = |v: f64| if self.true_scale { (v * unit) as f32 } else { (v * unit).max(1.0) as f32 };
         let sz = if self.true_scale { ((lim.1 - lim.0) as f64 * unit) as f32 } else { self.height * 2.0 };
@@ -799,27 +1013,28 @@ impl Surface {
             let dir = (p - mid).normalized() * out;
             painter.text(p + dir, Align2::CENTER_CENTER, s, font.clone(), if strong { ink } else { ink.gamma_multiply(0.75) });
         };
-        let u = if self.unit.is_empty() { String::new() } else { format!(" [{}]", self.unit) };
         let flat = cam.pitch.abs() < 0.08;
         if !(flat && b.x.abs() > 0.95) {
-            let (a, e) = (shown.x0 * self.pitch[0], shown.x1 * self.pitch[0]);
-            for v in ticks(a, e, 5.0) {
+            let (a, e) = (ax.value(shown.x0), ax.value(shown.x1));
+            let (marks, res) = ticks(a, e, 5.0, ax.kind);
+            for v in marks {
                 let x = ((v - a) / (e - a) * 2.0 - 1.0) as f32;
                 seg(at(x, fy, floor), at(x, fy * 1.02, floor));
-                label(at(x, fy, floor), 18.0, num(v), false);
+                label(at(x, fy, floor), if ax.kind.is_time() { 48.0 } else { 18.0 }, ax.text(v, res), false);
             }
-            label(at(0.0, fy, floor), 36.0, if u.is_empty() { "Spalte".into() } else { format!("X{u}") }, true);
+            label(at(0.0, fy, floor), if ax.kind.is_time() { 100.0 } else { 52.0 }, ax.name.clone(), true);
         }
         if !(flat && b.y.abs() > 0.95) {
-            let (a, e) = (shown.y0 * self.pitch[1], shown.y1 * self.pitch[1]);
-            for v in ticks(a, e, 5.0) {
+            let (a, e) = (ay.value(shown.y0), ay.value(shown.y1));
+            let (marks, res) = ticks(a, e, 5.0, ay.kind);
+            for v in marks {
                 let y = ((v - a) / (e - a) * 2.0 - 1.0) as f32;
-                label(at(fx, y, floor), 30.0, num(v), false);
+                label(at(fx, y, floor), if ay.kind.is_time() { 48.0 } else { 30.0 }, ay.text(v, res), false);
             }
-            label(at(fx, 0.0, floor), 66.0, if u.is_empty() { "Profil".into() } else { format!("Y{u}") }, true);
+            label(at(fx, 0.0, floor), if ay.kind.is_time() { 100.0 } else { 66.0 }, ay.name.clone(), true);
         }
         if let Some((_, x, y)) = corner.filter(|_| cam.pitch.abs() < 1.4) {
-            for v in ticks(lim.0 as f64, lim.1 as f64, 4.0) {
+            for v in ticks(lim.0 as f64, lim.1 as f64, 4.0, Kind::Number).0 {
                 let z = ((v - lim.0 as f64) / (lim.1 - lim.0) as f64 * 2.0 - 1.0) as f32;
                 if let Some(p) = at(x, y, z) {
                     painter.text(p - vec2(6.0, 0.0), Align2::RIGHT_CENTER, num(v), font.clone(), ink.gamma_multiply(0.75));

@@ -4,8 +4,7 @@ use super::colors;
 use crate::core::detect::Kind;
 use crate::core::doc::Document;
 use crate::core::job::{Job, Poll};
-use crate::core::parse::civil_from_days;
-use crate::core::view::ColSrc;
+use crate::core::view::{Axis, ColSrc};
 use crate::dsp::{self, Step, ZeroRef};
 use eframe::egui::{self, Color32, DragValue, Id, Key, Pos2, Rect, RichText, Ui, vec2};
 use egui_plot::{Bar, BarChart, CoordinatesFormatter, Corner, GridMark, Legend, Line, Plot, PlotBounds, PlotPoints, Points};
@@ -20,12 +19,6 @@ pub enum Form {
     Scatter,
     Bar,
     Histogram,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum XSource {
-    Row,
-    Col(ColSrc),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,7 +109,7 @@ pub struct Series {
     id: u64,
     pub doc: u64,
     col: ColSrc,
-    x: XSource,
+    x: Axis,
     pub name: String,
     unit: String,
     x_name: String,
@@ -140,7 +133,7 @@ pub struct Series {
 struct Load {
     doc: u64,
     rev: u64,
-    cols: Vec<ColSrc>,
+    cols: Vec<Axis>,
     job: Job<Option<Vec<Col>>>,
 }
 
@@ -155,7 +148,7 @@ pub struct Chart {
     stacked: bool,
     markers: bool,
     bins: usize,
-    pub default_x: HashMap<u64, XSource>,
+    pub default_x: HashMap<u64, Axis>,
     loads: Vec<Load>,
     fit: bool,
     next_id: u64,
@@ -201,23 +194,6 @@ fn fmt_num(v: f64) -> String {
     let s = format!("{v:.d$}");
     let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { &s };
     s.replace('.', ",")
-}
-
-/// Zeitstempel passend zur Auflösung `step` (Sekunden).
-fn fmt_time(t: f64, step: f64) -> String {
-    let day = (t / 86400.0).floor();
-    let s = t - day * 86400.0;
-    let digits = if step < 1.0 { (-step.log10()).ceil().clamp(1.0, 6.0) as usize } else { 0 };
-    let scale = 10f64.powi(digits as i32);
-    let s = ((s * scale).round() / scale).min(86400.0);
-    let (h, m, sec) = ((s / 3600.0) as u32, (s / 60.0) as u32 % 60, s % 60.0);
-    let width = if digits > 0 { digits + 3 } else { 2 };
-    let clock = format!("{h:02}:{m:02}:{sec:0width$.digits$}").replace('.', ",");
-    if day == 0.0 {
-        return clock; // reine Uhrzeit ohne Datum
-    }
-    let (_, mo, d) = civil_from_days(day as i64);
-    if step >= 86400.0 { format!("{d:02}.{mo:02}.") } else { format!("{d:02}.{mo:02}. {clock}") }
 }
 
 impl Chart {
@@ -267,24 +243,25 @@ impl Chart {
     }
 
     /// Erste Spalte als X, wenn sie nach Zeit oder einer stetig steigenden Größe aussieht.
-    fn guess_x(doc: &Document) -> XSource {
+    pub fn guess_x(doc: &Document) -> Axis {
         let v = &doc.view;
-        if v.n_cols() < 2 || v.n_cols() > 200 || v.kind(0) == Kind::Text {
-            return XSource::Row;
+        if let Some(pair) = v.date_clock() {
+            return pair;
         }
-        let n = v.n_data_rows().min(200);
+        if v.n_cols() < 2 || v.n_cols() > 200 || v.kind(0) == Kind::Text {
+            return Axis::Row;
+        }
+        let (n, kind) = (v.n_data_rows().min(200), v.kind(0));
         let vals: Vec<f64> = (0..n)
             .filter_map(|i| {
-                let t = v.cell(v.fmt.data_start + i, 0);
-                crate::core::parse::parse_num(t.as_bytes(), v.fmt.decimal)
-                    .or_else(|| crate::core::parse::parse_time(t.as_bytes()))
+                crate::core::parse::parse_as(v.cell(v.fmt.data_start + i, 0).as_bytes(), kind, v.fmt.decimal)
             })
             .collect();
         let rising = vals.len() as u64 == n && n > 2 && vals.windows(2).all(|w| w[0] <= w[1]) && vals[0] < vals[vals.len() - 1];
-        if rising { XSource::Col(v.col_src(0)) } else { XSource::Row }
+        if rising { Axis::Col(v.col_src(0)) } else { Axis::Row }
     }
 
-    pub fn set_x(&mut self, doc: &Document, x: XSource) {
+    pub fn set_x(&mut self, doc: &Document, x: Axis) {
         self.default_x.insert(doc.id, x);
         for s in self.series.iter_mut().filter(|s| s.doc == doc.id) {
             s.x = x;
@@ -310,11 +287,7 @@ impl Chart {
             }
             s.doc = new.id;
             s.raw_rev = 0;
-            let x = match s.x {
-                XSource::Row => Some(XSource::Row),
-                XSource::Col(c) => map(c).map(XSource::Col),
-            };
-            s.x = x.unwrap_or(XSource::Row);
+            s.x = s.x.map(map).unwrap_or(Axis::Row);
             match map(s.col) {
                 Some(c) => {
                     s.col = c;
@@ -324,11 +297,7 @@ impl Chart {
             }
         });
         if let Some(x) = self.default_x.remove(&old) {
-            let x = match x {
-                XSource::Col(c) => map(c).map_or(XSource::Row, XSource::Col),
-                x => x,
-            };
-            self.default_x.insert(new.id, x);
+            self.default_x.insert(new.id, x.map(map).unwrap_or(Axis::Row));
         }
     }
 
@@ -358,17 +327,9 @@ impl Chart {
             Poll::Pending => docs.iter().any(|d| d.id == l.doc && d.revision == l.rev),
             Poll::Failed | Poll::Ready(None) => false,
             Poll::Ready(Some(cols)) => {
-                let get = |c: ColSrc| l.cols.iter().position(|x| *x == c).map(|i| cols[i].clone());
-                let n = cols.first().map_or(0, |c| c.len());
-                let mut rows: Option<Col> = None;
+                let get = |a: Axis| l.cols.iter().position(|x| *x == a).map(|i| cols[i].clone());
                 for s in self.series.iter_mut().filter(|s| s.doc == l.doc && (s.raw.is_none() || s.raw_rev != l.rev)) {
-                    let x = match s.x {
-                        XSource::Row => {
-                            Some(rows.get_or_insert_with(|| Arc::new((1..=n).map(|i| i as f64).collect())).clone())
-                        }
-                        XSource::Col(c) => get(c),
-                    };
-                    if let (Some(x), Some(y)) = (x, get(s.col)) {
+                    if let (Some(x), Some(y)) = (get(s.x), get(Axis::Col(s.col))) {
                         s.auto_rate = dsp::sample_rate(&x);
                         s.raw = Some((x, y));
                         s.raw_rev = l.rev;
@@ -387,40 +348,32 @@ impl Chart {
             if self.loads.iter().any(|l| l.doc == d.id) {
                 continue;
             }
-            let mut need: Vec<ColSrc> = vec![];
-            for s in self.series.iter().filter(|s| s.doc == d.id && (s.raw.is_none() || s.raw_rev != d.revision)) {
-                need.push(s.col);
-                if let XSource::Col(c) = s.x {
-                    need.push(c);
+            let mut need: Vec<Axis> = vec![];
+            for s in self.series.iter_mut().filter(|s| s.doc == d.id && (s.raw.is_none() || s.raw_rev != d.revision)) {
+                if d.view.axis_info(s.x).is_none() {
+                    s.x = Axis::Row; // X-Spalte wurde gelöscht
+                }
+                if let Some(c) = d.view.col_pos(s.col) {
+                    s.name = d.view.col_name(c);
+                    s.unit = d.view.col_unit(c);
+                }
+                s.update_x(d);
+                for a in [s.x, Axis::Col(s.col)] {
+                    if !need.contains(&a) {
+                        need.push(a);
+                    }
                 }
             }
             if need.is_empty() {
                 continue;
             }
-            need.sort();
-            need.dedup();
-            let pos: Vec<(ColSrc, usize)> =
-                (0..d.view.n_cols()).map(|c| (d.view.col_src(c), c)).filter(|(s, _)| need.contains(s)).collect();
-            for s in self.series.iter_mut().filter(|s| s.doc == d.id) {
-                if let XSource::Col(c) = s.x {
-                    if !pos.iter().any(|p| p.0 == c) {
-                        s.x = XSource::Row; // X-Spalte wurde gelöscht
-                    }
-                }
-                if let Some((_, c)) = pos.iter().find(|p| p.0 == s.col) {
-                    s.name = d.view.col_name(*c);
-                    s.unit = d.view.col_unit(*c);
-                }
-                s.update_x(d);
-            }
-            let view = d.view.clone();
-            let idx: Vec<usize> = pos.iter().map(|p| p.1).collect();
+            let (view, axes) = (d.view.clone(), need.clone());
             self.loads.push(Load {
                 doc: d.id,
                 rev: d.revision,
-                cols: pos.into_iter().map(|p| p.0).collect(),
+                cols: need,
                 job: Job::spawn("Spalten laden", move |p| {
-                    view.extract(&idx, p).map(|v| v.into_iter().map(Arc::new).collect())
+                    view.axis_values(&axes, p).map(|v| v.into_iter().map(Arc::new).collect())
                 }),
             });
         }
@@ -579,7 +532,7 @@ impl Chart {
                         }
                     }
                 });
-                if s.x == XSource::Row {
+                if s.x == Axis::Row {
                     ui.label(RichText::new("X ist die Zeilennummer: Frequenzen gelten je Zeile, sofern du keine Abtastrate angibst.").weak());
                 }
             }
@@ -714,10 +667,10 @@ impl Chart {
         let y_unit = same(&|s| &s.unit).unwrap_or_default();
         let y_label = if y_name.is_empty() && !y_unit.is_empty() { format!("[{y_unit}]") } else { axis(y_name, &y_unit) };
         let x_label = same(&|s| &s.x_name).unwrap_or_else(|| "X".into());
-        let time = !hist && group.iter().all(|&i| self.series[i].x_kind == Kind::Time);
+        let time = !hist && group.iter().all(|&i| self.series[i].x_kind.is_time());
 
         let id = ui.scope_id().with(("diagramm", k, hist));
-        let fmt_x = move |v: f64, step: f64| if time { fmt_time(v, step) } else { fmt_num(v) };
+        let fmt_x = move |v: f64, step: f64| if time { super::fmt_time(v, step) } else { fmt_num(v) };
         let mut plot = Plot::new(id)
             .id(id)
             .height(h)
@@ -739,6 +692,9 @@ impl Chart {
                 Corner::LeftBottom,
                 CoordinatesFormatter::new(move |p, _| format!("X {}   Y {}", fmt_x(p.x, 0.001), fmt_num(p.y))),
             );
+        if time {
+            plot = plot.x_grid_spacer(egui_plot::uniform_grid_spacer(super::time_grid));
+        }
         if group.len() > 1 {
             plot = plot.legend(Legend::default().position(Corner::RightTop));
         }
@@ -894,17 +850,16 @@ impl Chart {
 }
 
 impl Series {
+    #[cfg(test)]
+    pub fn curve_x(&self) -> Option<Col> {
+        self.curve.as_ref().map(|c| c.x.clone())
+    }
+
     fn update_x(&mut self, doc: &Document) {
-        (self.x_name, self.x_kind) = match self.x {
-            XSource::Row => ("Zeile".into(), Kind::Number),
-            XSource::Col(c) => match (0..doc.view.n_cols()).find(|&i| doc.view.col_src(i) == c) {
-                Some(i) => {
-                    let (n, u) = (doc.view.col_name(i), doc.view.col_unit(i));
-                    (if u.is_empty() { n } else { format!("{n} [{u}]") }, doc.view.kind(i))
-                }
-                None => ("X".into(), Kind::Number),
-            },
-        };
+        (self.x_name, self.x_kind) = doc.view.axis_info(self.x).unwrap_or_else(|| ("X".into(), Kind::Number));
+        if self.x == Axis::Row {
+            self.x_name = "Zeile".into();
+        }
     }
 
     fn update(&mut self) {
@@ -1218,8 +1173,8 @@ mod tests {
     #[test]
     fn achsenzeit() {
         let t = crate::core::parse::parse_time(b"2026-12-12 08:05:09.250").unwrap();
-        assert_eq!(fmt_time(t, 0.01), "12.12. 08:05:09,25");
-        assert_eq!(fmt_time(3661.0, 1.0), "01:01:01");
+        assert_eq!(super::super::fmt_time(t, 0.01), "12.12. 08:05:09,25");
+        assert_eq!(super::super::fmt_time(3661.0, 1.0), "01:01:01");
         assert_eq!(fmt_num(1234.5), "1234,5");
         assert_eq!(fmt_num(1000.0), "1000");
     }

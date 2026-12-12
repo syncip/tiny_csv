@@ -1,7 +1,7 @@
 //! Misst den Datenkern: `cargo run --release --example messen -- <Datei>`
 
 use std::time::Instant;
-use tiny_csv::core::{doc::Document, grid::{self, Agg, GridSpec, Rect}, job::Progress};
+use tiny_csv::core::{doc::Document, grid::{self, Agg, GridSpec, Rect}, job::Progress, layout::{self, Layout}};
 
 fn main() {
     let path = std::env::args().nth(1).expect("Datei angeben");
@@ -25,13 +25,17 @@ fn main() {
     lap("Eine Spalte lesen", t);
     println!("  {} Werte", c[0].len());
     if v.n_cols() < 50 { return; }
-    let spec = GridSpec { cols: 0..v.n_cols(), valid: (-100.0, f32::INFINITY) };
+    let spec = GridSpec { valid: (-100.0, f32::INFINITY), ..layout::guess(v) };
+    println!("  Z-Spalten {:?}, X {:?}, Y {:?}", spec.cols, spec.x, spec.y);
     let t = Instant::now();
-    let o = grid::preview(v, &spec, 1024);
+    let l = std::sync::Arc::new(Layout::new(v, &spec, &p).unwrap().unwrap());
+    lap("Achsen einlesen", t);
+    let t = Instant::now();
+    let o = grid::preview(v, &spec, &l, 1024).unwrap();
     lap("Raster: Sofortansicht", t);
-    let full = o.full(v, &spec);
+    let full = o.full();
     let t = Instant::now();
-    let o = grid::build(v, &spec, 16_000_000, &p).unwrap();
+    let o = grid::build(v, &spec, &l, 16_000_000, &p).unwrap();
     lap("Raster: alle Werte verdichten", t);
     println!("  {} × {} Zellen", o.nx, o.ny);
     let t = Instant::now();
@@ -40,7 +44,7 @@ fn main() {
     for n in [1000.0, 10_000.0, 100_000.0] {
         let t = Instant::now();
         let y0 = full.y1 * 0.3;
-        grid::detail(v, &spec, Rect { x0: 500.0, x1: 1500.0, y0, y1: y0 + n }, 1200, 800, Agg::Mean, &p);
+        o.detail(v, Rect { x0: 500.0, x1: 1500.0, y0, y1: y0 + n }, 1200, 800, Agg::Mean, &p);
         lap(&format!("Detail über {n} Zeilen"), t);
     }
 }

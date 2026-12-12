@@ -14,7 +14,7 @@ Von 10 Spalten × 30.000 Zeilen bis zu Linienscanner-Daten mit 2050 Spalten × 1
 Die Dateien sind nicht signiert. Windows SmartScreen kann deshalb beim ersten Start warnen
 („Weitere Informationen“ → „Trotzdem ausführen“). Auf Firmenrechnern kann eine Richtlinie den Start verhindern.
 
-![Heatmap einer 14 GB großen Scannerdatei](docs/heatmap.png)
+![Heatmap einer Scannerdatei mit Y aus dem Weggeber](docs/heatmap.png)
 ![Dieselben Daten in 3D](docs/3d.png)
 ![Zwei Versuche mit Nullabgleich und Tiefpass](docs/diagramm.png)
 ![Tabelle mit Metadaten, Kopf- und Einheitenzeile](docs/tabelle.png)
@@ -33,6 +33,10 @@ Arbeitsspeicher sind. Unveränderte Zeilen werden beim Speichern Byte für Byte 
 
 **Diagramme.** Linie, Punkte, Balken und Histogramm, mehrere Dateien in einem Bild, auf Wunsch getrennt nach Einheit.
 
+**Achsen frei wählen.** In jedem Diagramm kommt eine Achse aus der laufenden Nummer, aus einer beliebigen Spalte oder aus
+zwei Spalten für Datum und Uhrzeit, die zu einem Zeitstempel verbunden werden. Wird ein Datum nicht als solches erkannt
+(`20261231`, `080509`, Excel-Tageszahl, Unix-Zeit), lässt sich der Typ per Rechtsklick → „Spaltentyp“ festlegen.
+
 **Kurven ausrichten.** „Kurven verschieben“ einschalten oder Umschalt halten und die Kurve mit der Maus in X und Y ziehen.
 Alternativ ΔX/ΔY eintippen oder automatisch an einer anderen Kurve ausrichten lassen.
 
@@ -40,7 +44,9 @@ Alternativ ΔX/ΔY eintippen oder automatisch an einer anderen Kurve ausrichten 
 Tief-, Hoch- und Bandpass ohne Phasenverschiebung, Skalierung, Trend entfernen, Ableitung, Integral.
 Das Ergebnis lässt sich als neue Spalte übernehmen; die Originalwerte bleiben sonst unverändert.
 
-**Heatmap und 3D.** Für Linienscanner mit einer Zeile je Profil. Beim Hineinzoomen werden die Originalwerte nachgeladen.
+**Heatmap und 3D.** Für Linienscanner mit einer Zeile je Profil, auch mit Zusatzspalten wie
+`Datum;Uhrzeit;Counter;Y;P0;…;P2048`: Z-Spalten und Y werden erkannt, ungleichmäßiger Vorschub wird entzerrt.
+X und Y lassen sich unabhängig voneinander einer Spalte zuordnen; Punktlisten (`X;Y;Z`) gehen ebenso. Beim Hineinzoomen werden die Originalwerte nachgeladen.
 Aussetzer wie −999 werden erkannt und lassen sich ausblenden. Dazu Ebenenabgleich und Profilschnitte.
 
 ## Messwerte

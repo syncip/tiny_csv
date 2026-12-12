@@ -1,6 +1,6 @@
 //! Geöffnete Datei mit Bearbeitung und Rückgängig-Verlauf.
 
-use super::detect::{self, Enc, Format};
+use super::detect::{self, Enc, Format, Kind};
 use super::job::{Job, Progress};
 use super::parse::split_offsets;
 use super::view::{ColSrc, Data, Edit, Piece, RowMap, RowSrc, Rule, View, VirtCol, quotes_balanced};
@@ -169,6 +169,22 @@ impl Document {
             if clean {
                 self.saved_revision = self.revision;
             }
+        }
+    }
+
+    /// Legt Spaltentypen fest; `None` stellt die automatische Erkennung wieder her.
+    pub fn set_types(&mut self, types: impl IntoIterator<Item = (ColSrc, Option<Kind>)>) {
+        let map = Arc::make_mut(&mut self.view.types);
+        for (c, k) in types {
+            match k {
+                Some(k) => map.insert(c, k),
+                None => map.remove(&c),
+            };
+        }
+        let clean = !self.dirty();
+        self.revision = next_revision();
+        if clean {
+            self.saved_revision = self.revision;
         }
     }
 
