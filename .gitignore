@@ -1,0 +1,5 @@
+/target
+/Releases
+/testdaten
+*.tinycsv-neu
+*.tinycsv-alt
