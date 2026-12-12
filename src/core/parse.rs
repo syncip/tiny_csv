@@ -210,7 +210,7 @@ pub fn parse_time(field: &[u8]) -> Option<f64> {
     }
     let mut s = full;
     let a = take_num(&mut s, 1, 4)?;
-    let sep = take(&mut s, b"-./")?;
+    let sep = take(&mut s, b"-./_")?;
     let b = take_num(&mut s, 1, 2)?;
     take(&mut s, &[sep])?;
     let c = take_num(&mut s, 2, 4)?;

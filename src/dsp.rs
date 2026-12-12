@@ -26,6 +26,15 @@ pub enum Step {
     Lowpass { hz: f64, order: usize },
     Highpass { hz: f64, order: usize },
     Bandpass { lo: f64, hi: f64, order: usize },
+    /// Sperrt einen Frequenzbereich, z. B. Netzbrummen
+    Bandstop { lo: f64, hi: f64, order: usize },
+    /// Gewicht des neuen Werts
+    Exponential(f64),
+    /// Ersetzt Werte, die um mehr als `sigma` Streuungen vom Median abweichen
+    Hampel { window: usize, sigma: f64 },
+    Rms(usize),
+    Abs,
+    Normalize,
     Scale { factor: f64, offset: f64 },
     Detrend,
     Derivative,
@@ -33,19 +42,44 @@ pub enum Step {
 }
 
 impl Step {
-    pub const ALL: [(&'static str, Step); 11] = [
-        ("Nullabgleich", Step::Zero(ZeroRef::FirstN(100))),
+    pub const ALL: [(&'static str, Step); 17] = [
         ("Gleitender Mittelwert", Step::MovingAvg(11)),
-        ("Median (Ausreißer)", Step::Median(5)),
         ("Savitzky-Golay", Step::SavGol { window: 21, order: 3 }),
+        ("Exponentielle Glättung", Step::Exponential(0.2)),
+        ("Median", Step::Median(5)),
+        ("Ausreißer entfernen", Step::Hampel { window: 11, sigma: 3.0 }),
         ("Tiefpass", Step::Lowpass { hz: 10.0, order: 4 }),
         ("Hochpass", Step::Highpass { hz: 1.0, order: 4 }),
         ("Bandpass", Step::Bandpass { lo: 1.0, hi: 10.0, order: 2 }),
-        ("Skalieren", Step::Scale { factor: 1.0, offset: 0.0 }),
+        ("Bandsperre", Step::Bandstop { lo: 45.0, hi: 55.0, order: 2 }),
+        ("Nullabgleich", Step::Zero(ZeroRef::FirstN(100))),
         ("Trend entfernen", Step::Detrend),
+        ("Skalieren", Step::Scale { factor: 1.0, offset: 0.0 }),
+        ("Auf 0 bis 1 normieren", Step::Normalize),
+        ("Betrag", Step::Abs),
+        ("Gleitender Effektivwert", Step::Rms(101)),
         ("Ableitung", Step::Derivative),
         ("Integral", Step::Integral),
     ];
+    /// Überschrift und Zahl der Einträge aus `ALL` im Menü
+    pub const GROUPS: [(&'static str, usize); 4] = [("Glätten", 5), ("Frequenzfilter", 4), ("Anpassen", 5), ("Umrechnen", 3)];
+
+    /// Grenzfrequenzen passend zur Abtastrate, damit ein neuer Filter sofort wirkt.
+    pub fn tuned(mut self, rate: Option<f64>) -> Self {
+        let Some(rate) = rate.filter(|r| r.is_finite() && *r > 0.0) else { return self };
+        let nice = |v: f64| {
+            let d = 10f64.powf(v.log10().floor());
+            (v / d).round() * d
+        };
+        match &mut self {
+            Step::Lowpass { hz, .. } => *hz = nice(rate / 20.0),
+            Step::Highpass { hz, .. } => *hz = nice(rate / 200.0),
+            Step::Bandpass { lo, hi, .. } => (*lo, *hi) = (nice(rate / 200.0), nice(rate / 20.0)),
+            Step::Bandstop { lo, hi, .. } if rate / 2.0 <= 55.0 => (*lo, *hi) = (nice(rate / 20.0), nice(rate / 10.0)),
+            _ => {}
+        }
+        self
+    }
 
     pub fn name(&self) -> &'static str {
         let same = |s: &Step| std::mem::discriminant(s) == std::mem::discriminant(self);
@@ -53,7 +87,7 @@ impl Step {
     }
 
     pub fn needs_rate(&self) -> bool {
-        matches!(self, Step::Lowpass { .. } | Step::Highpass { .. } | Step::Bandpass { .. })
+        matches!(self, Step::Lowpass { .. } | Step::Highpass { .. } | Step::Bandpass { .. } | Step::Bandstop { .. })
     }
 }
 
@@ -110,6 +144,41 @@ pub fn apply(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64) -> Result<(
                 filtfilt(y, &butter(lo, rate, order, true)?);
                 filtfilt(y, &butter(hi, rate, order, false)?);
             }
+            Step::Bandstop { lo, hi, order } => {
+                if lo >= hi {
+                    return Err("Bandsperre: untere Grenze muss kleiner als die obere sein".into());
+                }
+                filtfilt(y, &bandstop(lo, hi, rate, order)?);
+            }
+            Step::Exponential(a) => {
+                let a = a.clamp(1e-6, 1.0);
+                let mut s = y[0];
+                y.iter_mut().for_each(|v| {
+                    s += a * (*v - s);
+                    *v = s;
+                });
+            }
+            Step::Hampel { window, sigma } => {
+                let mid = median(y, window);
+                let dev: Vec<f64> = y.iter().zip(&mid).map(|(a, b)| (a - b).abs()).collect();
+                let mad = median(&dev, window);
+                for i in 0..y.len() {
+                    if dev[i] > sigma * 1.4826 * mad[i] {
+                        y[i] = mid[i];
+                    }
+                }
+            }
+            Step::Rms(n) => {
+                let sq: Vec<f64> = y.iter().map(|v| v * v).collect();
+                *y = moving_avg(&sq, n).into_iter().map(|v| v.max(0.0).sqrt()).collect();
+            }
+            Step::Abs => y.iter_mut().for_each(|v| *v = v.abs()),
+            Step::Normalize => {
+                let (a, b) = y.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |s, v| (s.0.min(*v), s.1.max(*v)));
+                if b > a {
+                    y.iter_mut().for_each(|v| *v = (*v - a) / (b - a));
+                }
+            }
             Step::Scale { factor, offset } => y.iter_mut().for_each(|v| *v = *v * factor + offset),
             Step::Detrend => {
                 let (a, b) = line_fit(x, y);
@@ -137,6 +206,30 @@ pub fn apply(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Amplitudenspektrum (Hann-Fenster, Mittelwert abgezogen): Frequenzen und Amplituden.
+/// Sehr lange Reihen werden abschnittsweise gemittelt.
+pub fn spectrum(y: &[f64], rate: f64) -> Option<(Vec<f64>, Vec<f64>)> {
+    let mut y = y.to_vec();
+    if !(rate.is_finite() && rate > 0.0) || y.len() < 4 || !fill_gaps(&mut y) {
+        return None;
+    }
+    let n = y.len().min(1 << 18);
+    let fft = FftPlanner::new().plan_fft_forward(n);
+    let win: Vec<f64> = (0..n).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / n as f64).cos()).collect();
+    let norm = 2.0 / win.iter().sum::<f64>();
+    let mut sum = vec![0.0; n / 2 + 1];
+    let mut parts = 0.0;
+    for s in (0..=y.len() - n).step_by(n / 2).map(|a| &y[a..a + n]) {
+        let m = s.iter().sum::<f64>() / n as f64;
+        let mut c: Vec<Complex64> = s.iter().zip(&win).map(|(v, w)| Complex64::new((v - m) * w, 0.0)).collect();
+        fft.process(&mut c);
+        sum.iter_mut().zip(&c).for_each(|(s, c)| *s += c.norm_sqr());
+        parts += 1.0;
+    }
+    let amp = sum.iter().map(|s: &f64| (s / parts).sqrt() * norm).collect();
+    Some(((0..=n / 2).map(|i| i as f64 * rate / n as f64).collect(), amp))
 }
 
 /// Überbrückt Lücken linear. `false`, wenn kein einziger Wert gültig ist.
@@ -298,6 +391,32 @@ pub fn butter(hz: f64, rate: f64, order: usize, high: bool) -> Result<Vec<Biquad
         let d = 1.0 + k;
         let b = if high { [1.0 / d, -1.0 / d, 0.0] } else { [k / d, k / d, 0.0] };
         out.push(Biquad { b, a: [(k - 1.0) / d, 0.0] });
+    }
+    Ok(out)
+}
+
+/// Butterworth-Bandsperre, ebenfalls mit −3 dB an den Grenzen nach Vor- und Rückwärtslauf.
+fn bandstop(lo: f64, hi: f64, rate: f64, order: usize) -> Result<Vec<Biquad>, String> {
+    butter(lo, rate, 1, false)?; // prüft die Grenzen
+    butter(hi, rate, 1, false)?;
+    let n = order.clamp(1, 8);
+    let (a, b) = ((PI * lo / rate).tan(), (PI * hi / rate).tan());
+    let (w2, width) = (a * b, (b - a) * (2f64.sqrt() - 1.0).powf(1.0 / (2 * n) as f64));
+    // Nenner s² + c1·s + c0, Nullstellen bei der Mittenfrequenz
+    let section = |c1: f64, c0: f64| {
+        let d = 1.0 + c1 + c0;
+        let (p, q) = ((1.0 + w2) / d, 2.0 * (w2 - 1.0) / d);
+        Biquad { b: [p, q, p], a: [2.0 * (c0 - 1.0) / d, (1.0 - c1 + c0) / d] }
+    };
+    let mut out = vec![];
+    for k in 0..n / 2 {
+        let pole = Complex64::from_polar(1.0, PI / 2.0 + PI * (2 * k + 1) as f64 / (2 * n) as f64);
+        let m = width / pole / 2.0;
+        let root = (m * m - w2).sqrt();
+        out.extend([m + root, m - root].map(|r| section(-2.0 * r.re, r.norm_sqr())));
+    }
+    if n % 2 == 1 {
+        out.push(section(width, w2));
     }
     Ok(out)
 }
@@ -488,6 +607,27 @@ mod tests {
         }
         assert!(butter(600.0, 1000.0, 2, false).is_err());
         assert!(butter(1.0, f64::NAN, 2, false).is_err());
+    }
+
+    #[test]
+    fn sperre_spektrum_und_ausreisser() {
+        let stop = Step::Bandstop { lo: 40.0, hi: 60.0, order: 4 };
+        assert!(gain(49.0, stop) < 0.01 && gain(5.0, stop) > 0.99 && gain(300.0, stop) > 0.99, "{}", gain(49.0, stop));
+        for order in 1..=8 {
+            let s = Step::Bandstop { lo: 40.0, hi: 60.0, order };
+            assert!((gain(40.0, s) - 0.5f64.sqrt()).abs() < 0.01 && (gain(60.0, s) - 0.5f64.sqrt()).abs() < 0.01, "{order}");
+        }
+        let x = xs(10_000, 1000.0);
+        let y: Vec<f64> = sine(&x, 50.0).iter().zip(sine(&x, 120.0)).map(|(a, b)| 3.0 * a + b + 7.0).collect();
+        let (f, a) = spectrum(&y, 1000.0).unwrap();
+        let at = |hz: f64| a[f.iter().position(|v| (v - hz).abs() < 1e-9).unwrap()];
+        assert!((at(50.0) - 3.0).abs() < 0.01 && (at(120.0) - 1.0).abs() < 0.01 && at(200.0) < 0.001);
+        let mut y: Vec<f64> = (0..100).map(|i| (i as f64 * 0.1).sin()).collect();
+        let clean = y.clone();
+        y[40] = 99.0;
+        apply(&x[..100], &mut y, &[Step::Hampel { window: 11, sigma: 4.0 }], 1.0).unwrap();
+        assert!(y.iter().zip(&clean).all(|(a, b)| (a - b).abs() < 0.2));
+        assert_eq!(Step::GROUPS.iter().map(|g| g.1).sum::<usize>(), Step::ALL.len());
     }
 
     #[test]

@@ -2,6 +2,7 @@ pub mod app;
 mod chart;
 mod colors;
 mod gpu;
+mod import;
 mod surface;
 mod table;
 #[cfg(test)]

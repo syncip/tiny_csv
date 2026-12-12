@@ -1,9 +1,10 @@
+pub mod calc;
 pub mod detect;
 pub mod doc;
-pub mod formula;
 pub mod grid;
 pub mod job;
+pub mod layout;
 pub mod parse;
 pub mod save;
+pub mod timefmt;
 pub mod view;
-pub mod layout;

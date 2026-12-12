@@ -2817,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "tiny_csv"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -2831,6 +2831,7 @@ dependencies = [
  "rfd",
  "rustfft",
  "serde",
+ "serde_json",
  "sysinfo",
  "tempfile",
  "velopack",

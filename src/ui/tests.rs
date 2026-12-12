@@ -102,16 +102,20 @@ fn tabelle_bearbeiten() {
 }
 
 fn settle(b: &mut Bench, c: &mut Chart, d: &Document) {
+    settle_all(b, c, &[d]);
+}
+
+fn settle_all(b: &mut Bench, c: &mut Chart, d: &[&Document]) {
     for _ in 0..200 {
-        c.update(&[d]);
-        b.frame(vec![], Modifiers::NONE, &mut |ui| c.show(ui, &[d], false));
+        c.update(d);
+        b.frame(vec![], Modifiers::NONE, &mut |ui| c.show(ui, d, false));
         if !c.busy() {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     for _ in 0..4 {
-        b.frame(vec![], Modifiers::NONE, &mut |ui| c.show(ui, &[d], false));
+        b.frame(vec![], Modifiers::NONE, &mut |ui| c.show(ui, d, false));
     }
 }
 
@@ -120,7 +124,7 @@ fn kurve_mit_der_maus_verschieben() {
     let (_t, d) = doc(&kurve());
     let mut b = Bench::new();
     let mut c = Chart::default();
-    c.toggle(&d, 1);
+    c.toggle(&[&d], d.id, 1);
     settle(&mut b, &mut c, &d);
     let (p, q) = (pos2(500.0, 350.0), pos2(600.0, 300.0));
     // Ohne Umschalttaste bewegt sich nur die Ansicht.
@@ -140,8 +144,8 @@ fn diagrammformen_und_vorverarbeitung() {
     let (_t, mut d) = doc(&kurve());
     let mut b = Bench::new();
     let mut c = Chart::default();
-    c.toggle(&d, 1);
-    for form in [Form::Line, Form::Scatter, Form::Bar, Form::Histogram] {
+    c.toggle(&[&d], d.id, 1);
+    for form in [Form::Line, Form::Scatter, Form::Bar, Form::Histogram, Form::Spectrum] {
         c.form = form;
         settle(&mut b, &mut c, &d);
         b.frame(vec![], Modifiers::NONE, &mut |ui| {
@@ -253,9 +257,169 @@ fn diagramm_mit_datum_und_uhrzeit() {
     let (_t, d) = doc(text);
     let mut b = Bench::new();
     let mut c = Chart::default();
-    c.toggle(&d, 2);
+    c.toggle(&[&d], d.id, 2);
     settle(&mut b, &mut c, &d);
     assert_eq!(c.default_x[&d.id], Axis::Pair(d.view.col_src(0), d.view.col_src(1)));
     let x = c.series[0].curve_x().unwrap();
     assert_eq!((x[1] - x[0], x[2] - x[1]), (1.0, 1.0));
+}
+
+/// Kopf in Zeile 1, Parameterblock, Messwerte ab Zeile 22; Plateau mit steilem Abfall bei `knick`.
+fn versuch(rows: usize, knick: f64, hoehe: f64) -> String {
+    let mut s = String::from("CSV.Datum;CSV.Zeitstempel;CSV.Position;CSV.Kraft\nBlock START;***;0.000;0.000\n");
+    (0..18).for_each(|i| s += &format!("Parameter {i};{}.000;0.000;0.000\n", i * 600));
+    s += "Block ENDE;***;0.000;0.000\n";
+    for i in 0..rows {
+        let y = if (i as f64) < knick { hoehe } else { (hoehe - (i as f64 - knick) * 12.0).max(0.0) };
+        s += &format!("17.08.2026;08:55:{:02}:{:03};{}.5;{y:.3}\n", i / 100 % 60, i % 100 * 10, i);
+    }
+    s
+}
+
+#[test]
+fn zwei_dateien_liegen_aufeinander() {
+    let ((_a, d1), (_b, d2), (_c, d3)) = (doc(&versuch(230, 150.0, 200.0)), doc(&versuch(260, 160.0, 195.0)), doc(&versuch(240, 155.0, 190.0)));
+    assert_eq!((d1.view.fmt.header_row, d1.view.fmt.data_start, d1.view.n_data_rows()), (Some(0), 21, 230));
+    let mut b = Bench::new();
+    let mut c = Chart::default();
+    let two = [&d1, &d2];
+    // Ein Haken genügt für beide Dateien.
+    assert!(c.toggle(&two, d1.id, 3).is_empty());
+    settle_all(&mut b, &mut c, &two);
+    assert_eq!(c.series.len(), 2);
+    // Auch nach dem Wechsel der X-Achse passt die Ansicht zu den neuen Werten.
+    c.set_x(&two, d2.id, Axis::Row);
+    settle_all(&mut b, &mut c, &two);
+    for (s, n) in c.series.iter().zip([230.0, 260.0]) {
+        let l = s.limits().unwrap();
+        assert_eq!((l[0], l[1]), (1.0, n));
+    }
+    let v = c.shown_bounds();
+    assert!(v[0] > -10.0 && v[1] < 270.0 && v[3] < 220.0, "{v:?}");
+    // Eine später geöffnete Datei übernimmt Spalte, X-Achse und Vorverarbeitung.
+    let steps = vec![crate::dsp::Step::MovingAvg(5)];
+    c.set_steps(0, steps.clone());
+    let three = [&d1, &d2, &d3];
+    settle_all(&mut b, &mut c, &three);
+    assert_eq!(c.series.len(), 3);
+    assert!(c.series.iter().all(|s| s.steps == steps));
+    assert_eq!(c.default_x[&d3.id], Axis::Row);
+    // „Nur diese Datei“ lässt die anderen in Ruhe, auch nach dem Zurückschalten.
+    c.set_all(&three, d1.id, false);
+    c.set_steps(0, vec![]);
+    assert_eq!(c.series[1].steps, steps);
+    c.set_all(&three, d1.id, true);
+    c.set_steps(1, vec![crate::dsp::Step::Abs]);
+    assert_eq!((c.series[0].steps.len(), c.series[2].steps.len()), (0, 1));
+    assert_eq!(c.series[2].steps, c.series[1].steps);
+    c.toggle(&three, d1.id, 3);
+    assert!(c.series.is_empty());
+}
+
+#[test]
+fn zoomen_mit_dem_mausrad() {
+    let (_t, d) = doc(&kurve());
+    let mut b = Bench::new();
+    let mut c = Chart::default();
+    c.toggle(&[&d], d.id, 1);
+    settle(&mut b, &mut c, &d);
+    let wheel = |b: &mut Bench, c: &mut Chart, m: Modifiers| {
+        b.frame(vec![Event::PointerMoved(pos2(500.0, 350.0))], m, &mut |ui| c.show(ui, &[&d], false));
+        let e = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 120.0), modifiers: m, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown };
+        b.frame(vec![e], m, &mut |ui| c.show(ui, &[&d], false));
+        for _ in 0..20 {
+            b.frame(vec![], m, &mut |ui| c.show(ui, &[&d], false));
+        }
+        c.shown_bounds()
+    };
+    let size = |v: [f64; 4]| (v[1] - v[0], v[3] - v[2]);
+    let v0 = size(c.shown_bounds());
+    let v1 = size(wheel(&mut b, &mut c, Modifiers::NONE));
+    assert!(v1.0 < v0.0 * 0.8 && v1.1 < v0.1 * 0.8, "{v0:?} {v1:?}");
+    let v2 = size(wheel(&mut b, &mut c, Modifiers::COMMAND));
+    assert!(v2.0 < v1.0 * 0.95 && (v2.1 / v1.1 - 1.0).abs() < 1e-6, "Strg zoomt nur X: {v1:?} {v2:?}");
+    let v3 = size(wheel(&mut b, &mut c, Modifiers::SHIFT));
+    assert!(v3.1 < v2.1 * 0.95 && (v3.0 / v2.0 - 1.0).abs() < 1e-6, "Umschalt zoomt nur Y: {v2:?} {v3:?}");
+}
+
+#[test]
+fn einrasten_an_knicken() {
+    let ((_a, d1), (_b, d2)) = (doc(&versuch(230, 150.0, 200.0)), doc(&versuch(260, 170.0, 190.0)));
+    let docs = [&d1, &d2];
+    let mut b = Bench::new();
+    let mut c = Chart::default();
+    c.toggle(&docs, d1.id, 3);
+    c.set_x(&docs, d1.id, Axis::Row);
+    settle_all(&mut b, &mut c, &docs);
+    // Knick der zweiten Kurve: Zeile 171, Höhe 190. Ziel: Zeile 151, Höhe 200.
+    let v = c.shown_bounds();
+    let size = vec2(914.0, 640.0);
+    let px = |dx: f64, dy: f64| vec2((dx / (v[1] - v[0])) as f32 * size.x, -(dy / (v[3] - v[2])) as f32 * size.y);
+    let start = pos2(78.0 + ((60.0 - v[0]) / (v[1] - v[0])) as f32 * size.x, 8.0 + ((v[3] - 190.0) / (v[3] - v[2])) as f32 * size.y);
+    b.drag(start, start + px(-20.0, 10.0) + vec2(5.0, 4.0), Modifiers::SHIFT, &mut |ui| c.show(ui, &docs, false));
+    let s = c.series.iter().find(|s| s.doc == d2.id).unwrap();
+    assert!((s.dx + 20.0).abs() < 0.01 && (s.dy - 10.0).abs() < 0.01, "{} {}", s.dx, s.dy);
+    // Mit der Alt-Taste bleibt die Kurve, wo die Maus sie hinlegt.
+    let alt = Modifiers { alt: true, shift: true, ..Default::default() };
+    let at = start + px(-20.0, 10.0);
+    b.drag(at, at + vec2(9.0, 5.0), alt, &mut |ui| c.show(ui, &docs, false));
+    let moved: Vec<f64> = c.series.iter().map(|s| s.dx).collect();
+    assert!(moved.iter().any(|x| (x + 20.0).abs() > 0.3 && x.abs() > 0.3), "{moved:?}");
+}
+
+#[test]
+fn formel_mit_der_maus() {
+    let (_t, mut d) = doc(&kurve());
+    let mut st = TableState::default();
+    let mut b = Bench::new();
+    {
+        let mut ui = |ui: &mut Ui| {
+            table::show(ui, &mut d, &mut st);
+        };
+        b.frame(vec![], Modifiers::NONE, &mut ui);
+        b.click(pos2(100.0, 110.0), &mut ui); // A4
+        b.frame(vec![Event::Text("=".into())], Modifiers::NONE, &mut ui);
+        b.frame(vec![], Modifiers::NONE, &mut ui);
+        b.frame(vec![Event::Text("SUMME(".into())], Modifiers::NONE, &mut ui);
+        // Zellen B5 bis B7 mit der Maus aufziehen
+        b.drag(pos2(170.0, 130.0), pos2(170.0, 172.0), Modifiers::NONE, &mut ui);
+        b.frame(vec![], Modifiers::NONE, &mut ui);
+        b.frame(vec![Event::Text(")".into())], Modifiers::NONE, &mut ui);
+        b.key(Key::Enter, Modifiers::NONE, &mut ui);
+    }
+    d.recalc();
+    assert_eq!(d.cell_formula(3, 0).map(|f| f.0), Some("=SUMME(B5:B7)".into()));
+    assert_eq!(d.view.cell(3, 0), "24");
+}
+
+#[test]
+fn einlesemenue_und_gemerkte_einstellungen() {
+    use super::import::{Import, Profile, signature};
+    use crate::core::timefmt::Pattern;
+    use crate::core::view::ColType;
+    let text = |n: usize| {
+        let mut s = String::from("Kennung;x\nStempel;Wert\n");
+        (0..n).for_each(|i| s += &format!("2026~08~17 08h{:02};{i},5\n", i % 60));
+        s
+    };
+    let ((_a, d1), (_b, mut d2)) = (doc(&text(40)), doc(&text(70)));
+    assert_eq!(signature(&d1), signature(&d2));
+    let mut b = Bench::new();
+    let mut m = Import::new(&d1, Some(0), true);
+    let mut got = None;
+    // Das Fenster zeichnet ohne Fehler und wendet ohne Klick nichts an.
+    for _ in 0..3 {
+        b.frame(vec![], Modifiers::NONE, &mut |ui| got = m.ui(ui, &d1, &[d1.id, d2.id]));
+    }
+    assert!(got.is_none());
+    let mut r = m.read_as(&d1);
+    let p = Pattern::new("JJJJ~MM~TT hh'h'mm").unwrap();
+    r.types = vec![("Stempel".into(), ColType { kind: p.kind, pattern: Some(std::sync::Arc::new(p)) })];
+    // Über die Einstellungsdatei gespeichert und auf die zweite Datei angewendet
+    let json = serde_json::to_string(&r.profile(&d1.detected)).unwrap();
+    let r = serde_json::from_str::<Profile>(&json).unwrap().read_as(d2.id);
+    d2.set_format(r.format_for(&d2.view.fmt));
+    d2.set_types(r.types.into_iter().map(|(_, t)| (d1.view.col_src(0), Some(t))));
+    let v = d2.view.cell_values(d2.view.fmt.data_start..d2.view.fmt.data_start + 2, 0..1);
+    assert_eq!(v[1] - v[0], 60.0);
 }

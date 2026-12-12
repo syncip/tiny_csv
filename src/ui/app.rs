@@ -2,14 +2,16 @@
 
 use super::chart::{Chart, Request};
 use super::gpu::Renderer;
+use super::import::{self, Import, Profile, ReadAs};
 use super::surface::Surface;
 use super::table::{self, Action, TableState};
-use crate::core::detect::{Enc, Format};
+use crate::core::calc::{self, Names, Results};
+use crate::core::detect::Enc;
 use crate::core::doc::Document;
-use crate::core::formula;
 use crate::core::job::{Job, Poll};
 use crate::core::save::{self, SaveOpts};
-use crate::core::view::{Axis, ColSrc, Rule};
+use crate::core::view::{Axis, ColSrc, ColType, Data, Rule};
+use crate::dsp::{self, Step};
 use crate::update::Updater;
 use eframe::egui::{self, Align, Color32, ComboBox, Context, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui};
 use serde::{Deserialize, Serialize};
@@ -31,11 +33,13 @@ enum Mode {
 struct Settings {
     recent: Vec<PathBuf>,
     auto_update: bool,
+    /// Gemerkte Einleseeinstellungen je Aufbau
+    profiles: HashMap<String, Profile>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { recent: vec![], auto_update: true }
+        Self { recent: vec![], auto_update: true, profiles: HashMap::new() }
     }
 }
 
@@ -43,6 +47,17 @@ struct Open {
     doc: Document,
     table: TableState,
     surface: Option<Surface>,
+    /// Aufbau der Datei, sobald sie gelesen ist
+    signature: Option<String>,
+    /// Spaltentypen, die nach dem Einlesen zu setzen sind
+    types: Option<Vec<(String, ColType)>>,
+    calc: Option<(u64, Job<Option<Results>>)>,
+}
+
+impl Open {
+    fn new(doc: Document) -> Self {
+        Self { doc, table: TableState::default(), surface: None, signature: None, types: None, calc: None }
+    }
 }
 
 struct SaveDone {
@@ -50,6 +65,7 @@ struct SaveDone {
     path: PathBuf,
     /// Zum Originalpfad gespeichert: Datei danach neu öffnen
     reopen: bool,
+    rev: u64,
     order: Vec<ColSrc>,
     result: Result<Option<PathBuf>, String>,
 }
@@ -72,6 +88,34 @@ struct FormulaDialog {
     error: Option<String>,
 }
 
+struct FilterDialog {
+    doc: u64,
+    col: usize,
+    steps: Vec<Step>,
+    rate: Option<f64>,
+    replace: bool,
+    error: Option<String>,
+}
+
+/// Läuft im Hintergrund und wird als Spalte eingesetzt.
+struct Computing {
+    doc: u64,
+    rev: u64,
+    at: usize,
+    replace: bool,
+    name: String,
+    unit: String,
+    job: Job<Option<Result<Vec<f64>, String>>>,
+}
+
+/// Formelzeile über der Tabelle
+#[derive(Default)]
+struct FormulaBar {
+    at: (u64, u64, usize),
+    text: String,
+    editing: bool,
+}
+
 #[derive(Default)]
 struct FindBar {
     open: bool,
@@ -89,7 +133,7 @@ enum Confirm {
     CloseDoc(u64),
     Quit,
     Restart,
-    Reparse(u64, Format),
+    Reparse(ReadAs),
 }
 
 pub struct App {
@@ -105,12 +149,14 @@ pub struct App {
 
     opening: Vec<Job<(PathBuf, Result<Document, String>)>>,
     saving: Option<Job<SaveDone>>,
-    computing: Option<(u64, u64, FormulaDialog, Job<Option<Vec<f64>>>)>,
+    computing: Option<Computing>,
     leftovers: Vec<PathBuf>,
 
     export: Option<ExportDialog>,
     formula: Option<FormulaDialog>,
-    format: Option<(u64, Format)>,
+    filter: Option<FilterDialog>,
+    bar: FormulaBar,
+    import: Option<Import>,
     find: FindBar,
     confirm: Option<Confirm>,
     about: bool,
@@ -176,11 +222,12 @@ fn delim_name(d: u8) -> &'static str {
         b',' => "Komma ,",
         b'\t' => "Tabulator",
         b'|' => "Senkrechter Strich |",
-        _ => "Leerzeichen",
+        b' ' => "Leerzeichen",
+        _ => "Eigenes",
     }
 }
 
-fn delim_combo(ui: &mut Ui, id: &str, d: &mut u8) {
+pub(super) fn delim_combo(ui: &mut Ui, id: &str, d: &mut u8) {
     ComboBox::from_id_salt(id).selected_text(delim_name(*d)).show_ui(ui, |ui| {
         for x in crate::core::detect::DELIMS {
             ui.selectable_value(d, x, delim_name(x));
@@ -188,7 +235,7 @@ fn delim_combo(ui: &mut Ui, id: &str, d: &mut u8) {
     });
 }
 
-fn decimal_combo(ui: &mut Ui, id: &str, d: &mut u8) {
+pub(super) fn decimal_combo(ui: &mut Ui, id: &str, d: &mut u8) {
     let name = |d| if d == b',' { "Komma 1,5" } else { "Punkt 1.5" };
     ComboBox::from_id_salt(id).selected_text(name(*d)).show_ui(ui, |ui| {
         ui.selectable_value(d, b',', name(b','));
@@ -196,7 +243,7 @@ fn decimal_combo(ui: &mut Ui, id: &str, d: &mut u8) {
     });
 }
 
-fn enc_combo(ui: &mut Ui, id: &str, e: &mut Enc) {
+pub(super) fn enc_combo(ui: &mut Ui, id: &str, e: &mut Enc) {
     let name = |e| if e == Enc::Utf8 { "UTF-8" } else { "ANSI (Windows-1252)" };
     ComboBox::from_id_salt(id).selected_text(name(*e)).show_ui(ui, |ui| {
         for x in [Enc::Utf8, Enc::Cp1252] {
@@ -254,7 +301,9 @@ impl App {
             leftovers: vec![],
             export: None,
             formula: None,
-            format: None,
+            filter: None,
+            bar: FormulaBar::default(),
+            import: None,
             find: FindBar::default(),
             confirm: None,
             about: false,
@@ -334,7 +383,11 @@ impl App {
             self.fail("Bitte warte, bis die laufende Aufgabe fertig ist.");
             return;
         }
-        let (v, id) = (d.view.clone(), d.id);
+        if d.calc_pending() {
+            self.fail("Die Formeln werden noch gerechnet. Bitte gleich noch einmal speichern.");
+            return;
+        }
+        let (v, id, rev) = (d.view.clone(), d.id, d.revision);
         let plain = opts.rows.is_none() && opts.cols.is_none() && opts.step == 1 && opts.meta;
         let reopen = path == d.path;
         if !plain && reopen {
@@ -348,7 +401,7 @@ impl App {
         let order = (0..v.n_cols()).map(|c| v.col_src(c)).collect();
         self.saving = Some(Job::spawn("Speichern", move |p| {
             let result = save::save(&v, &path, &opts, p).map_err(|e| e.to_string());
-            SaveDone { doc: id, path, reopen, order, result }
+            SaveDone { doc: id, path, reopen, rev, order, result }
         }));
     }
 
@@ -377,7 +430,7 @@ impl App {
                 self.settings.recent.retain(|r| *r != p);
                 self.settings.recent.insert(0, p);
                 self.settings.recent.truncate(12);
-                self.open.push(Open { doc, table: TableState::default(), surface: None });
+                self.open.push(Open::new(doc));
                 false
             }
             Poll::Ready((p, Err(e))) => {
@@ -399,16 +452,14 @@ impl App {
             }
             _ => {}
         }
-        match self.computing.as_ref().map(|c| c.3.poll()) {
+        match self.computing.as_ref().map(|c| c.job.poll()) {
             Some(Poll::Ready(v)) => {
-                let (id, rev, f, _) = self.computing.take().unwrap();
-                match (self.pos(id), v) {
-                    (Some(i), Some(v)) if self.open[i].doc.revision == rev => {
-                        let d = &mut self.open[i].doc;
-                        let unit = if f.replace { d.view.col_unit(f.col) } else { String::new() };
-                        let at = if f.replace { f.col } else { f.col + 1 };
-                        d.put_column(at, f.replace, &f.name, &unit, Some(&v));
-                        self.say(format!("Spalte „{}“ berechnet.", f.name));
+                let c = self.computing.take().unwrap();
+                match (self.pos(c.doc), v) {
+                    (Some(_), Some(Err(e))) => self.fail(e),
+                    (Some(i), Some(Ok(v))) if self.open[i].doc.revision == c.rev => {
+                        self.open[i].doc.put_column(c.at, c.replace, &c.name, &c.unit, Some(&v));
+                        self.say(format!("Spalte „{}“ berechnet.", c.name));
                     }
                     (Some(_), _) => self.fail("Die Datei wurde währenddessen geändert. Bitte erneut berechnen."),
                     _ => {}
@@ -446,8 +497,46 @@ impl App {
             _ => {}
         }
         for o in &mut self.open {
-            if o.doc.ready() {
-                o.doc.index_job = None;
+            if !o.doc.ready() {
+                continue;
+            }
+            o.doc.index_job = None;
+            if o.signature.is_none() {
+                let sig = import::signature(&o.doc);
+                if let Some(p) = self.settings.profiles.get(&sig) {
+                    let r = p.read_as(o.doc.id);
+                    o.doc.set_format(r.format_for(&o.doc.view.fmt));
+                    o.types = Some(r.types);
+                }
+                o.signature = Some(sig);
+                if !o.doc.ready() {
+                    continue;
+                }
+            }
+            if let Some(list) = o.types.take() {
+                let (names, d) = (Names::new(&o.doc.view), &mut o.doc);
+                let old: Vec<_> = d.view.types.keys().map(|c| (*c, None)).collect();
+                let new: Vec<_> = list.into_iter().filter_map(|(n, t)| Some((d.view.col_src(names.find(&n)?), Some(t)))).collect();
+                if !old.is_empty() || !new.is_empty() {
+                    d.set_types(old.into_iter().chain(new));
+                }
+                self.chart.reparsed(&o.doc);
+                o.surface = None;
+            }
+            // Formeln folgen jeder Änderung.
+            if let Some((rev, j)) = &o.calc {
+                match j.poll() {
+                    Poll::Pending if *rev == o.doc.revision => {}
+                    Poll::Ready(Some(r)) => {
+                        o.doc.apply_results(*rev, r);
+                        o.calc = None;
+                    }
+                    _ => o.calc = None,
+                }
+            }
+            if o.doc.calc_pending() && o.calc.is_none() {
+                let v = o.doc.view.clone();
+                o.calc = Some((o.doc.revision, Job::spawn("Formeln", move |p| calc::run(v, p))));
             }
         }
         // Sicherungen, die beim Speichern noch gesperrt waren
@@ -463,7 +552,7 @@ impl App {
             || self.find.job.is_some()
             || self.chart.busy()
             || self.updater.busy()
-            || self.open.iter().any(|o| !o.doc.ready());
+            || self.open.iter().any(|o| !o.doc.ready() || o.calc.is_some());
         if busy {
             ctx.request_repaint_after(Duration::from_millis(30));
         } else if !self.leftovers.is_empty() {
@@ -482,13 +571,24 @@ impl App {
                     return;
                 }
                 let Some(i) = self.pos(s.doc) else { return };
+                // Eine geladene Datei braucht nach dem Speichern kein neues Öffnen; so bleiben Formeln aktiv.
+                let v = &self.open[i].doc.view;
+                let formulas = !v.calcs.is_empty();
+                if formulas && matches!(*v.data, Data::Owned(_)) {
+                    self.open[i].doc.mark_saved(s.rev);
+                    self.say(format!("{name} gespeichert. In der Datei stehen die Ergebnisse, die Formeln bleiben bis zum Schließen aktiv."));
+                    return;
+                }
+                if formulas {
+                    self.say(format!("{name} gespeichert. Die Formeln wurden dabei zu festen Werten."));
+                }
                 let fmt = self.open[i].doc.view.fmt.clone();
                 let types = self.open[i].doc.view.types.clone();
                 match Document::open(&s.path) {
                     Ok(mut d) => {
                         d.set_format(fmt);
                         let pos = |c: &ColSrc| s.order.iter().position(|o| o == c).map(|i| ColSrc::Orig(i as u32));
-                        d.set_types(types.iter().filter_map(|(c, k)| Some((pos(c)?, Some(*k)))));
+                        d.set_types(types.iter().filter_map(|(c, k)| Some((pos(c)?, Some(k.clone())))));
                         self.chart.rebind(s.doc, &d, &s.order);
                         if self.active == s.doc {
                             self.active = d.id;
@@ -496,6 +596,7 @@ impl App {
                         self.gpu = None;
                         self.open[i].doc = d;
                         self.open[i].surface = None;
+                        self.open[i].calc = None;
                     }
                     Err(e) => self.fail(format!("Gespeichert, aber nicht wieder lesbar: {e}")),
                 }
@@ -602,6 +703,10 @@ impl App {
                 }
             }
             ui.separator();
+            let hint = "Kopfzeile, Datenbeginn, Trennzeichen, Dezimaltrenner, Datums- und Zeitformate";
+            if ui.add_enabled(ready, egui::Button::new("⚙ Einlesen")).on_hover_text(hint).clicked() {
+                self.open_import(None);
+            }
             if ui.selectable_label(self.find.open, "🔍 Suchen").on_hover_text("Strg+F").clicked() {
                 self.find.open = !self.find.open;
                 self.find.focus = self.find.open;
@@ -696,19 +801,20 @@ impl App {
     }
 
     fn status(&mut self, ui: &mut Ui) {
+        let mut import = false;
         ui.horizontal(|ui| {
             if let Some(i) = self.pos(self.active) {
                 let o = &self.open[i];
                 let (v, f) = (&o.doc.view, &o.doc.view.fmt);
                 let t = format!(
-                    "{} · {}, Dezimal{} · {}",
+                    "{} · {} · Dezimal{} · {}",
                     if f.enc == Enc::Utf8 { "UTF-8" } else { "ANSI" },
                     delim_name(f.delim),
                     if f.decimal == b',' { "komma" } else { "punkt" },
-                    f.header_row.map_or("ohne Kopfzeile".into(), |h| format!("Kopf in Zeile {}", h + 1)),
+                    f.header_row.map_or("ohne Kopfzeile".into(), |h| format!("Kopf in Zeile {}, Daten ab {}", h + 1, f.data_start + 1)),
                 );
-                if ui.button(t).on_hover_text("Einleseoptionen ändern").clicked() {
-                    self.format = Some((o.doc.id, f.clone()));
+                if ui.button(t).on_hover_text("Einlesemenü öffnen").clicked() {
+                    import = true;
                 }
                 ui.label(format!("{} Zeilen × {} Spalten · {}", thousands(v.n_rows()), thousands(v.n_cols() as u64), size_text(o.doc.size)));
                 if self.mode == Mode::Table {
@@ -732,9 +838,12 @@ impl App {
                     bar(ui, "Speichern", j.progress.fraction());
                 }
                 if let Some(c) = &self.computing {
-                    bar(ui, "Berechnen", c.3.progress.fraction());
+                    bar(ui, "Berechnen", c.job.progress.fraction());
                 }
                 if let Some(i) = self.pos(self.active) {
+                    if let Some((_, j)) = &self.open[i].calc {
+                        bar(ui, "Formeln", j.progress.fraction());
+                    }
                     if let Some(j) = &self.open[i].doc.index_job {
                         bar(ui, &j.label, j.progress.fraction());
                     }
@@ -747,6 +856,16 @@ impl App {
                 }
             });
         });
+        if import {
+            self.open_import(None);
+        }
+    }
+
+    fn open_import(&mut self, column: Option<usize>) {
+        if let Some(o) = self.pos(self.active).map(|i| &self.open[i]).filter(|o| o.doc.ready()) {
+            let known = o.signature.as_ref().is_some_and(|s| self.settings.profiles.contains_key(s));
+            self.import = Some(Import::new(&o.doc, column, known));
+        }
     }
 
     /// Kennwerte der Auswahl; große Auswahlen nur als Anzahl.
@@ -759,7 +878,7 @@ impl App {
             return head;
         }
         let key = egui::Id::unique("auswahl");
-        let state = (o.doc.id, o.doc.revision, r.start, r.end, c.start, c.end);
+        let state = (o.doc.id, o.doc.stamp, r.start, r.end, c.start, c.end);
         type Cached = ((u64, u64, u64, u64, usize, usize), String);
         if let Some((s, t)) = ui.data(|d| d.get_temp::<Cached>(key)) {
             if s == state {
@@ -786,8 +905,16 @@ impl App {
     fn column_panel(&mut self, ui: &mut Ui) {
         let Some(i) = self.pos(self.active) else { return };
         let d = &self.open[i].doc;
+        let dark = ui.visuals().dark_mode;
+        let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+        if let Some(id) = self.chart.files_ui(ui, &docs, self.active, dark) {
+            self.active = id;
+        }
         ui.heading("Spalten");
-        ui.label(RichText::new(&d.name).weak());
+        if docs.len() < 2 {
+            ui.label(RichText::new(&d.name).weak());
+        }
+        let mut missing = vec![];
         let n = d.view.n_cols();
         // Breite Dateien: Namen nur für sichtbare Einträge bilden.
         let name = |c: usize| {
@@ -796,9 +923,9 @@ impl App {
         };
         ui.label("X-Achse");
         if d.ready() {
-            let mut x = *self.chart.default_x.entry(d.id).or_insert_with(|| Chart::guess_x(d));
+            let mut x = self.chart.x_of(&docs, d);
             if super::axis_picker(ui, "diagramm", &d.view, &mut x, "Zeilennummer") {
-                self.chart.set_x(d, x);
+                missing = self.chart.set_x(&docs, d.id, x);
             }
         }
         ui.add_space(4.0);
@@ -821,22 +948,27 @@ impl App {
             }
         });
         if let Some(c) = toggle {
-            self.chart.toggle(d, c);
+            missing = self.chart.toggle(&docs, d.id, c);
+        }
+        if !missing.is_empty() {
+            self.say(format!("Diese Spalte fehlt in: {}", missing.join(", ")));
         }
     }
 
     fn table_ui(&mut self, ui: &mut Ui) {
         let Some(i) = self.pos(self.active) else { return };
+        egui::Panel::top("formelzeile").show(ui, |ui| self.formula_bar(ui, i));
         let o = &mut self.open[i];
         let actions = table::show(ui, &mut o.doc, &mut o.table);
         for a in actions {
             let d = &self.open[i].doc;
+            let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
             match a {
                 Action::PlotY(r) => {
                     let many = r.len() > 20;
                     for c in r.take(20) {
                         if !self.chart.has(d.id, d.view.col_src(c)) {
-                            self.chart.toggle(d, c);
+                            self.chart.toggle(&docs, d.id, c);
                         }
                     }
                     self.mode = Mode::Chart;
@@ -845,21 +977,121 @@ impl App {
                     }
                 }
                 Action::PlotX(s) => {
-                    self.chart.set_x(d, Axis::Col(s));
+                    self.chart.set_x(&docs, d.id, Axis::Col(s));
                     self.say("X-Achse gesetzt.");
                 }
-                Action::Formula(c) => {
-                    let name = d.view.col_name(c);
-                    self.formula = Some(FormulaDialog {
-                        doc: d.id,
-                        col: c,
-                        text: format!("[{name}]"),
-                        name: format!("{name} neu"),
-                        replace: false,
-                        error: None,
-                    });
+                Action::Formula(c) => self.formula = Some(FormulaDialog::new(d, c)),
+                Action::Filter(col) => {
+                    self.filter = Some(FilterDialog { doc: d.id, col, steps: vec![], rate: None, replace: false, error: None });
                 }
+                Action::Import(c) => self.open_import(c),
+                Action::Reparsed => self.chart.reparsed(d),
+                Action::Error(m) => self.fail(m),
                 Action::Message(m) => self.say(m),
+            }
+        }
+    }
+
+    /// Zellname, Formel oder Inhalt der aktiven Zelle und die Rechenwerkzeuge.
+    fn formula_bar(&mut self, ui: &mut Ui, i: usize) {
+        let o = &mut self.open[i];
+        let cell = (o.table.cursor.0, o.table.cursor.1);
+        let cols = o.table.selection().1;
+        let d = &mut o.doc;
+        if d.view.n_cols() == 0 || d.view.n_rows() == 0 {
+            return;
+        }
+        let in_col = cell.0 >= d.view.fmt.data_start && !d.view.is_edited(cell.0, cell.1);
+        let (mut column, mut filter, mut summary) = (false, false, None);
+        let mut error = None;
+        ui.horizontal(|ui| {
+            ui.add_sized([62.0, 20.0], egui::Label::new(RichText::new(format!("{}{}", calc::letters(cell.1), cell.0 + 1)).strong()));
+            let own = d.cell_formula(cell.0, cell.1).map(|f| (f.0, f.1.map(str::to_owned)));
+            let of_col = if own.is_none() && in_col { d.column_formula(cell.1).map(|f| (f.0, f.1.map(str::to_owned))) } else { None };
+            let at = (d.id, cell.0, cell.1);
+            let is_col = of_col.is_some();
+            let cur = own.or(of_col);
+            let shown = cur.as_ref().map_or_else(|| d.view.cell(cell.0, cell.1), |f| f.0.clone());
+            if !self.bar.editing || self.bar.at != at {
+                self.bar = FormulaBar { at, text: shown.clone(), editing: false };
+            }
+            if is_col {
+                ui.label(RichText::new("Spaltenformel").weak()).on_hover_text("Gilt für alle Zeilen dieser Spalte");
+            }
+            ui.menu_button("fx", |ui| {
+                if let Some(t) = function_menu(ui) {
+                    if !self.bar.text.starts_with('=') {
+                        self.bar.text = "=".into();
+                    }
+                    self.bar.text += &t;
+                    self.bar.editing = true;
+                }
+            })
+            .response
+            .on_hover_text("Funktionen. Eine Formel beginnt mit =, z. B. =MITTELWERT(B22:B100) oder =MAX([Spaltenname]).");
+            let w = (ui.available_width() - 470.0).max(160.0);
+            let r = ui.add(egui::TextEdit::singleline(&mut self.bar.text).desired_width(w).font(egui::TextStyle::Monospace));
+            self.bar.editing |= r.has_focus();
+            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.bar.editing = false;
+            } else if r.lost_focus() {
+                let text = self.bar.text.clone();
+                let done = if text == shown {
+                    Ok(())
+                } else if is_col && text.starts_with('=') {
+                    d.set_column_formula(cell.1, &text)
+                } else {
+                    table::commit(d, cell, text)
+                };
+                // Eine fehlerhafte Formel bleibt nach Enter zum Verbessern stehen.
+                self.bar.editing = done.is_err() && enter;
+                error = done.err();
+            }
+            if let Some(e) = cur.and_then(|f| f.1) {
+                ui.colored_label(ui.visuals().error_fg_color, "⚠").on_hover_text(e);
+            }
+            column = ui.button("➕ Berechnete Spalte").on_hover_text("Neue Spalte aus einer Formel, z. B. [Kraft] * 2").clicked();
+            filter = ui.button("∿ Filtern").on_hover_text("Glättet oder filtert die Spalte der aktiven Zelle").clicked();
+            ui.menu_button("Σ Kennwertzeile", |ui| {
+                ui.label(RichText::new(if cols.len() > 1 { "Für die markierten Spalten" } else { "Für alle Zahlenspalten" }).weak());
+                for (f, n) in [
+                    ("SUMME", "Summe"),
+                    ("MITTELWERT", "Mittelwert"),
+                    ("MIN", "Minimum"),
+                    ("MAX", "Maximum"),
+                    ("SPANNE", "Spanne"),
+                    ("MEDIAN", "Median"),
+                    ("STABW", "Standardabweichung"),
+                    ("EFFEKTIVWERT", "Effektivwert"),
+                    ("ANZAHL", "Anzahl"),
+                ] {
+                    if ui.button(n).clicked() {
+                        summary = Some((f, n));
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Fügt direkt über den Daten eine Zeile ein, die den Kennwert je Spalte berechnet.");
+        });
+        if let Some(e) = error {
+            self.fail(e);
+        }
+        let o = &mut self.open[i];
+        if column {
+            self.formula = Some(FormulaDialog::new(&o.doc, cell.1));
+        }
+        if filter {
+            self.filter = Some(FilterDialog { doc: o.doc.id, col: cell.1, steps: vec![], rate: None, replace: false, error: None });
+        }
+        if let Some((f, n)) = summary {
+            let list: Vec<usize> = if cols.len() > 1 { cols.collect() } else { (0..o.doc.view.n_cols()).collect() };
+            match if list.len() > 500 { Err("Markiere höchstens 500 Spalten.".into()) } else { o.doc.add_summary(f, n, &list) } {
+                Ok(row) => {
+                    o.table.go_to((row, cell.1));
+                    self.say(format!("Zeile „{n}“ über den Daten eingefügt."));
+                }
+                Err(e) => self.fail(e),
             }
         }
     }
@@ -887,7 +1119,8 @@ impl App {
     fn dialogs(&mut self, ctx: &Context) {
         self.export_dialog(ctx);
         self.formula_dialog(ctx);
-        self.format_dialog(ctx);
+        self.filter_dialog(ctx);
+        self.import_dialog(ctx);
         self.about_dialog(ctx);
         self.confirm_dialog(ctx);
     }
@@ -971,27 +1204,33 @@ impl App {
         let Some(mut f) = self.formula.take() else { return };
         let Some(i) = self.pos(f.doc) else { return };
         let v = &self.open[i].doc.view;
-        let n = v.n_cols();
+        let names = Names::new(v);
         let mut keep = true;
         let mut go = false;
-        window("Spalte berechnen").open(&mut keep).default_width(440.0).show(ctx, |ui| {
+        window("Berechnete Spalte").open(&mut keep).default_width(460.0).show(ctx, |ui| {
             ui.label("Formel");
             let r = ui.add(egui::TextEdit::singleline(&mut f.text).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
             go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.label(RichText::new("Beispiel: ([Kraft] - 1,5) * 9,81. Spaltennamen in [ ], zeile = Zeilennummer, pi.\nFunktionen: abs sqrt sin cos tan exp ln log runden, min(a; b) max(a; b) atan2(a; b)").weak());
-            ui.menu_button("Spalte einfügen", |ui| {
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    for c in 0..n.min(300) {
-                        let t = v.col_name(c);
-                        if ui.button(&t).clicked() {
-                            f.text += &format!("[{t}]");
+            ui.horizontal(|ui| {
+                ui.menu_button("Spalte einfügen", |ui| {
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        for k in names.keys.iter().take(500) {
+                            if ui.button(k).clicked() {
+                                f.text += &format!("[{k}]");
+                            }
                         }
+                    });
+                });
+                ui.menu_button("Funktion einfügen", |ui| {
+                    if let Some(t) = function_menu(ui) {
+                        f.text += &t;
                     }
                 });
             });
+            ui.label(RichText::new("Beispiel: ([Kraft] - B3) * 9,81. Spaltennamen in [ ], einzelne Zellen wie B3. Argumente trennt ein Semikolon.").weak());
             ui.add_space(4.0);
-            ui.radio_value(&mut f.replace, false, "Als neue Spalte rechts daneben");
-            ui.radio_value(&mut f.replace, true, format!("„{}“ ersetzen", v.col_name(f.col)));
+            ui.radio_value(&mut f.replace, false, "Als neue Spalte rechts daneben, rechnet bei Änderungen mit");
+            ui.radio_value(&mut f.replace, true, format!("„{}“ durch das Ergebnis ersetzen (einmalig)", v.col_name(f.col)));
             if !f.replace {
                 ui.horizontal(|ui| {
                     ui.label("Name");
@@ -1004,24 +1243,29 @@ impl App {
             ui.add_space(6.0);
             go |= ui.button("Berechnen").clicked();
         });
-        if go && self.computing.is_none() {
-            let names: HashMap<String, usize> = (0..n).rev().map(|c| (v.col_name(c), c)).collect();
-            match formula::parse(&f.text, &|s| names.get(s.trim()).copied()) {
-                Err(e) => f.error = Some(e),
-                Ok(p) => {
-                    if f.replace {
-                        f.name = v.col_name(f.col);
-                    }
-                    let (view, rev) = (v.clone(), self.open[i].doc.revision);
-                    let job = Job::spawn("Spalte berechnen", move |pr| {
-                        use rayon::prelude::*;
-                        let cols = view.extract(&p.cols, pr)?;
-                        let n = view.n_data_rows() as usize;
-                        Some((0..n).into_par_iter().map(|r| p.expr.eval(r, &cols)).collect())
+        if go {
+            let d = &mut self.open[i].doc;
+            let done = if !f.replace {
+                d.add_formula_col(f.col + 1, &f.name, "", &f.text)
+            } else if self.computing.is_some() {
+                Err("Es läuft noch eine Berechnung.".into())
+            } else {
+                calc::bind(&d.view, &names, &f.text).map(|_| {
+                    let (view, text) = (d.view.clone(), f.text.clone());
+                    self.computing = Some(Computing {
+                        doc: f.doc,
+                        rev: d.revision,
+                        at: f.col,
+                        replace: true,
+                        name: d.view.col_name(f.col),
+                        unit: d.view.col_unit(f.col),
+                        job: Job::spawn("Spalte berechnen", move |p| calc::column_values(&view, &text, p)),
                     });
-                    self.computing = Some((f.doc, rev, f, job));
-                    return;
-                }
+                })
+            };
+            match done {
+                Ok(()) => return,
+                Err(e) => f.error = Some(e),
             }
         }
         if keep {
@@ -1029,72 +1273,102 @@ impl App {
         }
     }
 
-    fn format_dialog(&mut self, ctx: &Context) {
-        let Some((id, mut f)) = self.format.take() else { return };
-        let Some(i) = self.pos(id) else { return };
+    fn filter_dialog(&mut self, ctx: &Context) {
+        let Some(mut f) = self.filter.take() else { return };
+        let Some(i) = self.pos(f.doc) else { return };
+        if f.col >= self.open[i].doc.view.n_cols() {
+            return;
+        }
+        let name = self.open[i].doc.view.col_name(f.col);
         let (mut keep, mut go) = (true, false);
-        window("Einleseoptionen").open(&mut keep).show(ctx, |ui| {
-            egui::Grid::new("format").num_columns(2).show(ui, |ui| {
-                ui.label("Trennzeichen");
-                delim_combo(ui, "fd", &mut f.delim);
-                ui.end_row();
-                ui.label("Dezimaltrenner");
-                decimal_combo(ui, "fz", &mut f.decimal);
-                ui.end_row();
-                ui.label("Kodierung");
-                enc_combo(ui, "fk", &mut f.enc);
-                ui.end_row();
-                for (label, r) in [("Kopfzeile", &mut f.header_row), ("Einheitenzeile", &mut f.unit_row)] {
-                    ui.label(label);
-                    ui.horizontal(|ui| {
-                        let mut on = r.is_some();
-                        if ui.checkbox(&mut on, "").changed() {
-                            *r = on.then_some(0);
-                        }
-                        if let Some(r) = r {
-                            let mut n = *r + 1;
-                            ui.label("Zeile");
-                            if ui.add(super::num(&mut n).range(1..=1_000_000)).changed() {
-                                *r = n - 1;
-                            }
-                        }
-                    });
-                    ui.end_row();
-                }
-                ui.label("Daten ab Zeile");
-                let mut n = f.data_start + 1;
-                ui.add(super::num(&mut n).range(1..=10_000_000));
-                f.data_start = n - 1;
-                ui.end_row();
-                ui.label("Textfelder");
-                ui.checkbox(&mut f.quoted_newlines, "Zeilenumbrüche in Anführungszeichen erlauben");
-                ui.end_row();
-            });
-            ui.label(RichText::new("Kopf- und Datenzeile lassen sich auch per Rechtsklick in der Tabelle festlegen.").weak());
-            ui.add_space(6.0);
-            go = ui.button("Anwenden").clicked();
+        window("Spalte filtern").open(&mut keep).default_width(340.0).show(ctx, |ui| {
+            ui.label(RichText::new(&name).strong());
+            super::chart::steps_ui(ui, &mut f.steps, f.rate);
+            if f.steps.iter().any(Step::needs_rate) {
+                ui.horizontal(|ui| {
+                    let mut auto = f.rate.is_none();
+                    if ui.checkbox(&mut auto, "Abtastrate aus der X-Achse des Diagramms").changed() {
+                        f.rate = (!auto).then_some(1000.0);
+                    }
+                    if let Some(r) = &mut f.rate {
+                        ui.add(super::num(r).range(1e-9..=1e12).suffix(" Hz"));
+                    }
+                });
+            }
+            ui.separator();
+            ui.radio_value(&mut f.replace, false, "Als neue Spalte rechts daneben");
+            ui.radio_value(&mut f.replace, true, "Spalte ersetzen");
+            if let Some(e) = &f.error {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            ui.add_space(4.0);
+            go = ui.add_enabled(!f.steps.is_empty() && self.computing.is_none(), egui::Button::new("Anwenden")).clicked();
+            ui.label(RichText::new("Mit sofortiger Vorschau geht das im Diagramm unter „Vorverarbeitung“.").weak());
         });
         if go {
-            f.header_row = f.header_row.filter(|&h| h < f.data_start);
-            f.unit_row = f.unit_row.filter(|&u| u < f.data_start);
-            let d = &mut self.open[i].doc;
-            let reparse = f.delim != d.view.fmt.delim || f.quoted_newlines != d.view.fmt.quoted_newlines;
-            if reparse && d.dirty() {
-                self.confirm = Some(Confirm::Reparse(id, f));
-            } else {
-                self.apply_format(i, f);
-            }
+            let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+            let d = docs[i];
+            let x = self.chart.x_of(&docs, d);
+            let (view, steps, rate) = (d.view.clone(), f.steps.clone(), f.rate);
+            let axes = [x, Axis::Col(d.view.col_src(f.col))];
+            self.computing = Some(Computing {
+                doc: f.doc,
+                rev: d.revision,
+                at: if f.replace { f.col } else { f.col + 1 },
+                replace: f.replace,
+                unit: d.view.col_unit(f.col),
+                name: if f.replace { name } else { format!("{name} (gefiltert)") },
+                job: Job::spawn("Spalte filtern", move |p| {
+                    let mut v = view.axis_values(&axes, p)?;
+                    let (mut y, x) = (v.pop()?, v.pop()?);
+                    let rate = rate.or_else(|| dsp::sample_rate(&x)).unwrap_or(f64::NAN);
+                    Some(dsp::apply(&x, &mut y, &steps, rate).map(|()| y))
+                }),
+            });
         } else if keep {
-            self.format = Some((id, f));
+            self.filter = Some(f);
         }
     }
 
-    fn apply_format(&mut self, i: usize, f: Format) {
-        let d = &mut self.open[i].doc;
-        d.set_format(f);
-        self.chart.default_x.remove(&d.id);
-        self.open[i].surface = None;
-        self.open[i].table = TableState::default();
+    fn import_dialog(&mut self, ctx: &Context) {
+        let Some(mut m) = self.import.take() else { return };
+        let Some(i) = self.pos(m.doc).filter(|&i| self.open[i].doc.ready()) else { return };
+        let mut keep = true;
+        let mut done = None;
+        let peers = self.chart.peers(m.doc);
+        window("Einlesen").open(&mut keep).default_width(800.0).show(ctx, |ui| done = m.ui(ui, &self.open[i].doc, &peers));
+        let Some(read) = done else {
+            if keep {
+                self.import = Some(m);
+            }
+            return;
+        };
+        let o = &self.open[i];
+        if let Some(sig) = o.signature.clone() {
+            if m.remember {
+                self.settings.profiles.insert(sig, read.profile(&o.doc.detected));
+            } else {
+                self.settings.profiles.remove(&sig);
+            }
+        }
+        let lost = |o: &Open| read.targets.contains(&o.doc.id) && o.doc.dirty() && read.reparses(&o.doc.view.fmt);
+        if self.open.iter().any(lost) {
+            self.confirm = Some(Confirm::Reparse(read));
+        } else {
+            self.apply_read(&read);
+        }
+    }
+
+    fn apply_read(&mut self, read: &ReadAs) {
+        for o in self.open.iter_mut().filter(|o| read.targets.contains(&o.doc.id)) {
+            let f = read.format_for(&o.doc.view.fmt);
+            o.doc.set_format(f);
+            o.types = Some(read.types.clone());
+            o.surface = None;
+            o.table = TableState::default();
+            // Fehlen Zeilen im Index noch, folgt der Rest nach dem Einlesen.
+            self.chart.reparsed(&o.doc);
+        }
     }
 
     fn about_dialog(&mut self, ctx: &Context) {
@@ -1152,11 +1426,7 @@ impl App {
                     Confirm::CloseDoc(id) => self.close(id),
                     Confirm::Quit => self.quit = true,
                     Confirm::Restart => self.updater.apply(),
-                    Confirm::Reparse(id, f) => {
-                        if let Some(i) = self.pos(id) {
-                            self.apply_format(i, f);
-                        }
-                    }
+                    Confirm::Reparse(read) => self.apply_read(&read),
                 }
             }
         }
@@ -1240,26 +1510,36 @@ impl App {
                 "export" => self.open_export(),
                 "info" => self.about = true,
                 "dunkel" => ctx.set_theme(egui::Theme::Dark),
-                "format" => self.format = Some((self.active, self.open[0].doc.view.fmt.clone())),
+                "format" => self.open_import(None),
                 "formel" => {
-                    let (doc, col) = (self.active, 1);
-                    let (text, name) = ("([Kraft] - 1,5) * 9,81".into(), "Kraft neu".into());
-                    self.formula = Some(FormulaDialog { doc, col, text, name, replace: false, error: None });
+                    let mut f = FormulaDialog::new(&self.open[0].doc, 1);
+                    f.text = "([Kraft] - 1,5) * 9,81".into();
+                    self.formula = Some(f);
+                }
+                "rechnen" => {
+                    self.mode = Mode::Table;
+                    self.active = self.open[0].doc.id;
+                    let o = &mut self.open[0];
+                    let cols: Vec<usize> = (0..o.doc.view.n_cols()).collect();
+                    let _ = o.doc.add_formula_col(2, "Kraft doppelt", "", "GLATT([Kraft]; 21) * 2");
+                    let row = o.doc.add_summary("MITTELWERT", "Mittelwert", &cols).unwrap_or(0);
+                    let _ = o.doc.add_summary("MAX", "Maximum", &cols);
+                    o.table.go_to((row, 1));
                 }
                 _ => {}
             }
             if self.mode == Mode::Chart {
-                for o in &self.open {
-                    self.chart.toggle(&o.doc, 1);
-                    if mode == "getrennt" {
-                        self.chart.toggle(&o.doc, 3);
-                    }
+                let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+                self.chart.toggle(&docs, self.active, 1);
+                if matches!(mode.as_str(), "getrennt" | "spalten") {
+                    self.chart.toggle(&docs, self.active, 3);
                 }
                 self.chart.demo(&mode);
                 self.chart.form = match mode.as_str() {
                     "punkte" => super::chart::Form::Scatter,
                     "balken" => super::chart::Form::Bar,
                     "histogramm" => super::chart::Form::Histogram,
+                    "spektrum" => super::chart::Form::Spectrum,
                     _ => super::chart::Form::Line,
                 };
             }
@@ -1277,6 +1557,29 @@ impl App {
             self.request_image(ctx);
         }
     }
+}
+
+impl FormulaDialog {
+    fn new(d: &Document, col: usize) -> Self {
+        let names = Names::new(&d.view);
+        let name = names.keys.get(col).cloned().unwrap_or_default();
+        Self { doc: d.id, col, text: format!("[{name}]"), name: format!("{name} neu"), replace: false, error: None }
+    }
+}
+
+/// Funktionsübersicht; liefert den Text der angeklickten Funktion.
+fn function_menu(ui: &mut Ui) -> Option<String> {
+    let mut pick = None;
+    for (group, list) in calc::HELP {
+        ui.menu_button(*group, |ui| {
+            for (f, hint) in *list {
+                if ui.button(RichText::new(*f).monospace()).on_hover_text(*hint).clicked() {
+                    pick = Some((*f).to_owned());
+                }
+            }
+        });
+    }
+    pick
 }
 
 fn window(title: &str) -> egui::Window<'_> {
@@ -1358,7 +1661,8 @@ impl eframe::App for App {
                 Mode::Table => self.table_ui(ui),
                 Mode::Chart => {
                     ui.horizontal_wrapped(|ui| {
-                        self.chart.toolbar(ui);
+                        let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+                        self.chart.toolbar(ui, &docs);
                         ui.separator();
                         ui.toggle_value(&mut self.split, "Tabelle einblenden");
                     });

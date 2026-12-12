@@ -376,10 +376,97 @@ fn spaltentyp_festlegen() {
     let p = Progress::default();
     let t = d.view.axis_values(&[Axis::Pair(a, b)], &p).unwrap().remove(0);
     assert_eq!((t[1] - t[0], t[2] - t[1]), (2.0, 2.0), "als Datum + Uhrzeit auch ohne festgelegten Typ");
-    d.set_types([(a, Some(K::Date)), (b, Some(K::Clock))]);
+    d.set_types([(a, Some(K::Date.into())), (b, Some(K::Clock.into()))]);
     assert!(!d.dirty(), "Typen ändern die Datei nicht");
     assert_eq!(d.view.date_clock(), Some(Axis::Pair(a, b)));
     assert_eq!(d.view.axis_values(&[Axis::Col(b)], &p).unwrap()[0], [86399.0, 1.0, 3.0]);
     d.set_types([(a, None)]);
     assert_eq!(d.view.kind(0), K::Number);
+}
+
+fn rechenblatt() -> (tempfile::TempDir, Document) {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("r.csv");
+    let mut s = String::from("t;a;b\nFaktor;2,5;\n");
+    (0..10).for_each(|i| s += &format!("{i};{},5;{}\n", i, i * 10));
+    std::fs::write(&p, s).unwrap();
+    let mut d = Document::open(&p).unwrap();
+    d.wait_index();
+    assert_eq!(d.view.fmt.data_start, 2);
+    (t, d)
+}
+
+#[test]
+fn formeln_in_zellen() {
+    let (_t, mut d) = rechenblatt();
+    // Eine Formel hängt von einer anderen ab, unabhängig von der Reihenfolge.
+    d.set_formula(1, 2, "=B2*SUMME(C4:C12)").unwrap();
+    d.set_formula(2, 1, "=C2+1").unwrap();
+    d.recalc();
+    assert_eq!((d.view.cell(1, 2), d.view.cell(2, 1)), ("1125".into(), "1126".into()));
+    d.set_cells([(1, 1, "2".into())]);
+    d.recalc();
+    assert_eq!((d.view.cell(1, 2), d.view.cell(2, 1)), ("900".into(), "901".into()));
+    // Bezüge folgen eingefügten Zeilen und werden beim Löschen ungültig.
+    d.insert_rows(5, 2);
+    d.recalc();
+    assert_eq!(d.cell_formula(1, 2).unwrap().0, "=B2*SUMME(C4:C14)");
+    assert_eq!(d.view.cell(1, 2), "900");
+    d.delete_rows(3, 1);
+    d.recalc();
+    assert!(d.cell_formula(1, 2).unwrap().1.unwrap().contains("gelöscht"));
+    d.undo();
+    d.recalc();
+    assert_eq!(d.view.cell(1, 2), "900");
+    // Überschreiben entfernt die Formel, Rückgängig bringt sie zurück.
+    d.set_cells([(1, 2, "7".into())]);
+    d.recalc();
+    assert_eq!((d.cell_formula(1, 2).is_none(), d.view.cell(2, 1)), (true, "8".into()));
+    d.undo();
+    d.recalc();
+    assert_eq!(d.view.cell(1, 2), "900");
+    d.set_formula(1, 1, "=C2").unwrap();
+    d.recalc();
+    assert!(d.cell_formula(1, 1).unwrap().1.unwrap().contains("Zirkel"));
+    for bad in ["=", "=B2+", "=[x]", "=FOO(1)", "=ZZ1", "=B99", "=SUMME(1", "=1 2", "=WENN(1;2)"] {
+        assert!(d.set_formula(1, 1, bad).is_err(), "{bad}");
+    }
+    assert!(d.set_formula(1, 1, &format!("={}", "(".repeat(5000))).is_err());
+    assert!(d.set_formula(1, 1, &format!("={}1", "2^".repeat(5000))).is_err());
+}
+
+#[test]
+fn berechnete_spalten_und_kennwertzeilen() {
+    let (t, mut d) = rechenblatt();
+    let col = |d: &Document, c: usize| -> Vec<String> { (d.view.fmt.data_start..d.view.n_rows()).map(|r| d.view.cell(r, c)).collect() };
+    d.add_formula_col(3, "c", "", "([a] - 0,5) * B2").unwrap();
+    d.add_formula_col(4, "d", "", "WENN([c] > 5; [c] - VORHER([c]); 0)").unwrap();
+    d.add_formula_col(5, "e", "", "max([a]; 3) + 2^-1").unwrap();
+    d.recalc();
+    assert_eq!(col(&d, 3)[..4], ["0", "2,5", "5", "7,5"]);
+    assert_eq!(col(&d, 4)[..4], ["0", "0", "0", "2,5"]);
+    assert_eq!(col(&d, 5)[2..5], ["3,5", "4", "5"]);
+    d.set_cells([(1, 1, "10".into())]);
+    d.recalc();
+    assert_eq!(col(&d, 3)[1], "10", "Spalte folgt der geänderten Zelle");
+    let at = d.add_summary("MITTELWERT", "Mittelwert", &[1, 2, 3]).unwrap();
+    d.recalc();
+    assert_eq!((at, d.view.fmt.data_start), (2, 3));
+    let row: Vec<String> = (0..4).map(|c| d.view.cell(at, c)).collect();
+    assert_eq!(row, ["Mittelwert", "5", "45", "45"]);
+    assert_eq!(d.view.n_data_rows(), 10, "Kennwerte zählen nicht zu den Daten");
+    d.set_formula(3, 2, "=B4*2").unwrap();
+    d.fill_down(3..6, 2..3).unwrap();
+    d.recalc();
+    assert_eq!(d.cell_formula(5, 2).unwrap().0, "=B6*2");
+    assert_eq!(col(&d, 2)[..4], ["1", "3", "5", "30"]);
+    // Gespeichert werden die Ergebnisse.
+    let p = t.path().join("neu.csv");
+    save(&d.view, &p, &SaveOpts::like(&d.view), &Progress::default()).unwrap();
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert!(text.contains("Mittelwert;5;"), "{text}");
+    while d.can_undo() {
+        d.undo();
+    }
+    assert!(!d.dirty() && !d.calc_pending());
 }

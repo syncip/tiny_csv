@@ -1,0 +1,432 @@
+//! Einlesemenü: Trennzeichen, Kopf- und Datenzeile, Datums- und Zeitformate mit Vorschau.
+
+use crate::core::calc::{Names, letters};
+use crate::core::detect::{DELIMS, Format, Kind};
+use crate::core::doc::Document;
+use crate::core::parse::civil_from_days;
+use crate::core::timefmt::Pattern;
+use crate::core::view::{ColType, View};
+use eframe::egui::{self, Align2, Color32, ComboBox, FontId, RichText, Sense, Ui, pos2, vec2};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Gemerkte Einstellungen für Dateien mit gleichem Aufbau.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Profile {
+    /// Automatisch erkannte Einstellungen, von denen `fmt` abweicht
+    base: Format,
+    fmt: Format,
+    types: Vec<(String, Kind, Option<String>)>,
+}
+
+/// Was auf eine oder mehrere Dateien angewendet wird.
+#[derive(Clone)]
+pub struct ReadAs {
+    pub targets: Vec<u64>,
+    base: Format,
+    fmt: Format,
+    pub types: Vec<(String, ColType)>,
+}
+
+impl ReadAs {
+    /// Nur was der Benutzer geändert hat, überschreibt die Werte der jeweiligen Datei.
+    pub fn format_for(&self, cur: &Format) -> Format {
+        let (b, n) = (&self.base, &self.fmt);
+        let mut f = cur.clone();
+        macro_rules! pick {
+            ($($x:ident),*) => { $(if n.$x != b.$x { f.$x = n.$x.clone(); })* };
+        }
+        pick!(enc, delim, decimal, quoted_newlines, header_row, unit_row, data_start);
+        f.header_row = f.header_row.filter(|&h| h < f.data_start);
+        f.unit_row = f.unit_row.filter(|&u| u < f.data_start);
+        f
+    }
+
+    pub fn reparses(&self, cur: &Format) -> bool {
+        let f = self.format_for(cur);
+        f.delim != cur.delim || f.quoted_newlines != cur.quoted_newlines
+    }
+
+    pub fn profile(&self, detected: &Format) -> Profile {
+        let types = self.types.iter().map(|(n, t)| (n.clone(), t.kind, t.pattern.as_ref().map(|p| p.text.clone()))).collect();
+        Profile { base: detected.clone(), fmt: self.fmt.clone(), types }
+    }
+}
+
+impl Profile {
+    pub fn read_as(&self, doc: u64) -> ReadAs {
+        let types = self.types.iter().map(|(n, k, p)| {
+            let pattern = p.as_ref().and_then(|p| Pattern::new(p).ok()).map(Arc::new);
+            (n.clone(), ColType { kind: *k, pattern })
+        });
+        ReadAs { targets: vec![doc], base: self.base.clone(), fmt: self.fmt.clone(), types: types.collect() }
+    }
+}
+
+/// Erkennungsmerkmal des Aufbaus: Spaltennamen und Trennzeichen, wie automatisch erkannt.
+pub fn signature(d: &Document) -> String {
+    let names = Names::new(&d.view).keys.join("\u{1f}");
+    let bytes = names.bytes().chain([d.view.fmt.delim]);
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    format!("{hash:016x}")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Click {
+    Header,
+    Unit,
+    Data,
+}
+
+#[derive(Clone, Default)]
+struct TypeEdit {
+    kind: Option<Kind>,
+    pattern: String,
+}
+
+pub struct Import {
+    pub doc: u64,
+    base: Format,
+    fmt: Format,
+    types: BTreeMap<usize, TypeEdit>,
+    click: Click,
+    all: bool,
+    pub remember: bool,
+    /// Vorschau, falls die Datei anders zerlegt wird als derzeit geöffnet
+    probe: Option<View>,
+    scroll: bool,
+}
+
+const PRESETS: &[(&str, &[&str])] = &[
+    ("Datum", &["TT.MM.JJJJ", "TT.MM.JJ", "JJJJ-MM-TT", "JJJJ_MM_TT", "JJJJ/MM/TT", "TT/MM/JJJJ", "MM/TT/JJJJ", "TT_MM_JJJJ", "TT-MMM-JJJJ", "JJJJMMTT", "TTMMJJJJ", "JJMMTT", "TTMMJJ"]),
+    ("Uhrzeit", &["hh:mm:ss", "hh:mm:ss.fff", "hh:mm:ss:fff", "hh:mm", "hh_mm_ss", "hh-mm-ss", "hhmmss", "hhmmssfff", "h:mm:ss AP"]),
+    ("Zeitstempel", &["TT.MM.JJJJ hh:mm:ss.fff", "JJJJ-MM-TT hh:mm:ss.fff", "JJJJ-MM-TTThh:mm:ss.fffZ", "JJJJ-MM-TTThh:mm:ss.fff*", "JJJJ_MM_TT_hh_mm_ss", "JJJJMMTT_hhmmss", "JJJJMMTTThhmmss", "MM/TT/JJJJ h:mm:ss AP"]),
+];
+
+fn describe(v: f64, kind: Kind) -> String {
+    if !v.is_finite() {
+        return "nicht lesbar".into();
+    }
+    if !kind.is_time() {
+        return super::fmt_num(v, 0..=6);
+    }
+    let day = (v / 86400.0).floor();
+    let ms = ((v - day * 86400.0) * 1000.0).round() as u64;
+    let clock = format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+    let (y, m, d) = civil_from_days(day as i64);
+    match kind {
+        Kind::Clock => clock,
+        Kind::Date => format!("{d:02}.{m:02}.{y}"),
+        _ => format!("{d:02}.{m:02}.{y} {clock}"),
+    }
+}
+
+impl Import {
+    pub fn new(d: &Document, column: Option<usize>, remember: bool) -> Self {
+        let mut types = BTreeMap::new();
+        for c in 0..d.view.n_cols() {
+            if let Some(t) = d.view.types.get(&d.view.col_src(c)) {
+                let pattern = t.pattern.as_ref().map_or_else(String::new, |p| p.text.clone());
+                types.insert(c, TypeEdit { kind: Some(t.kind), pattern });
+            }
+        }
+        if let Some(c) = column {
+            types.entry(c).or_insert_with(|| TypeEdit { kind: Some(d.view.kind(c)).filter(|k| k.is_time()).or(Some(Kind::Time)), ..Default::default() });
+        }
+        let fmt = d.view.fmt.clone();
+        Self { doc: d.id, base: fmt.clone(), fmt, types, click: Click::Header, all: true, remember, probe: None, scroll: column.is_some() }
+    }
+
+    fn col_type(e: &TypeEdit) -> Result<Option<ColType>, String> {
+        if e.pattern.trim().is_empty() {
+            return Ok(e.kind.map(Into::into));
+        }
+        let p = Pattern::new(&e.pattern)?;
+        // Datum oder Uhrzeit allein lässt sich auch aus einem vollen Zeitstempel nehmen.
+        let kind = match (e.kind, p.kind) {
+            (Some(k @ (Kind::Date | Kind::Clock)), Kind::Time) => k,
+            (_, k) => k,
+        };
+        Ok(Some(ColType { kind, pattern: Some(Arc::new(p)) }))
+    }
+
+    fn preview(&mut self, d: &Document) -> View {
+        let same = |f: &Format| f.delim == self.fmt.delim && f.quoted_newlines == self.fmt.quoted_newlines;
+        let mut v = if same(&d.view.fmt) {
+            d.view.clone()
+        } else {
+            if self.probe.as_ref().is_none_or(|p| !same(&p.fmt)) {
+                self.probe = Some(View::probe(&d.view, &self.fmt));
+            }
+            self.probe.clone().unwrap()
+        };
+        v.fmt = self.fmt.clone();
+        let types = self.types.iter().filter_map(|(c, e)| Some((v.col_src(*c), Self::col_type(e).ok()??))).collect();
+        v.types = Arc::new(types);
+        v
+    }
+
+    /// Liefert die Einstellungen, sobald „Anwenden“ gedrückt wurde. `peers`: Dateien mit gleichem Kopf.
+    pub fn ui(&mut self, ui: &mut Ui, d: &Document, peers: &[u64]) -> Option<ReadAs> {
+        let v = self.preview(d);
+        // Feste Höhe, sonst zieht der Trennstrich das Fenster auf.
+        ui.allocate_ui_with_layout(vec2(800.0, 262.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+            ui.vertical(|ui| {
+                ui.set_max_width(330.0);
+                self.general(ui, d);
+            });
+            ui.separator();
+            self.rows(ui, &v);
+        });
+        ui.separator();
+        self.columns(ui, &v);
+        ui.separator();
+        if peers.len() > 1 {
+            ui.checkbox(&mut self.all, format!("Auf alle {} offenen Dateien mit gleichem Kopf anwenden", peers.len()));
+        }
+        ui.checkbox(&mut self.remember, "Für Dateien mit diesem Aufbau merken und beim Öffnen anwenden");
+        ui.add_space(4.0);
+        let bad = self.types.values().any(|e| Self::col_type(e).is_err());
+        if !ui.add_enabled(!bad, egui::Button::new(RichText::new("Anwenden").strong())).clicked() {
+            return None;
+        }
+        let mut r = self.read_as(d);
+        if self.all && peers.len() > 1 {
+            r.targets = peers.to_vec();
+        }
+        Some(r)
+    }
+
+    pub fn read_as(&mut self, d: &Document) -> ReadAs {
+        let names = Names::new(&self.preview(d));
+        let types = self.types.iter().filter_map(|(c, e)| Some((names.keys.get(*c)?.clone(), Self::col_type(e).ok()??))).collect();
+        ReadAs { targets: vec![self.doc], base: self.base.clone(), fmt: self.fmt.clone(), types }
+    }
+
+    fn general(&mut self, ui: &mut Ui, d: &Document) {
+        let f = &mut self.fmt;
+        egui::Grid::new("einlesen").num_columns(2).show(ui, |ui| {
+            ui.label("Trennzeichen");
+            ui.horizontal(|ui| {
+                super::app::delim_combo(ui, "fd", &mut f.delim);
+                let own = !DELIMS.contains(&f.delim);
+                let mut t = if own { (f.delim as char).to_string() } else { String::new() };
+                let r = ui.add(egui::TextEdit::singleline(&mut t).desired_width(48.0).hint_text("eig."));
+                if r.on_hover_text("Eigenes Trennzeichen").changed() {
+                    if let Some(c) = t.chars().last().filter(|c| c.is_ascii() && !c.is_ascii_alphanumeric() && !"\"\r\n".contains(*c)) {
+                        f.delim = c as u8;
+                    }
+                }
+            });
+            ui.end_row();
+            ui.label("Dezimaltrenner");
+            super::app::decimal_combo(ui, "fz", &mut f.decimal);
+            ui.end_row();
+            ui.label("Kodierung");
+            super::app::enc_combo(ui, "fk", &mut f.enc);
+            ui.end_row();
+            for (label, r) in [("Kopfzeile", &mut f.header_row), ("Einheitenzeile", &mut f.unit_row)] {
+                ui.label(label);
+                ui.horizontal(|ui| {
+                    let mut on = r.is_some();
+                    if ui.checkbox(&mut on, "").changed() {
+                        *r = on.then_some(0);
+                    }
+                    if let Some(r) = r {
+                        let mut n = *r + 1;
+                        ui.label("Zeile");
+                        if ui.add(super::num(&mut n).range(1..=10_000_000)).changed() {
+                            *r = n - 1;
+                        }
+                    }
+                });
+                ui.end_row();
+            }
+            ui.label("Daten ab");
+            ui.horizontal(|ui| {
+                ui.add_space(26.0);
+                ui.label("Zeile");
+                let mut n = f.data_start + 1;
+                if ui.add(super::num(&mut n).range(1..=10_000_000)).changed() {
+                    f.data_start = n - 1;
+                }
+            });
+            ui.end_row();
+            ui.label("Textfelder");
+            ui.checkbox(&mut f.quoted_newlines, "dürfen Zeilenumbrüche enthalten");
+            ui.end_row();
+        });
+        if f.delim == b',' && f.decimal == b',' {
+            ui.colored_label(ui.visuals().warn_fg_color, "Komma ist Trennzeichen und Dezimaltrenner zugleich.");
+        }
+        if ui.button("Automatisch erkennen").on_hover_text("Verwirft die Angaben in diesem Fenster").clicked() {
+            self.fmt = d.detected.clone();
+            self.types.clear();
+        }
+    }
+
+    /// Vorschau der ersten Zeilen; ein Klick legt Kopf- oder Datenzeile fest.
+    fn rows(&mut self, ui: &mut Ui, v: &View) {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("Klick auf eine Zeile setzt:");
+                for (c, n) in [(Click::Header, "Kopfzeile"), (Click::Unit, "Einheiten"), (Click::Data, "Datenbeginn")] {
+                    ui.selectable_value(&mut self.click, c, n);
+                }
+            });
+            const H: f32 = 18.0;
+            const W: f32 = 92.0;
+            let n = v.n_rows().min(self.fmt.data_start.max(50) + 50) as usize;
+            let cols = v.n_cols().min(12);
+            let accent = ui.visuals().selection.bg_fill;
+            let (text, weak) = (ui.visuals().text_color(), ui.visuals().weak_text_color());
+            egui::ScrollArea::both().id_salt("vorschau").max_height(210.0).max_width(450.0).auto_shrink(false).show_rows(ui, H, n, |ui, rows| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for r in rows {
+                    let row = r as u64;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(W * cols as f32 + 100.0, H), Sense::click());
+                    let (bg, role) = if Some(row) == self.fmt.header_row {
+                        (accent.gamma_multiply(0.45), "Kopf")
+                    } else if Some(row) == self.fmt.unit_row {
+                        (accent.gamma_multiply(0.25), "Einheit")
+                    } else if row == self.fmt.data_start {
+                        (accent.gamma_multiply(0.15), "Daten")
+                    } else if resp.hovered() {
+                        (ui.visuals().faint_bg_color, "")
+                    } else {
+                        (Color32::TRANSPARENT, "")
+                    };
+                    let p = ui.painter();
+                    p.rect_filled(rect, 0.0, bg);
+                    let y = rect.center().y;
+                    p.text(pos2(rect.min.x + 4.0, y), Align2::LEFT_CENTER, role, FontId::proportional(11.0), text);
+                    p.text(pos2(rect.min.x + 92.0, y), Align2::RIGHT_CENTER, r + 1, FontId::monospace(11.0), weak);
+                    for c in 0..cols {
+                        let x = rect.min.x + 100.0 + c as f32 * W;
+                        let clip = egui::Rect::from_min_max(pos2(x, rect.min.y), pos2(x + W - 6.0, rect.max.y)).intersect(ui.clip_rect());
+                        let color = if row < self.fmt.data_start && role.is_empty() { weak } else { text };
+                        ui.painter().with_clip_rect(clip).text(pos2(x, y), Align2::LEFT_CENTER, v.cell(row, c), FontId::monospace(11.5), color);
+                    }
+                    if resp.clicked() {
+                        match self.click {
+                            Click::Header => {
+                                self.fmt.header_row = Some(row);
+                                self.fmt.data_start = self.fmt.data_start.max(row + 1);
+                                self.click = Click::Data;
+                            }
+                            Click::Unit => {
+                                self.fmt.unit_row = Some(row);
+                                self.fmt.data_start = self.fmt.data_start.max(row + 1);
+                            }
+                            Click::Data => self.fmt.data_start = row,
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn columns(&mut self, ui: &mut Ui, v: &View) {
+        let n = v.n_cols();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Datum und Uhrzeit").strong());
+            ui.menu_button("Weitere Spalte …", |ui| {
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    for c in 0..n.min(500) {
+                        if !self.types.contains_key(&c) && ui.button(format!("{} · {}", letters(c), v.col_name(c))).clicked() {
+                            self.types.insert(c, TypeEdit { kind: Some(Kind::Time), ..Default::default() });
+                        }
+                    }
+                });
+            });
+            ui.label(RichText::new("J Jahr · M Monat · T Tag · h Stunde · m Minute · s Sekunde · f Bruchteil · ? ein Zeichen · * beliebig").weak());
+        });
+        // Zeit- und Textspalten stehen von selbst in der Liste; Text könnte ein unbekanntes Format sein.
+        let mut list: Vec<usize> = (0..n.min(60)).filter(|&c| !self.types.contains_key(&c) && v.guess_kind(c) != Kind::Number).take(12).collect();
+        list.extend(self.types.keys().copied().filter(|c| *c < n));
+        list.sort();
+        if list.is_empty() {
+            ui.label(RichText::new("Keine Spalte mit Datum oder Uhrzeit erkannt.").weak());
+            return;
+        }
+        egui::ScrollArea::vertical().id_salt("formate").max_height(150.0).show(ui, |ui| {
+            egui::Grid::new("zeitformate").num_columns(4).spacing(vec2(10.0, 5.0)).show(ui, |ui| {
+                for c in list {
+                    let mut e = self.types.get(&c).cloned().unwrap_or_default();
+                    let auto = v.guess_kind(c);
+                    let name = |k: Kind| Kind::ALL.iter().find(|x| x.0 == k).map_or("", |x| x.1);
+                    let mut changed = false;
+                    let r = ui.add_sized([150.0, 18.0], egui::Label::new(v.col_name(c)).truncate());
+                    if std::mem::take(&mut self.scroll) {
+                        r.scroll_to_me(None);
+                    }
+                    let title = e.kind.map_or_else(|| format!("Automatisch ({})", name(auto)), |k| name(k).to_owned());
+                    ComboBox::from_id_salt(("typ", c)).width(150.0).selected_text(title).show_ui(ui, |ui| {
+                        changed |= ui.selectable_value(&mut e.kind, None, "Automatisch").changed();
+                        for (k, n) in Kind::ALL {
+                            changed |= ui.selectable_value(&mut e.kind, Some(k), n).changed();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        changed |= ui.add(egui::TextEdit::singleline(&mut e.pattern).desired_width(150.0).hint_text("automatisch").font(egui::TextStyle::Monospace)).changed();
+                        ui.menu_button("▾", |ui| {
+                            if ui.button("automatisch").clicked() {
+                                e.pattern.clear();
+                                changed = true;
+                            }
+                            for (group, list) in PRESETS {
+                                ui.menu_button(*group, |ui| {
+                                    for p in *list {
+                                        if ui.button(RichText::new(*p).monospace()).clicked() {
+                                            e.pattern = (*p).into();
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            }
+                        })
+                        .response
+                        .on_hover_text("Übliche Formate");
+                    });
+                    let t = Self::col_type(&e);
+                    match &t {
+                        Err(m) => {
+                            ui.colored_label(ui.visuals().error_fg_color, m);
+                        }
+                        Ok(t) => {
+                            let start = self.fmt.data_start;
+                            let rows = start..(start + 100).min(v.n_rows()).max(start);
+                            let sample = v.cell(start, c);
+                            let kind = t.as_ref().map_or(auto, |t| t.kind);
+                            if kind == Kind::Text {
+                                ui.label(RichText::new(format!("{sample}  (Text)")).weak());
+                            } else {
+                                let vals = v.cell_values(rows.clone(), c..c + 1);
+                                let bad = rows.zip(&vals).filter(|(r, x)| !x.is_finite() && !v.cell(*r, c).trim().is_empty()).count();
+                                let line = format!("{sample}  →  {}", describe(vals.first().copied().unwrap_or(f64::NAN), kind));
+                                if bad > 0 {
+                                    ui.colored_label(ui.visuals().warn_fg_color, format!("{line}   ({bad} von {} passen nicht)", vals.len()));
+                                } else {
+                                    ui.label(line);
+                                }
+                            }
+                        }
+                    }
+                    ui.end_row();
+                    if changed {
+                        // Wer ein Format vorgibt, meint Zeit, auch wenn die Spalte bisher als Zahl galt.
+                        if let (false, Ok(Some(t))) = (e.pattern.trim().is_empty(), &Self::col_type(&e)) {
+                            e.kind = Some(t.kind);
+                        }
+                        if e.kind.is_none() && e.pattern.is_empty() {
+                            self.types.remove(&c);
+                        } else {
+                            self.types.insert(c, e);
+                        }
+                    }
+                }
+            });
+        });
+    }
+}

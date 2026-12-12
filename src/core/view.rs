@@ -4,8 +4,10 @@
 //! Ebenen darüber: Zeilen- und Spaltenzuordnung, berechnete Spalten, Ersetzungsregeln
 //! und einzelne Zelländerungen.
 
+use super::calc::Calc;
 use super::detect::{Enc, Format, Kind, decode_cp1252};
 use super::job::Progress;
+use super::timefmt::Pattern;
 use super::parse::{self, nth_field, parse_as, parse_num, parse_row_f32, split_offsets, time_kind, trim_field};
 use memchr::{memchr, memchr_iter, memchr2, memchr2_iter};
 use parking_lot::{Mutex, RwLock};
@@ -285,6 +287,19 @@ struct RowFields {
     offs: Vec<u32>,
 }
 
+/// Vom Benutzer festgelegter Spaltentyp, bei Zeitangaben auf Wunsch mit eigenem Format.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ColType {
+    pub kind: Kind,
+    pub pattern: Option<Arc<Pattern>>,
+}
+
+impl From<Kind> for ColType {
+    fn from(kind: Kind) -> Self {
+        Self { kind, pattern: None }
+    }
+}
+
 /// Herkunft einer Diagrammachse.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Axis {
@@ -329,7 +344,9 @@ pub struct View {
     pub rules: Arc<Vec<Rule>>,
     pub edits: Arc<Edits>,
     /// Vom Benutzer festgelegte Spaltentypen
-    pub types: Arc<HashMap<ColSrc, Kind>>,
+    pub types: Arc<HashMap<ColSrc, ColType>>,
+    /// Formeln; ihre Ergebnisse stehen in `virt` und `edits`
+    pub calcs: Arc<Vec<Calc>>,
     cache: Arc<Mutex<HashMap<u64, Arc<RowFields>>>>,
 }
 
@@ -347,8 +364,24 @@ impl View {
             rules: Arc::default(),
             edits: Arc::default(),
             types: Arc::default(),
+            calcs: Arc::default(),
             cache: Arc::default(),
         }
+    }
+
+    /// Blick auf den Dateianfang mit anderer Zerlegung, für die Vorschau im Einlesemenü.
+    pub fn probe(base: &View, fmt: &Format) -> Self {
+        let data = &base.data[..];
+        let cut = data.len().min(4 << 20);
+        let cut = if cut < data.len() { memchr::memrchr(b'\n', &data[..cut]).map_or(cut, |p| p + 1) } else { cut };
+        let v = Self::new(base.data.clone(), fmt.clone(), Self::measure(data, fmt.delim));
+        v.index.build(&data[..cut], if fmt.bom { 3 } else { 0 }, fmt.quoted_newlines, &Progress::default());
+        v
+    }
+
+    /// Größte Spaltenzahl in den ersten Zeilen.
+    pub fn measure(data: &[u8], delim: u8) -> usize {
+        data.split(|&b| b == b'\n').take(500).map(|l| split_offsets(l, delim).len() - 1).max().unwrap_or(1)
     }
 
     pub fn n_rows(&self) -> u64 {
@@ -566,7 +599,7 @@ impl View {
 
     /// Datentyp einer Spalte: festgelegt oder anhand einer Stichprobe erkannt.
     pub fn kind(&self, col: usize) -> Kind {
-        self.types.get(&self.col_src(col)).copied().unwrap_or_else(|| self.guess_kind(col))
+        self.types.get(&self.col_src(col)).map(|t| t.kind).unwrap_or_else(|| self.guess_kind(col))
     }
 
     pub fn guess_kind(&self, col: usize) -> Kind {
@@ -597,6 +630,18 @@ impl View {
             times.into_iter().find(|t| t.1 == time).map_or(Kind::Time, |t| t.0)
         } else {
             Kind::Text
+        }
+    }
+
+    /// Wie `to_value`, mit dem eigenen Format der Spalte.
+    fn read_value(&self, raw: &[u8], kind: Kind, pattern: Option<&Pattern>) -> f64 {
+        let Some(t) = pattern.filter(|_| kind.is_time()) else { return self.to_value(raw, kind) };
+        let v = t.parse(raw).or_else(|| if raw.is_ascii() { None } else { t.parse(self.decode(raw).as_bytes()) });
+        match (v, kind, t.kind) {
+            (None, ..) => f64::NAN,
+            (Some(v), Kind::Date, _) => (v / 86400.0).floor() * 86400.0,
+            (Some(v), Kind::Clock, Kind::Time | Kind::Date) => v.rem_euclid(86400.0),
+            (Some(v), ..) => v,
         }
     }
 
@@ -667,6 +712,7 @@ impl View {
         let n = self.n_data_rows() as usize;
         let kinds: Vec<Kind> = cols.iter().map(|c| c.1).collect();
         let srcs: Vec<ColSrc> = cols.iter().map(|c| self.col_src(c.0)).collect();
+        let pats: Vec<Option<&Pattern>> = srcs.iter().map(|c| self.types.get(c)?.pattern.as_deref()).collect();
         let k = cols.len().max(1);
         let chunk = 4096usize;
         p.total.store(n as u64, Relaxed);
@@ -681,7 +727,7 @@ impl View {
             self.for_rows(first..first + rows, |row, src, line| {
                 let o = (row - first) as usize * k;
                 for (j, &c) in srcs.iter().enumerate() {
-                    out[o + j] = self.value(row, src, line, c, kinds[j]);
+                    out[o + j] = self.value(row, src, line, c, kinds[j], pats[j]);
                 }
             });
             p.add(rows);
@@ -711,25 +757,52 @@ impl View {
     }
 
     #[inline]
-    fn value(&self, row: u64, src: RowSrc, line: &[u8], c: ColSrc, kind: Kind) -> f64 {
+    fn value(&self, row: u64, src: RowSrc, line: &[u8], c: ColSrc, kind: Kind, pat: Option<&Pattern>) -> f64 {
         if !self.edits.is_empty() && self.edits.get(&src).is_some_and(|m| m.contains_key(&c)) {
-            return self.to_value(self.cell_src(row, src, c).as_bytes(), kind);
+            return self.read_value(self.cell_src(row, src, c).as_bytes(), kind, pat);
         }
         match c {
             ColSrc::Virt(v) if self.rules.is_empty() => self.virt[v as usize].value(src),
             ColSrc::Virt(v) => {
                 let t = self.run_rules(self.virt_text(v, row, src), row, c, 0);
-                self.to_value(t.as_bytes(), kind)
+                self.read_value(t.as_bytes(), kind, pat)
             }
             ColSrc::Orig(i) => {
                 let raw = nth_field(line, self.fmt.delim, i as usize).unwrap_or(b"");
                 if self.rules.is_empty() {
-                    self.to_value(raw, kind)
+                    self.read_value(raw, kind, pat)
                 } else {
-                    self.to_value(self.run_rules(self.decode(raw), row, c, 0).as_bytes(), kind)
+                    self.read_value(self.run_rules(self.decode(raw), row, c, 0).as_bytes(), kind, pat)
                 }
             }
         }
+    }
+
+    /// Werte eines Zellbereichs, zeilenweise.
+    pub fn cell_values(&self, rows: Range<u64>, cols: Range<usize>) -> Vec<f64> {
+        let w = cols.len().max(1);
+        let kinds: Vec<Kind> = cols.clone().map(|c| self.kind(c)).map(|k| if k == Kind::Text { Kind::Number } else { k }).collect();
+        let mut out = vec![f64::NAN; (rows.end - rows.start) as usize * w];
+        out.par_chunks_mut(4096 * w).enumerate().for_each(|(i, out)| {
+            let first = rows.start + i as u64 * 4096;
+            self.for_rows(first..first + (out.len() / w) as u64, |row, src, line| {
+                for (k, c) in cols.clone().enumerate() {
+                    out[(row - first) as usize * w + k] = if row < self.fmt.data_start {
+                        super::calc::loose_value(self.cell(row, c).as_bytes(), self.fmt.decimal)
+                    } else {
+                        let s = self.col_src(c);
+                        self.value(row, src, line, s, kinds[k], self.types.get(&s).and_then(|t| t.pattern.as_deref()))
+                    };
+                }
+            });
+        });
+        out
+    }
+
+    /// Setzt einen Zelltext, auf den keine Ersetzungsregel mehr wirkt.
+    pub fn put_edit(&mut self, r: RowSrc, c: ColSrc, text: String) {
+        let seq = self.rules.len() as u32;
+        Arc::make_mut(&mut self.edits).entry(r).or_default().insert(c, Edit { text, seq });
     }
 
     /// Eine Datenzeile als f32 für Heatmap und 3D.
@@ -762,7 +835,7 @@ impl View {
                         f32::NAN
                     }
                 }
-                _ => self.value(row, src, line, c, Kind::Number) as f32,
+                _ => self.value(row, src, line, c, Kind::Number, None) as f32,
             };
         }
     }

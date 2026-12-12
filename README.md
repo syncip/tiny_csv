@@ -1,71 +1,82 @@
 # tiny_csv
 
-Schnelles Windows-Programm für Messdaten im CSV-Format: ansehen, bearbeiten, auswerten.
-Von 10 Spalten × 30.000 Zeilen bis zu Linienscanner-Daten mit 2050 Spalten × 1.000.000 Zeilen (14 GB).
+A fast Windows tool for measurement data in CSV files: view, edit, calculate, plot.
+From 10 columns × 30,000 rows up to line scanner data with 2050 columns × 1,000,000 rows (14 GB).
 
-**[Herunterladen](https://github.com/syncip/tiny_csv/releases/latest)**
+**[Download](https://github.com/syncip/tiny_csv/releases/latest)**
 
-| Datei | Wofür |
+| File | Purpose |
 |---|---|
-| `tiny_csv-win-Setup.exe` | Installation ohne Administratorrechte, aktualisiert sich selbst |
-| `tiny_csv-win-Portable.zip` | Entpacken und starten. Einstellungen bleiben im Ordner, Updates sind möglich |
-| `tiny_csv.exe` | Einzelne Datei ohne Installation und ohne Updates |
+| `tiny_csv-win-Setup.exe` | Installs without administrator rights and updates itself |
+| `tiny_csv-win-Portable.zip` | Unzip and run. Settings stay in the folder, updates are possible |
+| `tiny_csv.exe` | Single file, no installation, no updates |
 
-Die Dateien sind nicht signiert. Windows SmartScreen kann deshalb beim ersten Start warnen
-(„Weitere Informationen“ → „Trotzdem ausführen“). Auf Firmenrechnern kann eine Richtlinie den Start verhindern.
+The files are not signed, so Windows SmartScreen may warn on first start ("More info" → "Run anyway").
+On company computers a policy may block the program. The user interface is in German.
 
-![Heatmap einer Scannerdatei mit Y aus dem Weggeber](docs/heatmap.png)
-![Dieselben Daten in 3D](docs/3d.png)
-![Zwei Versuche mit Nullabgleich und Tiefpass](docs/diagramm.png)
-![Tabelle mit Metadaten, Kopf- und Einheitenzeile](docs/tabelle.png)
+![Heatmap of a scanner file with Y taken from the encoder](docs/heatmap.png)
+![The same data in 3D](docs/3d.png)
+![Two test runs with the same header, one switch for both](docs/diagramm.png)
+![Table with a calculated column and summary rows](docs/tabelle.png)
+![Import settings with preview](docs/einlesen.png)
 
-*Alle Bilder zeigen künstlich erzeugte Daten.*
+*All images show synthetic data.*
 
-## Funktionen
+## Features
 
-**Einlesen.** Trennzeichen, Dezimalpunkt oder -komma, Kodierung (UTF-8, ANSI, UTF-16), Metadaten,
-Kopfzeile, Einheitenzeile und Datenbeginn werden erkannt. Korrigieren lässt sich alles über das Format-Feld
-unten links oder per Rechtsklick auf eine Zeile.
+**Reading files.** Delimiter, decimal point or comma, encoding (UTF-8, ANSI, UTF-16), metadata, header row, unit row and
+the first data row are detected, even if a parameter block sits between the header and the data.
+Everything can be corrected under "Einlesen": click the header row and the first data row in the preview, choose a
+custom delimiter, or define your own date and time format (`JJJJ_MM_TT`, `hh_mm_ss`, `TT.MM.JJJJ hh:mm:ss.fff`, …).
+The settings can be applied to all open files with the same header and remembered for future files.
 
-**Bearbeiten.** Zellen und Überschriften ändern, Zeilen und Spalten einfügen oder löschen, Spalten berechnen
-(`([Kraft] - 1,5) * 9,81`), suchen und ersetzen, rückgängig machen. Das geht auch bei Dateien, die größer als der
-Arbeitsspeicher sind. Unveränderte Zeilen werden beim Speichern Byte für Byte übernommen.
+**Table.** Edit cells and headers, insert or delete rows and columns, find and replace, undo. This also works for files
+larger than memory. Unchanged rows are saved byte for byte.
 
-**Diagramme.** Linie, Punkte, Balken und Histogramm, mehrere Dateien in einem Bild, auf Wunsch getrennt nach Einheit.
+**Formulas.** A cell that starts with `=` is calculated: `=MITTELWERT(B22:B100)`, `=MAX([Kraft])`. Click or drag cells to
+insert references, Ctrl+D fills down. Calculated columns such as `([Kraft] - B3) * 9,81` follow every change, and summary rows
+(sum, mean, minimum, maximum, standard deviation, …) are added above the data with one click.
+CSV cannot store formulas, so the saved file contains their results.
 
-**Achsen frei wählen.** In jedem Diagramm kommt eine Achse aus der laufenden Nummer, aus einer beliebigen Spalte oder aus
-zwei Spalten für Datum und Uhrzeit, die zu einem Zeitstempel verbunden werden. Wird ein Datum nicht als solches erkannt
-(`20261231`, `080509`, Excel-Tageszahl, Unix-Zeit), lässt sich der Typ per Rechtsklick → „Spaltentyp“ festlegen.
+**Charts.** Line, scatter, bar, histogram and frequency spectrum. Zoom with the mouse wheel (Ctrl: X only, Shift: Y only),
+by dragging a rectangle or with the buttons. Show everything in one chart, or split it by unit or by column with a shared X axis.
 
-**Kurven ausrichten.** „Kurven verschieben“ einschalten oder Umschalt halten und die Kurve mit der Maus in X und Y ziehen.
-Alternativ ΔX/ΔY eintippen oder automatisch an einer anderen Kurve ausrichten lassen.
+**Several files at once.** One switch decides whether column selection, X axis and preprocessing apply to the current file or to
+all open files with the same header. Matching files opened later join automatically, and single curves can be detached.
+Columns are matched by name.
 
-**Vorverarbeitung.** Nullabgleich (erste n Werte, X-Bereich, …), gleitender Mittelwert, Median, Savitzky-Golay,
-Tief-, Hoch- und Bandpass ohne Phasenverschiebung, Skalierung, Trend entfernen, Ableitung, Integral.
-Das Ergebnis lässt sich als neue Spalte übernehmen; die Originalwerte bleiben sonst unverändert.
+**Free choice of axes.** In every chart an axis can be the row number, any column, or two columns for date and time
+that are combined into one timestamp.
 
-**Heatmap und 3D.** Für Linienscanner mit einer Zeile je Profil, auch mit Zusatzspalten wie
-`Datum;Uhrzeit;Counter;Y;P0;…;P2048`: Z-Spalten und Y werden erkannt, ungleichmäßiger Vorschub wird entzerrt.
-X und Y lassen sich unabhängig voneinander einer Spalte zuordnen; Punktlisten (`X;Y;Z`) gehen ebenso. Beim Hineinzoomen werden die Originalwerte nachgeladen.
-Aussetzer wie −999 werden erkannt und lassen sich ausblenden. Dazu Ebenenabgleich und Profilschnitte.
+**Aligning curves.** Drag curves in X and Y with the mouse, with optional snapping at similar peaks, valleys and corners of
+nearby curves. Offsets can also be typed in or determined automatically.
 
-## Messwerte
+**Preprocessing.** Zero offset, moving average, median, exponential smoothing, Savitzky-Golay, outlier removal, low-pass,
+high-pass, band-pass and band-stop without phase shift, RMS, scaling, normalising, detrending, derivative, integral.
+The original values stay unchanged; the result can be added as a new column.
 
-Gemessen auf dem Entwicklungsrechner mit 2050 × 1.000.000 Werten (14,3 GB). Die Datei lag dabei vermutlich schon im
-Windows-Dateicache; beim ersten Öffnen begrenzt das Laufwerk.
+**Heatmap and 3D.** For line scanners with one row per profile, including extra columns such as
+`Datum;Uhrzeit;Counter;Y;P0;…;P2048`: Z columns and Y are detected and uneven feed is corrected.
+X and Y can each be taken from a column; point lists (`X;Y;Z`) work as well. Zooming in loads the original values.
+Dropouts such as −999 are detected and can be hidden. Plane levelling and profile sections are included.
 
-| | Zeit |
+## Performance
+
+Measured on the development machine with version 0.1 and 2050 × 1,000,000 values (14.3 GB). The file was probably already
+in the Windows file cache; when a file is opened for the first time, the drive is the limit.
+
+| | Time |
 |---|---|
-| Erste Zeilen sichtbar | 21 ms |
-| Alle Zeilen indiziert | 2,1 s |
-| Eine Spalte lesen (1 Mio. Werte) | 0,24 s |
-| Heatmap: erste Vorschau / alle 2 Mrd. Werte | 20 ms / 4,1 s |
-| Speichern nach Änderung einzelner Zellen und Zeilen | 8 s |
-| Speichern nach Löschen einer Spalte | 15 s |
+| First rows visible | 21 ms |
+| All rows indexed | 2.1 s |
+| Reading one column (1 million values) | 0.24 s |
+| Heatmap: first preview / all 2 billion values | 20 ms / 4.1 s |
+| Saving after changing single cells and rows | 8 s |
+| Saving after deleting a column | 15 s |
 
-## Selbst bauen
+## Building
 
-Benötigt [Rust](https://rustup.rs) und die Visual Studio Build Tools (C++).
+Requires [Rust](https://rustup.rs) and the Visual Studio Build Tools (C++).
 
 ```powershell
 cargo build --release
@@ -73,9 +84,9 @@ cargo test --release
 cargo run --release --example testdaten -- testdaten 20000
 ```
 
-Neue Version veröffentlichen: `version` in `Cargo.toml` erhöhen, committen und einen passenden Tag (`v0.2.0`) pushen.
-GitHub Actions baut dann alle drei Varianten, und installierte Programme bieten das Update an.
+To publish a new version, raise `version` in `Cargo.toml`, commit, and push a matching tag (`v0.2.0`).
+GitHub Actions then builds all three variants, and installed copies offer the update.
 
-## Lizenz
+## License
 
 [MIT](LICENSE)

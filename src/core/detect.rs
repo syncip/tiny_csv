@@ -1,15 +1,15 @@
 //! Erkennt Kodierung, Trennzeichen, Dezimaltrenner, Kopfzeile und Datenbeginn.
 
-use super::parse::{for_fields, parse_num, parse_time, trim_field};
+use super::parse::{for_fields, parse_num, parse_time, time_kind, trim_field};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Enc {
     Utf8,
     Cp1252,
 }
 
 /// Wie die Datei zu lesen ist. Zeilennummern sind nullbasiert und logisch.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Format {
     pub enc: Enc,
     pub bom: bool,
@@ -30,7 +30,7 @@ impl Format {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     Number,
     /// Datum mit Uhrzeit, Sekunden seit 1970
@@ -85,6 +85,118 @@ fn mode(it: impl Iterator<Item = usize>) -> (usize, usize) {
     counts.into_iter().max_by_key(|&(n, c)| (c, n)).unwrap_or((1, 0))
 }
 
+/// Gestalt eines Feldes. Auch unbekannte Zeitformate wie `17_Aug_26` haben eine feste Gestalt.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum Class {
+    Number,
+    Time(Kind),
+    Shape(Vec<u8>),
+    Text,
+}
+
+fn class(f: &[u8], decimal: u8) -> Option<Class> {
+    let f = trim_field(f);
+    if f.is_empty() {
+        return None;
+    }
+    if parse_num(f, decimal).is_some() {
+        return Some(Class::Number);
+    }
+    if let Some(k) = time_kind(f) {
+        return Some(Class::Time(k));
+    }
+    if f.len() > 40 || f.iter().filter(|b| b.is_ascii_digit()).count() * 2 < f.len() {
+        return Some(Class::Text);
+    }
+    let mut s: Vec<u8> = f
+        .iter()
+        .map(|b| match b {
+            b'0'..=b'9' => b'9',
+            b if b.is_ascii_alphabetic() || *b >= 128 => b'a',
+            b => *b,
+        })
+        .collect();
+    s.dedup();
+    Some(Class::Shape(s))
+}
+
+/// Sucht Datenbeginn, Kopf- und Einheitenzeile. Zwischen Kopf und Daten darf ein Parameterblock liegen.
+/// `None`, wenn keine Spalte Messwerte enthält.
+fn find_rows(top: &[&[u8]], body: &[&[u8]], delim: u8, decimal: u8, cols: usize) -> Option<(Option<usize>, Option<usize>, usize)> {
+    // Was steht weiter unten in der Datei üblicherweise in jeder Spalte?
+    let mut tally: Vec<std::collections::HashMap<Class, usize>> = vec![Default::default(); cols];
+    for l in body {
+        for (t, f) in tally.iter_mut().zip(fields(l, delim)) {
+            if let Some(c) = class(f, decimal) {
+                *t.entry(c).or_insert(0) += 1;
+            }
+        }
+    }
+    let want: Vec<Option<(Class, bool)>> = tally
+        .into_iter()
+        .map(|t| {
+            let total: usize = t.values().sum();
+            let (c, n) = t.into_iter().max_by_key(|t| t.1)?;
+            let always = total * 10 >= body.len() * 9;
+            (c != Class::Text && n * 10 >= total * 8 && total * 2 >= body.len()).then_some((c, always))
+        })
+        .collect();
+    let timed = want.iter().flatten().any(|w| w.0 != Class::Number);
+    let full = want.iter().flatten().filter(|w| w.1).count();
+    if want.iter().all(Option::is_none) {
+        return None;
+    }
+
+    let is_data = |l: &[u8]| {
+        let f = fields(l, delim);
+        if f.len().abs_diff(cols) > 1 {
+            return false;
+        }
+        let (mut hit, mut present, mut wrong) = (0, 0, 0);
+        for (f, w) in f.iter().zip(&want) {
+            let Some((w, always)) = w else { continue };
+            match class(f, decimal) {
+                None if *always && *w != Class::Number => return false,
+                None => {}
+                Some(c) if c == *w => {
+                    hit += 1;
+                    present += *always as usize;
+                }
+                // Zeitspalten müssen stimmen, an ihnen erkennt man Parameterzeilen.
+                Some(_) if *w != Class::Number => return false,
+                Some(_) => wrong += 1,
+            }
+        }
+        hit > 0 && present * 2 >= full && if timed { wrong <= hit } else { wrong == 0 }
+    };
+    let ok: Vec<bool> = top.iter().map(|l| is_data(l)).collect();
+    let steady = |i: usize| {
+        let next: Vec<bool> = (i..top.len()).filter(|&k| !top[k].is_empty()).map(|k| ok[k]).take(20).collect();
+        next.iter().filter(|b| **b).count() * 5 >= next.len() * 4
+    };
+    let first = (0..top.len()).find(|&i| ok[i] && steady(i)).or_else(|| ok.iter().position(|b| *b)).unwrap_or(0);
+
+    // Beschriftungen: Text, wo unten Werte stehen, und mindestens halb so breit gefüllt wie die Tabelle
+    let label = |i: usize| -> Option<(usize, bool)> {
+        let f = fields(top[i], delim);
+        let filled = f.iter().filter(|f| !trim_field(f).is_empty()).count();
+        if f.len().abs_diff(cols) > 1 || (filled * 2 < cols && cols > 2) || filled == 0 {
+            return None;
+        }
+        let over: Vec<_> = f.iter().zip(&want).filter(|(_, w)| w.is_some()).filter_map(|(f, _)| class(f, decimal)).collect();
+        let values = over.iter().filter(|c| matches!(c, Class::Number | Class::Time(_))).count();
+        (!over.is_empty() && values * 10 <= over.len()).then(|| (filled, f.iter().all(|f| looks_like_unit(trim_field(f)))))
+    };
+    let labels: Vec<(usize, usize, bool)> = (0..first).filter_map(|i| label(i).map(|(n, u)| (i, n, u))).collect();
+    // Die am vollständigsten gefüllte Zeile ist der Kopf, bei Gleichstand die den Daten nächste.
+    let best = |units: bool| labels.iter().filter(|l| l.2 == units).max_by_key(|l| (l.1, l.0)).map(|l| l.0);
+    let (header, unit) = match (best(false), best(true)) {
+        (Some(h), u) => (Some(h), u.filter(|u| *u > h)),
+        (None, u) => (u, None),
+    };
+    Some((header, unit, first))
+}
+
 pub struct Detected {
     pub format: Format,
     pub columns: usize,
@@ -107,7 +219,10 @@ pub fn detect(head: &[u8], middle: &[u8], complete: bool) -> Detected {
         }
     }
     if body.is_empty() {
-        body = top[top.len() / 2..].iter().copied().take(60).collect();
+        // Bei kurzen Dateien eher das Ende: vorn kann ein langer Parameterblock stehen.
+        let tail = (top.len() / 4).max((top.len() / 2).min(5)).max(1);
+        let from = if top.len() >= 200 { top.len() / 2 } else { top.len().saturating_sub(tail) };
+        body = top[from..].iter().copied().take(60).collect();
     }
     body.retain(|l| !l.is_empty());
 
@@ -151,61 +266,11 @@ pub fn detect(head: &[u8], middle: &[u8], complete: bool) -> Detected {
     let decimal = if comma > dot { b',' } else { b'.' };
 
     let (cols, _) = mode(body.iter().map(|l| fields(l, delim).len()));
-    let is_val = |f: &[u8]| parse_num(f, decimal).is_some() || parse_time(f).is_some();
-    let mut numeric = vec![0usize; cols];
-    for l in &body {
-        for (i, f) in fields(l, delim).iter().enumerate().take(cols) {
-            numeric[i] += is_val(f) as usize;
-        }
-    }
-    let numeric: Vec<bool> = numeric.iter().map(|&c| c * 2 > body.len()).collect();
-    let n_numeric = numeric.iter().filter(|&&b| b).count();
-
-    let fits = |l: &[u8]| {
-        let f = fields(l, delim);
-        if f.len().abs_diff(cols) > 1 {
-            return false;
-        }
-        if n_numeric == 0 {
-            return f.len() == cols;
-        }
-        let ok = f
-            .iter()
-            .zip(&numeric)
-            .filter(|(f, n)| **n && (is_val(f) || trim_field(f).is_empty()))
-            .count();
-        let filled = f.iter().zip(&numeric).filter(|(f, n)| **n && is_val(f)).count();
-        ok * 10 >= n_numeric * 8 && filled > 0
-    };
-    let first = (0..top.len())
-        .find(|&i| top[i..].iter().take(4).filter(|l| !l.is_empty()).all(|l| fits(l)) && fits(top[i]))
-        .unwrap_or(0);
-
-    let (mut header_row, mut unit_row, mut data_start) = (None, None, first);
-    let width = |i: usize| fields(top[i], delim).len();
-    let filled = |i: usize| fields(top[i], delim).iter().filter(|f| !trim_field(f).is_empty()).count();
-    let near = |i: usize| width(i).abs_diff(cols) <= 1 && filled(i) * 2 >= cols;
-    if n_numeric == 0 {
-        if cols > 1 && top.len() > first + 1 {
-            header_row = Some(first as u64);
-            data_start = first + 1;
-        }
-    } else {
-        let mut i = first;
-        while i > 0 && top[i - 1].is_empty() {
-            i -= 1;
-        }
-        if i > 0 && width(i - 1).abs_diff(cols) <= 1 {
-            let last = i - 1;
-            let units = fields(top[last], delim).iter().all(|f| looks_like_unit(trim_field(f)));
-            if last > 0 && units && near(last - 1) {
-                header_row = Some(last as u64 - 1);
-                unit_row = Some(last as u64);
-            } else if near(last) || (cols <= 2 && filled(last) > 0) {
-                header_row = Some(last as u64);
-            }
-        }
-    }
+    let (header_row, unit_row, data_start) = find_rows(&top, &body, delim, decimal, cols).unwrap_or_else(|| {
+        // Reiner Text: erste Zeile in voller Breite ist der Kopf.
+        let first = top.iter().position(|l| fields(l, delim).len() == cols).unwrap_or(0);
+        if cols > 1 && top.len() > first + 1 { (Some(first), None, first + 1) } else { (None, None, first) }
+    });
 
     let quotes = memchr::memchr(b'"', head).is_some() || memchr::memchr(b'"', middle).is_some();
     let columns = top.iter().chain(body.iter()).map(|l| {
@@ -225,8 +290,8 @@ pub fn detect(head: &[u8], middle: &[u8], complete: bool) -> Detected {
             decimal,
             quoted_newlines: quotes,
             crlf: memchr::memchr(b'\n', head).is_some_and(|p| p > 0 && head[p - 1] == b'\r'),
-            header_row,
-            unit_row,
+            header_row: header_row.map(|r| r as u64),
+            unit_row: unit_row.map(|r| r as u64),
             data_start: data_start as u64,
         },
     }
@@ -303,6 +368,51 @@ mod tests {
         assert_eq!(r.format.data_start, 5);
         assert_eq!(r.columns, 3);
         assert!(r.format.crlf);
+    }
+
+    /// Kopf in Zeile 1, danach ein Parameterblock in voller Breite, Daten ab Zeile 22.
+    fn pruefstand(rows: usize, vorspann: usize) -> String {
+        let mut s = "Version;1;;;\n".repeat(vorspann);
+        s += "CSV.Datum;CSV.Zeitstempel;CSV.Position;CSV.Geschwindigkeit;CSV.Kraft\n";
+        s += "Parameter START;**********;0.000;0.000;0.000\n";
+        for (k, v) in [("Datenformatversion", "5.0"), ("Stationsnummer", "11"), ("Materialbezeichnung", "Probe A"), ("Kommentar", "Probelauf")] {
+            for _ in 0..5 - (k == "Kommentar") as usize - (k == "Stationsnummer") as usize {
+                s += &format!("{k};{v};0.000;0.000;0.000\n");
+            }
+        }
+        s += "Parameter ENDE;**********;0.000;0.000;0.000\n";
+        for i in 0..rows {
+            s += &format!("17.08.2026;08:55:{:02}:{:03};140.622;{}.5;-0.059\n", i / 250, i % 250 * 4, i);
+        }
+        s
+    }
+
+    #[test]
+    fn parameterblock_zwischen_kopf_und_daten() {
+        for rows in [8, 30, 230, 5000] {
+            let f = d(&pruefstand(rows, 0)).format;
+            assert_eq!((f.header_row, f.unit_row, f.data_start, f.decimal), (Some(0), None, 21, b'.'), "{rows} Zeilen");
+            let f = d(&pruefstand(rows, 6)).format;
+            assert_eq!((f.header_row, f.data_start), (Some(6), 27), "{rows} Zeilen, Kopf in Zeile 7");
+        }
+        // Dasselbe ohne Zeitspalten
+        let mut s = String::from("Weg;Kraft;Moment\nMaterial;Probe A;0.0\nDicke;0.1;0.0\nEnde;;\n");
+        (0..50).for_each(|i| s += &format!("{i};{i}.5;{}\n", i * 2));
+        let f = d(&s).format;
+        assert_eq!((f.header_row, f.data_start), (Some(0), 4));
+        // Unbekanntes Zeitformat: die gleichbleibende Gestalt genügt.
+        let mut s = String::from("Zeit|Wert\nAnlage|7\nCharge|12\n");
+        (0..50).for_each(|i| s += &format!("17#08#2026 - {:02}h{:02}|{i}\n", i / 60, i % 60));
+        let f = d(&s).format;
+        assert_eq!((f.delim, f.header_row, f.data_start), (b'|', Some(0), 3));
+    }
+
+    #[test]
+    fn einzelne_fehler_in_den_daten() {
+        let mut s = String::from("t;a;b\n");
+        (0..50).for_each(|i| s += &format!("{i};{};{i}.5\n", if i == 3 { "Fehler".into() } else { i.to_string() }));
+        let f = d(&s).format;
+        assert_eq!((f.header_row, f.data_start), (Some(0), 1), "eine fehlerhafte Zeile verschiebt den Beginn nicht");
     }
 
     #[test]

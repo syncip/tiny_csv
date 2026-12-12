@@ -320,7 +320,7 @@ impl Surface {
         // Der Punktabstand geht nur bei versetzten Profilen in das Raster selbst ein.
         let offset = self.spec.x != Axis::Row && self.spec.y != Axis::Row && self.spec.cols.len() > 1;
         self.spec.dx = if offset { self.pitch[0] } else { 1.0 };
-        let key = (doc.revision, self.spec.clone());
+        let key = (doc.stamp, self.spec.clone());
         if self.built.as_ref() != Some(&key) {
             let keep = self.built.as_ref().is_some_and(|b| b.0 == key.0 && b.1.same_layout(&key.1)) && self.layout.is_some();
             self.built = Some(key);

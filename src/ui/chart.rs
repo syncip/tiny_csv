@@ -1,6 +1,7 @@
 //! Linien-, Punkt-, Balkendiagramme und Histogramme über mehrere Dateien.
 
 use super::colors;
+use crate::core::calc::Names;
 use crate::core::detect::Kind;
 use crate::core::doc::Document;
 use crate::core::job::{Job, Poll};
@@ -8,7 +9,7 @@ use crate::core::view::{Axis, ColSrc};
 use crate::dsp::{self, Step, ZeroRef};
 use eframe::egui::{self, Color32, DragValue, Id, Key, Pos2, Rect, RichText, Ui, vec2};
 use egui_plot::{Bar, BarChart, CoordinatesFormatter, Corner, GridMark, Legend, Line, Plot, PlotBounds, PlotPoints, Points};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 type Col = Arc<Vec<f64>>;
@@ -19,6 +20,8 @@ pub enum Form {
     Scatter,
     Bar,
     Histogram,
+    /// Amplitude über der Frequenz
+    Spectrum,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,6 +29,14 @@ enum Lock {
     Free,
     X,
     Y,
+}
+
+/// Aufteilung auf mehrere Diagramme
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stack {
+    Together,
+    Unit,
+    Column,
 }
 
 /// Positionen der Extremwerte je Block, damit auch sehr lange Kurven flüssig bleiben.
@@ -109,6 +120,10 @@ pub struct Series {
     id: u64,
     pub doc: u64,
     col: ColSrc,
+    /// Eindeutiger Spaltenname; verbindet gleiche Spalten verschiedener Dateien
+    key: String,
+    /// Vorverarbeitung folgt der gleichen Spalte der anderen Dateien
+    linked: bool,
     x: Axis,
     pub name: String,
     unit: String,
@@ -126,6 +141,8 @@ pub struct Series {
     curve: Option<Arc<Curve>>,
     pub error: Option<String>,
     job: Option<Job<Processed>>,
+    spec: Option<Option<Arc<Curve>>>,
+    spec_job: Option<Job<Option<Curve>>>,
     stale: bool,
     geo: Option<(GeoKey, Arc<Vec<Vec<[f64; 2]>>>)>,
 }
@@ -137,6 +154,24 @@ struct Load {
     job: Job<Option<Vec<Col>>>,
 }
 
+struct Known {
+    stamp: (u64, usize),
+    header: bool,
+    names: Names,
+    /// Dateien mit gleichem Kopf haben dieselbe Gruppe.
+    group: u64,
+}
+
+/// Gleicher Kopf: mindestens 80 % der Spalten der schmaleren Datei kommen in der anderen vor.
+fn same_header(a: &Known, b: &Known) -> bool {
+    let (a, b) = if a.names.keys.len() <= b.names.keys.len() { (a, b) } else { (b, a) };
+    if !a.header || !b.header {
+        return a.header == b.header && a.names.keys.len() == b.names.keys.len();
+    }
+    let hits = a.names.keys.iter().filter(|k| b.names.find(k).is_some()).count();
+    hits > 0 && hits * 5 >= a.names.keys.len() * 4
+}
+
 pub struct Chart {
     pub series: Vec<Series>,
     pub form: Form,
@@ -145,9 +180,25 @@ pub struct Chart {
     moving: bool,
     lock: Lock,
     grabbed: Option<u64>,
-    stacked: bool,
+    /// Beim Verschieben an ähnlichen markanten Punkten einrasten
+    snap: bool,
+    /// Verschiebung laut Maus, ohne Einrasten
+    free: [f64; 2],
+    stack: Option<Stack>,
     markers: bool,
     bins: usize,
+    /// Auswahl, X-Achse und Vorverarbeitung gelten für alle Dateien mit gleichem Kopf
+    pub all: bool,
+    hidden: HashSet<u64>,
+    known: HashSet<u64>,
+    doc_slots: HashMap<u64, usize>,
+    names: HashMap<u64, Known>,
+    /// Ausschnitt mit der linken Maustaste aufziehen
+    box_zoom: bool,
+    zoom: f32,
+    fit_y: bool,
+    #[cfg(test)]
+    last_bounds: [f64; 4],
     pub default_x: HashMap<u64, Axis>,
     loads: Vec<Load>,
     fit: bool,
@@ -165,9 +216,21 @@ impl Default for Chart {
             moving: false,
             lock: Lock::Free,
             grabbed: None,
-            stacked: false,
+            snap: true,
+            free: [0.0; 2],
+            stack: None,
             markers: false,
             bins: 80,
+            all: true,
+            hidden: HashSet::new(),
+            known: HashSet::new(),
+            doc_slots: HashMap::new(),
+            names: HashMap::new(),
+            box_zoom: false,
+            zoom: 1.0,
+            fit_y: false,
+            #[cfg(test)]
+            last_bounds: [0.0; 4],
             default_x: HashMap::new(),
             loads: vec![],
             fit: true,
@@ -201,20 +264,116 @@ impl Chart {
         self.series.iter().any(|s| s.doc == doc && s.col == col)
     }
 
-    pub fn toggle(&mut self, doc: &Document, col: usize) {
-        let src = doc.view.col_src(col);
-        if self.has(doc.id, src) {
-            self.series.retain(|s| !(s.doc == doc.id && s.col == src));
+    /// Liest die Spaltennamen neuer und geänderter Dateien und bildet Gruppen mit gleichem Kopf.
+    fn refresh(&mut self, docs: &[&Document]) {
+        let mut changed = self.names.len();
+        self.names.retain(|id, _| docs.iter().any(|d| d.id == *id));
+        changed -= self.names.len();
+        for d in docs.iter().filter(|d| d.ready()) {
+            let stamp = (d.stamp, d.view.n_cols());
+            if self.names.get(&d.id).is_none_or(|k| k.stamp != stamp) {
+                let k = Known { stamp, header: d.view.fmt.header_row.is_some(), names: Names::new(&d.view), group: d.id };
+                self.names.insert(d.id, k);
+                changed += 1;
+            }
+        }
+        if changed == 0 {
             return;
         }
-        let x = self.default_x.get(&doc.id).copied().unwrap_or_else(|| Self::guess_x(doc));
-        self.default_x.insert(doc.id, x);
+        let ids: Vec<u64> = docs.iter().map(|d| d.id).filter(|id| self.names.contains_key(id)).collect();
+        for (i, id) in ids.iter().enumerate() {
+            let me = &self.names[id];
+            let first = ids[..i].iter().find(|o| same_header(&self.names[o], me));
+            let g = first.map_or(*id, |o| self.names[o].group);
+            self.names.get_mut(id).unwrap().group = g;
+        }
+        for s in &mut self.series {
+            if let Some((k, c)) = self.names.get(&s.doc).and_then(|k| Some((k, k.names.pos(s.col)?))) {
+                s.key = k.names.keys[c].clone();
+            }
+        }
+    }
+
+    /// Alle offenen Dateien mit gleichem Kopf, einschließlich `doc`.
+    pub fn peers(&self, doc: u64) -> Vec<u64> {
+        let Some(g) = self.names.get(&doc).map(|k| k.group) else { return vec![doc] };
+        let mut v: Vec<u64> = self.names.iter().filter(|(_, k)| k.group == g).map(|(id, _)| *id).collect();
+        v.sort();
+        v
+    }
+
+    fn targets(&self, doc: u64) -> Vec<u64> {
+        if self.all { self.peers(doc) } else { vec![doc] }
+    }
+
+    /// Überträgt eine Achse nach Spaltennamen auf eine andere Datei.
+    fn map_axis(&self, x: Axis, from: u64, to: &Document) -> Option<Axis> {
+        if from == to.id {
+            return Some(x);
+        }
+        let (a, b) = (&self.names.get(&from)?.names, &self.names.get(&to.id)?.names);
+        x.map(|c| Some(to.view.col_src(b.find(&a.keys[a.pos(c)?])?)))
+    }
+
+    /// X-Achse einer Datei: gewählt, sonst wie in den anderen Dateien, sonst erraten.
+    pub fn x_of(&mut self, docs: &[&Document], d: &Document) -> Axis {
+        if let Some(x) = self.default_x.get(&d.id) {
+            return *x;
+        }
+        self.refresh(docs);
+        let like = self.targets(d.id).into_iter().find_map(|o| self.map_axis(*self.default_x.get(&o)?, o, d));
+        let x = like.unwrap_or_else(|| Self::guess_x(d));
+        self.default_x.insert(d.id, x);
+        x
+    }
+
+    /// Zeichnet eine Spalte oder entfernt sie, je nach Schalter in allen Dateien mit gleichem Kopf.
+    /// Liefert die Namen der Dateien, denen die Spalte fehlt.
+    pub fn toggle(&mut self, docs: &[&Document], id: u64, col: usize) -> Vec<String> {
+        self.refresh(docs);
+        let Some(key) = self.names.get(&id).and_then(|k| k.names.keys.get(col)).cloned() else { return vec![] };
+        let Some(me) = docs.iter().find(|d| d.id == id) else { return vec![] };
+        let on = !self.has(id, me.view.col_src(col));
+        let targets = self.targets(id);
+        let mut missing = vec![];
+        for d in docs.iter().filter(|d| targets.contains(&d.id)) {
+            // Die angeklickte Spalte selbst gilt auch dann, wenn ihr Name mehrfach vorkommt.
+            match if d.id == id { Some(col) } else { self.names[&d.id].names.find(&key) } {
+                Some(c) if on => self.add(docs, d, c, &key),
+                Some(c) => {
+                    let src = d.view.col_src(c);
+                    self.series.retain(|s| !(s.doc == d.id && s.col == src));
+                }
+                None => missing.push(d.name.clone()),
+            }
+        }
+        if on {
+            self.selected = self.series.iter().find(|s| s.doc == id && s.key == key).map(|s| s.id);
+        }
+        missing
+    }
+
+    fn add(&mut self, docs: &[&Document], doc: &Document, col: usize, key: &str) {
+        let src = doc.view.col_src(col);
+        if self.has(doc.id, src) {
+            return;
+        }
+        let x = self.x_of(docs, doc);
+        let peers = self.targets(doc.id);
+        let like = self.series.iter().find(|s| s.linked && s.key == key && peers.contains(&s.doc));
+        let (steps, rate) = like.map_or((vec![], None), |s| (s.steps.clone(), s.rate));
+        if !self.doc_slots.contains_key(&doc.id) {
+            let free = (0..).find(|k| !self.doc_slots.values().any(|s| s == k)).unwrap();
+            self.doc_slots.insert(doc.id, free);
+        }
         // Kleinste freie Farbe: bestehende Kurven behalten ihre.
         let slot = (0..).find(|k| !self.series.iter().any(|s| s.slot == *k)).unwrap();
         let mut s = Series {
             id: self.next_id,
             doc: doc.id,
             col: src,
+            key: key.to_owned(),
+            linked: true,
             x,
             name: doc.view.col_name(col),
             unit: doc.view.col_unit(col),
@@ -222,8 +381,8 @@ impl Chart {
             x_kind: Kind::Number,
             slot,
             visible: true,
-            steps: vec![],
-            rate: None,
+            steps,
+            rate,
             auto_rate: None,
             dx: 0.0,
             dy: 0.0,
@@ -232,14 +391,161 @@ impl Chart {
             curve: None,
             error: None,
             job: None,
+            spec: None,
+            spec_job: None,
             stale: false,
             geo: None,
         };
         s.update_x(doc);
         self.next_id += 1;
-        self.selected = Some(s.id);
         self.series.push(s);
         self.fit = true;
+    }
+
+    /// Schaltet zwischen „nur diese Datei“ und „alle mit gleichem Kopf“ um.
+    pub fn set_all(&mut self, docs: &[&Document], id: u64, all: bool) {
+        self.all = all;
+        let Some(me) = docs.iter().find(|d| d.id == id).filter(|_| all) else { return };
+        let x = self.x_of(docs, me);
+        self.set_x(docs, id, x);
+        let mine: Vec<(usize, String)> =
+            self.series.iter().enumerate().filter(|(_, s)| s.doc == id).map(|(i, s)| (i, s.key.clone())).collect();
+        let targets = self.targets(id);
+        for (i, key) in mine {
+            for d in docs.iter().filter(|d| targets.contains(&d.id)) {
+                if let Some(c) = self.names[&d.id].names.find(&key) {
+                    self.add(docs, d, c, &key);
+                }
+            }
+            self.propagate(i);
+        }
+    }
+
+    /// Vorverarbeitung auf die verknüpften Kurven der anderen Dateien übertragen.
+    fn propagate(&mut self, i: usize) {
+        let s = &self.series[i];
+        let (id, key, steps, rate) = (s.id, s.key.clone(), s.steps.clone(), s.rate);
+        let peers = self.peers(s.doc);
+        let linked = s.linked;
+        let mut others = self.series.iter_mut().filter(|o| o.id != id && o.key == key && peers.contains(&o.doc));
+        if !self.all {
+            // Wer eine einzelne Datei ändert, will sie auch später eigenständig behalten.
+            if others.next().is_some() {
+                self.series[i].linked = false;
+            }
+        } else if linked {
+            for o in others.filter(|o| o.linked && (o.steps != steps || o.rate != rate)) {
+                o.steps = steps.clone();
+                o.rate = rate;
+                o.stale = true;
+            }
+        }
+    }
+
+    fn relink(&mut self, i: usize) {
+        let s = &self.series[i];
+        let peers = self.peers(s.doc);
+        let like = self.series.iter().find(|o| o.id != s.id && o.linked && o.key == s.key && peers.contains(&o.doc));
+        let like = like.map(|o| (o.steps.clone(), o.rate));
+        let s = &mut self.series[i];
+        s.linked = true;
+        if let Some((steps, rate)) = like {
+            s.steps = steps;
+            s.rate = rate;
+            s.stale = true;
+        }
+    }
+
+    /// Dateiliste mit dem Schalter für alle Dateien; liefert eine angeklickte Datei.
+    pub fn files_ui(&mut self, ui: &mut Ui, docs: &[&Document], active: u64, dark: bool) -> Option<u64> {
+        self.refresh(docs);
+        let peers = self.peers(active);
+        let shown: Vec<&&Document> =
+            docs.iter().filter(|d| peers.contains(&d.id) || self.series.iter().any(|s| s.doc == d.id)).collect();
+        if shown.len() < 2 {
+            return None;
+        }
+        let mut pick = None;
+        if peers.len() > 1 {
+            ui.label("Gilt für");
+            let mut all = self.all;
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut all, false, "nur diese Datei");
+                ui.selectable_value(&mut all, true, format!("alle {} mit gleichem Kopf", peers.len()))
+                    .on_hover_text("Spaltenauswahl, X-Achse und Vorverarbeitung gelten gemeinsam. Verschieben bleibt je Datei getrennt.");
+            });
+            if all != self.all {
+                self.set_all(docs, active, all);
+            }
+            ui.add_space(4.0);
+        }
+        ui.label("Dateien");
+        let by_doc = self.by_doc();
+        egui::ScrollArea::vertical().id_salt("dateien").max_height(150.0).show(ui, |ui| {
+            for d in shown {
+                ui.horizontal(|ui| {
+                    let mut on = !self.hidden.contains(&d.id);
+                    if ui.checkbox(&mut on, "").on_hover_text("Kurven dieser Datei anzeigen").changed() {
+                        if on { self.hidden.remove(&d.id) } else { self.hidden.insert(d.id) };
+                    }
+                    if let Some(slot) = self.doc_slots.get(&d.id).filter(|_| by_doc) {
+                        let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
+                        ui.painter().rect_filled(r, 3.0, colors::series(*slot, dark));
+                    }
+                    let r = ui.add(egui::Button::selectable(d.id == active, &d.name).truncate());
+                    if r.on_hover_text(d.path.display().to_string()).clicked() {
+                        pick = Some(d.id);
+                    }
+                });
+            }
+        });
+        ui.add_space(4.0);
+        pick
+    }
+
+    fn many_docs(&self) -> bool {
+        self.series.iter().any(|s| s.doc != self.series[0].doc)
+    }
+
+    fn one_column(&self) -> bool {
+        self.series.iter().all(|s| s.key == self.series[0].key)
+    }
+
+    /// Ohne Vorgabe erhält beim Dateivergleich jede Spalte ihr eigenes Diagramm.
+    fn stacking(&self) -> Stack {
+        let auto = if self.many_docs() && !self.one_column() { Stack::Column } else { Stack::Together };
+        self.stack.unwrap_or(auto)
+    }
+
+    /// Steht die Farbe für die Datei statt für die Spalte?
+    fn by_doc(&self) -> bool {
+        self.many_docs() && (self.one_column() || self.stacking() == Stack::Column)
+    }
+
+    fn slot(&self, s: &Series) -> usize {
+        if self.by_doc() { self.doc_slots.get(&s.doc).copied().unwrap_or(s.slot) } else { s.slot }
+    }
+
+    fn visible(&self, s: &Series) -> bool {
+        s.visible && !self.hidden.contains(&s.doc)
+    }
+
+    /// Kurven, deren Dateien verschiedene X-Achsen benutzen, liegen nie aufeinander.
+    fn mixed_x(&self) -> bool {
+        let mut v = self.series.iter().filter(|s| self.visible(s));
+        v.next().is_some_and(|a| v.any(|s| s.x_name != a.x_name))
+    }
+
+    fn equalise_x(&mut self, docs: &[&Document]) {
+        self.refresh(docs);
+        let Some(s) = self.series.iter().find(|s| Some(s.id) == self.selected).or(self.series.first()) else { return };
+        let (x, from) = (s.x, s.doc);
+        let all: Vec<Option<Axis>> = docs.iter().map(|d| self.map_axis(x, from, d)).collect();
+        // Fehlt die Spalte irgendwo, ist die Zeilennummer der gemeinsame Nenner.
+        let ok = docs.iter().zip(&all).all(|(d, x)| x.is_some() || !self.series.iter().any(|s| s.doc == d.id));
+        for (d, x) in docs.iter().zip(all) {
+            self.put_x(d, if ok { x.unwrap_or(Axis::Row) } else { Axis::Row });
+        }
     }
 
     /// Erste Spalte als X, wenn sie nach Zeit oder einer stetig steigenden Größe aussieht.
@@ -261,7 +567,21 @@ impl Chart {
         if rising { Axis::Col(v.col_src(0)) } else { Axis::Row }
     }
 
-    pub fn set_x(&mut self, doc: &Document, x: Axis) {
+    /// Liefert die Namen der Dateien, denen die Spalte fehlt.
+    pub fn set_x(&mut self, docs: &[&Document], id: u64, x: Axis) -> Vec<String> {
+        self.refresh(docs);
+        let targets = self.targets(id);
+        let mut missing = vec![];
+        for d in docs.iter().filter(|d| targets.contains(&d.id)) {
+            match self.map_axis(x, id, d) {
+                Some(x) => self.put_x(d, x),
+                None => missing.push(d.name.clone()),
+            }
+        }
+        missing
+    }
+
+    fn put_x(&mut self, doc: &Document, x: Axis) {
         self.default_x.insert(doc.id, x);
         for s in self.series.iter_mut().filter(|s| s.doc == doc.id) {
             s.x = x;
@@ -271,10 +591,22 @@ impl Chart {
         self.fit = true;
     }
 
+    /// Nach geänderten Einleseeinstellungen: alles neu laden und einpassen.
+    pub fn reparsed(&mut self, doc: &Document) {
+        if self.default_x.get(&doc.id).is_some_and(|x| doc.view.axis_info(*x).is_none()) {
+            self.default_x.remove(&doc.id);
+        }
+        self.series.iter_mut().filter(|s| s.doc == doc.id).for_each(|s| s.raw = None);
+        self.fit = true;
+    }
+
     pub fn close_doc(&mut self, id: u64) {
         self.series.retain(|s| s.doc != id);
         self.loads.retain(|l| l.doc != id);
         self.default_x.remove(&id);
+        self.doc_slots.remove(&id);
+        self.hidden.remove(&id);
+        self.known.remove(&id);
     }
 
     /// Nach dem Speichern wird die Datei neu geöffnet: Kurven auf das neue Dokument umhängen.
@@ -296,6 +628,13 @@ impl Chart {
                 None => false,
             }
         });
+        self.known.insert(new.id);
+        if let Some(s) = self.doc_slots.remove(&old) {
+            self.doc_slots.insert(new.id, s);
+        }
+        if self.hidden.remove(&old) {
+            self.hidden.insert(new.id);
+        }
         if let Some(x) = self.default_x.remove(&old) {
             self.default_x.insert(new.id, x.map(map).unwrap_or(Axis::Row));
         }
@@ -303,7 +642,7 @@ impl Chart {
 
     /// Voreinstellungen für automatische Bildschirmfotos.
     pub fn demo(&mut self, mode: &str) {
-        self.stacked = mode == "getrennt";
+        self.stack = (mode == "getrennt").then_some(Stack::Unit);
         if mode == "dunkel" {
             for s in &mut self.series {
                 s.steps = vec![Step::Zero(ZeroRef::FirstN(1000)), Step::Lowpass { hz: 5.0, order: 4 }];
@@ -312,19 +651,51 @@ impl Chart {
     }
 
     #[cfg(test)]
+    pub fn set_steps(&mut self, i: usize, steps: Vec<Step>) {
+        self.series[i].steps = steps;
+        self.series[i].stale = true;
+        self.propagate(i);
+    }
+
+    /// Sichtbarer Bereich des ersten Diagramms
+    #[cfg(test)]
+    pub fn shown_bounds(&self) -> [f64; 4] {
+        self.last_bounds
+    }
+
+    #[cfg(test)]
     pub fn max_y(&self, i: usize) -> Option<f64> {
         self.series[i].curve.as_ref()?.bounds.map(|b| b[3])
     }
 
     pub fn busy(&self) -> bool {
-        !self.loads.is_empty() || self.series.iter().any(|s| s.job.is_some())
+        !self.loads.is_empty() || self.series.iter().any(|s| s.job.is_some() || s.spec_job.is_some())
     }
 
     /// Lädt fehlende Spalten und startet die Verarbeitung.
     pub fn update(&mut self, docs: &[&Document]) {
+        self.refresh(docs);
+        // Neu geöffnete Dateien mit gleichem Kopf übernehmen die gezeigten Spalten.
+        for d in docs.iter().filter(|d| d.ready()) {
+            if !self.known.insert(d.id) || !self.all {
+                continue;
+            }
+            let peers = self.peers(d.id);
+            let mut keys: Vec<String> = vec![];
+            for s in self.series.iter().filter(|s| s.linked && s.doc != d.id && peers.contains(&s.doc)) {
+                if !keys.contains(&s.key) {
+                    keys.push(s.key.clone());
+                }
+            }
+            for k in keys {
+                if let Some(c) = self.names[&d.id].names.find(&k) {
+                    self.add(docs, d, c, &k);
+                }
+            }
+        }
         let mut loads = std::mem::take(&mut self.loads);
         loads.retain(|l| match l.job.poll() {
-            Poll::Pending => docs.iter().any(|d| d.id == l.doc && d.revision == l.rev),
+            Poll::Pending => docs.iter().any(|d| d.id == l.doc && d.stamp == l.rev),
             Poll::Failed | Poll::Ready(None) => false,
             Poll::Ready(Some(cols)) => {
                 let get = |a: Axis| l.cols.iter().position(|x| *x == a).map(|i| cols[i].clone());
@@ -349,7 +720,7 @@ impl Chart {
                 continue;
             }
             let mut need: Vec<Axis> = vec![];
-            for s in self.series.iter_mut().filter(|s| s.doc == d.id && (s.raw.is_none() || s.raw_rev != d.revision)) {
+            for s in self.series.iter_mut().filter(|s| s.doc == d.id && (s.raw.is_none() || s.raw_rev != d.stamp)) {
                 if d.view.axis_info(s.x).is_none() {
                     s.x = Axis::Row; // X-Spalte wurde gelöscht
                 }
@@ -370,7 +741,7 @@ impl Chart {
             let (view, axes) = (d.view.clone(), need.clone());
             self.loads.push(Load {
                 doc: d.id,
-                rev: d.revision,
+                rev: d.stamp,
                 cols: need,
                 job: Job::spawn("Spalten laden", move |p| {
                     view.axis_values(&axes, p).map(|v| v.into_iter().map(Arc::new).collect())
@@ -378,40 +749,100 @@ impl Chart {
             });
         }
         for s in &mut self.series {
-            s.update();
+            s.update(self.form == Form::Spectrum);
         }
     }
 
     // ---- Bedienfelder ----------------------------------------------------------------
 
-    pub fn toolbar(&mut self, ui: &mut Ui) {
-        for (f, n) in [(Form::Line, "Linie"), (Form::Scatter, "Punkte"), (Form::Bar, "Balken"), (Form::Histogram, "Histogramm")] {
+    pub fn toolbar(&mut self, ui: &mut Ui, docs: &[&Document]) {
+        let forms = [
+            (Form::Line, "Linie"),
+            (Form::Scatter, "Punkte"),
+            (Form::Bar, "Balken"),
+            (Form::Histogram, "Histogramm"),
+            (Form::Spectrum, "Spektrum"),
+        ];
+        for (f, n) in forms {
             if ui.selectable_label(self.form == f, n).clicked() {
                 self.form = f;
                 self.fit = true;
             }
         }
         ui.separator();
+        let i = self.series.iter().position(|s| Some(s.id) == self.selected).or((!self.series.is_empty()).then_some(0));
+        ui.add_enabled_ui(i.is_some(), |ui| {
+            ui.menu_button("∿ Filter", |ui| {
+                let i = i.unwrap();
+                ui.label(RichText::new(format!("Für „{}“", self.series[i].name)).weak());
+                if let Some(step) = step_menu(ui, self.series[i].auto_rate) {
+                    self.selected = Some(self.series[i].id);
+                    self.series[i].steps.push(step);
+                    self.series[i].stale = true;
+                    self.propagate(i);
+                }
+            })
+            .response
+            .on_hover_text("Glätten, Tiefpass, Hochpass und mehr. Einstellen und entfernen rechts unter „Vorverarbeitung“.");
+        });
+        ui.separator();
         if self.form == Form::Histogram {
             ui.label("Klassen");
             ui.add(super::num(&mut self.bins).range(2..=2000));
-        } else {
+        } else if self.form != Form::Spectrum {
             ui.toggle_value(&mut self.moving, "✋ Kurven verschieben")
                 .on_hover_text("Kurve mit der Maus ziehen, um sie auszurichten. Geht auch ohne diesen Schalter mit gedrückter Umschalttaste.");
             if self.moving {
                 ui.selectable_value(&mut self.lock, Lock::Free, "frei");
                 ui.selectable_value(&mut self.lock, Lock::X, "nur X");
                 ui.selectable_value(&mut self.lock, Lock::Y, "nur Y");
+                ui.checkbox(&mut self.snap, "Einrasten").on_hover_text(
+                    "Rastet ein, wenn Spitzen, Täler oder Knicke zweier Kurven nah beieinanderliegen und ähnlich aussehen. \
+                     Mit gedrückter Alt-Taste ziehst du kurz ohne Einrasten.",
+                );
             }
         }
         ui.separator();
         if self.form == Form::Line {
             ui.toggle_value(&mut self.markers, "Messpunkte");
         }
-        ui.toggle_value(&mut self.stacked, "Getrennt nach Einheit")
-            .on_hover_text("Eigenes Diagramm je Einheit mit gemeinsamer X-Achse");
+        let mut stack = self.stacking();
+        let name = |s| match s {
+            Stack::Together => "Ein Diagramm",
+            Stack::Unit => "Je Einheit",
+            Stack::Column => "Je Spalte",
+        };
+        egui::ComboBox::from_id_salt("aufteilung").width(96.0).selected_text(name(stack)).show_ui(ui, |ui| {
+            for s in [Stack::Together, Stack::Unit, Stack::Column] {
+                if ui.selectable_value(&mut stack, s, name(s)).changed() {
+                    self.stack = Some(s);
+                    self.fit = true;
+                }
+            }
+        })
+        .response
+        .on_hover_text("Mehrere Diagramme untereinander teilen sich die X-Achse.");
+        ui.separator();
+        ui.toggle_value(&mut self.box_zoom, "🔍 Ausschnitt")
+            .on_hover_text("Rechteck mit der linken Maustaste aufziehen. Mit der rechten Maustaste geht das immer.");
+        let hint = "Zoomen geht auch mit dem Mausrad, mit Strg nur in X, mit Umschalt nur in Y";
+        if ui.button("➕").on_hover_text(hint).clicked() {
+            self.zoom = 1.4;
+        }
+        if ui.button("➖").on_hover_text(hint).clicked() {
+            self.zoom = 1.0 / 1.4;
+        }
+        if ui.button("Höhe anpassen").on_hover_text("Passt Y an die Werte im sichtbaren X-Bereich an").clicked() {
+            self.fit_y = true;
+        }
         if ui.button("Alles zeigen").on_hover_text("Auch per Doppelklick ins Diagramm").clicked() {
             self.fit = true;
+        }
+        if self.mixed_x() {
+            ui.colored_label(ui.visuals().warn_fg_color, "⚠ Kurven mit verschiedenen X-Achsen");
+            if ui.button("Angleichen").on_hover_text("Alle Dateien auf die X-Achse der gewählten Kurve umstellen").clicked() {
+                self.equalise_x(docs);
+            }
         }
     }
 
@@ -423,12 +854,16 @@ impl Chart {
             return None;
         }
         let mut remove = None;
-        let many_docs = self.series.iter().any(|s| s.doc != self.series[0].doc);
+        let mut chain = None;
+        let many_docs = self.many_docs();
+        let slots: Vec<usize> = self.series.iter().map(|s| self.slot(s)).collect();
+        let twins: Vec<bool> =
+            self.series.iter().map(|s| self.series.iter().any(|o| o.id != s.id && o.key == s.key)).collect();
         egui::ScrollArea::vertical().id_salt("kurven").max_height(ui.available_height() * 0.35).show(ui, |ui| {
-            for s in &mut self.series {
+            for (i, s) in self.series.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
-                    ui.painter().rect_filled(r, 3.0, colors::series(s.slot, dark));
+                    ui.painter().rect_filled(r, 3.0, colors::series(slots[i], dark));
                     ui.checkbox(&mut s.visible, "").on_hover_text("Anzeigen");
                     let mut label = s.name.clone();
                     if many_docs {
@@ -439,6 +874,13 @@ impl Chart {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("✕").on_hover_text("Entfernen").clicked() {
                             remove = Some(s.id);
+                        }
+                        if twins[i] {
+                            let hint = "Verknüpft: Vorverarbeitung gilt gemeinsam mit der gleichen Spalte der anderen Dateien. Anklicken löst oder verbindet.";
+                            let icon = RichText::new("🔗").small();
+                            if ui.add(egui::Button::selectable(s.linked, icon)).on_hover_text(hint).clicked() {
+                                chain = Some(i);
+                            }
                         }
                         if s.job.is_some() || s.curve.is_none() {
                             ui.spinner();
@@ -453,10 +895,13 @@ impl Chart {
                 });
             }
         });
+        if let Some(i) = chain {
+            if self.series[i].linked { self.series[i].linked = false } else { self.relink(i) }
+        }
         if let Some(id) = remove {
             self.series.retain(|s| s.id != id);
         }
-        if self.series.len() > 8 {
+        if slots.iter().any(|s| *s > 7) {
             ui.label(RichText::new("Ab 9 Kurven wiederholen sich Farben.").weak());
         }
         ui.separator();
@@ -465,6 +910,7 @@ impl Chart {
             return None;
         };
 
+        let before = (self.series[i].steps.clone(), self.series[i].rate);
         egui::ScrollArea::vertical().id_salt("eigenschaften").show(ui, |ui| {
             ui.label(RichText::new("Lage").strong());
             let others: Vec<(u64, String)> =
@@ -514,10 +960,14 @@ impl Chart {
 
             let s = &mut self.series[i];
             ui.label(RichText::new("Vorverarbeitung").strong());
-            if steps_ui(ui, &mut s.steps) {
+            if twins[i] {
+                let n = if self.all && s.linked { "Gilt für diese Spalte in allen verknüpften Dateien." } else { "Gilt nur für diese Datei." };
+                ui.label(RichText::new(n).weak());
+            }
+            if steps_ui(ui, &mut s.steps, s.auto_rate) {
                 s.stale = true;
             }
-            if s.steps.iter().any(Step::needs_rate) {
+            if s.steps.iter().any(Step::needs_rate) || self.form == Form::Spectrum {
                 ui.horizontal(|ui| {
                     ui.label("Abtastrate");
                     let mut auto = s.rate.is_none();
@@ -596,6 +1046,9 @@ impl Chart {
                 }
             }
         });
+        if before != (self.series[i].steps.clone(), self.series[i].rate) {
+            self.propagate(i);
+        }
         req
     }
 
@@ -632,55 +1085,74 @@ impl Chart {
             return;
         }
         let mut groups: Vec<Vec<usize>> = vec![];
-        for (i, s) in self.series.iter().enumerate().filter(|(_, s)| s.visible) {
-            match groups.iter_mut().find(|g| !self.stacked || self.series[g[0]].unit == s.unit) {
+        let stack = self.stacking();
+        let together = |a: &Series, b: &Series| match stack {
+            Stack::Together => true,
+            Stack::Unit => a.unit == b.unit,
+            Stack::Column => a.key == b.key,
+        };
+        for (i, s) in self.series.iter().enumerate().filter(|(_, s)| self.visible(s)) {
+            match groups.iter_mut().find(|g| together(&self.series[g[0]], s)) {
                 Some(g) => g.push(i),
                 None => groups.push(vec![i]),
             }
         }
+        if groups.is_empty() {
+            ui.centered_and_justified(|ui| ui.label("Alle Kurven sind ausgeblendet."));
+            return;
+        }
         let n = groups.len().max(1);
         let h = (ui.available_height() - 4.0 * (n - 1) as f32) / n as f32;
         let fit = std::mem::take(&mut self.fit);
-        // Bis alle Kurven da sind, weiter einpassen.
-        if fit && self.series.iter().any(|s| s.visible && s.curve.is_none()) {
+        // Weiter einpassen, bis alle Kurven auf dem neuesten Stand sind: Eine eben geänderte X-Achse
+        // zeigt bis dahin noch die alten Werte.
+        let form = self.form;
+        if fit && self.series.iter().any(|s| self.visible(s) && s.unsettled(form)) {
             self.fit = true;
         }
-        let many_docs = self.series.iter().any(|s| s.doc != self.series[0].doc);
+        let many_docs = self.many_docs();
+        let (zoom, fit_y) = (std::mem::replace(&mut self.zoom, 1.0), std::mem::take(&mut self.fit_y));
         for (k, g) in groups.iter().enumerate() {
-            self.plot(ui, docs, dark, g, k, n, h, fit, many_docs);
+            self.plot(ui, docs, dark, g, k, n, h, View { fit, fit_y, zoom }, many_docs);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn plot(&mut self, ui: &mut Ui, docs: &[&Document], dark: bool, group: &[usize], k: usize, n: usize, h: f32, fit: bool, many_docs: bool) {
+    fn plot(&mut self, ui: &mut Ui, docs: &[&Document], dark: bool, group: &[usize], k: usize, n: usize, h: f32, view: View, many_docs: bool) {
         let form = self.form;
         let hist = form == Form::Histogram;
+        let spec = form == Form::Spectrum;
+        let fit = view.fit;
         let shift = ui.input(|i| i.modifiers.shift);
-        let moving = (self.moving || shift) && !hist;
+        let moving = (self.moving || shift) && !hist && !spec;
+        let box_zoom = self.box_zoom && !moving;
         let first = &self.series[group[0]];
         let same = |f: &dyn Fn(&Series) -> &str| {
             let a = f(first).to_owned();
             group.iter().all(|&i| f(&self.series[i]) == a).then_some(a)
         };
         let axis = |name: String, unit: &str| if unit.is_empty() { name } else { format!("{name} [{unit}]") };
-        let y_name = if group.len() == 1 { first.name.clone() } else { String::new() };
+        let y_name = same(&|s| &s.key).map_or(String::new(), |_| first.name.clone());
         let y_unit = same(&|s| &s.unit).unwrap_or_default();
         let y_label = if y_name.is_empty() && !y_unit.is_empty() { format!("[{y_unit}]") } else { axis(y_name, &y_unit) };
-        let x_label = same(&|s| &s.x_name).unwrap_or_else(|| "X".into());
-        let time = !hist && group.iter().all(|&i| self.series[i].x_kind.is_time());
+        let x_label = if spec { "Frequenz (1 / X-Einheit, bei Zeitachsen Hz)".into() } else { same(&|s| &s.x_name).unwrap_or_else(|| "X".into()) };
+        let time = !hist && !spec && group.iter().all(|&i| self.series[i].x_kind.is_time());
 
         let id = ui.scope_id().with(("diagramm", k, hist));
         let fmt_x = move |v: f64, step: f64| if time { super::fmt_time(v, step) } else { fmt_num(v) };
         let mut plot = Plot::new(id)
             .id(id)
             .height(h)
-            .allow_drag(!moving)
+            .allow_drag(!moving && !box_zoom)
+            .allow_scroll(false)
+            .allow_zoom(false)
+            .boxed_zoom_pointer_button(if box_zoom { egui::PointerButton::Primary } else { egui::PointerButton::Secondary })
             .allow_axis_zoom_drag(true)
             .x_axis_label(if hist { y_label.clone() } else if k + 1 == n { x_label } else { String::new() })
             .y_axis_label(if hist { "Anzahl".to_owned() } else { y_label })
             .x_axis_formatter(move |m: GridMark, _: &_| fmt_x(m.value, m.step_size))
             .y_axis_formatter(|m: GridMark, _: &_| fmt_num(m.value))
-            .y_axis_min_width(52.0)
+            .y_axis_min_width(68.0)
             .grid_color(grid_color(dark))
             .label_formatter(move |p| match p {
                 egui_plot::HoverPosition::NearDataPoint { plot_name, position, .. } => {
@@ -701,6 +1173,9 @@ impl Chart {
         if n > 1 && !hist {
             plot = plot.link_axis(ui.scope_id().with("x"), [true, false]).link_cursor(ui.scope_id().with("x"), [true, false]);
         }
+        let slots: Vec<usize> = group.iter().map(|&i| self.slot(&self.series[i])).collect();
+        let short = self.by_doc();
+        let shown: Vec<usize> = (0..self.series.len()).filter(|&i| self.visible(&self.series[i])).collect();
         let bins = self.bins;
         let markers = self.markers;
         let selected = self.selected;
@@ -713,7 +1188,7 @@ impl Chart {
                     // Bei gekoppelter X-Achse gilt der Bereich aller Diagramme.
                     let mut b = b;
                     if n > 1 && !hist {
-                        if let Some(all) = fit_bounds(series.iter().filter(|s| s.visible), form) {
+                        if let Some(all) = fit_bounds(shown.iter().map(|&i| &series[i]), form) {
                             (b[0], b[1]) = (all[0], all[1]);
                         }
                     }
@@ -725,16 +1200,35 @@ impl Chart {
                     }
                 }
             }
-            for &i in group {
+            if view.fit_y && !hist {
+                let (a, b) = (bounds.min()[0], bounds.max()[0]);
+                let y = group.iter().filter_map(|&i| series[i].y_range(a, b, form));
+                if let Some((lo, hi)) = y.reduce(|p, q| (p.0.min(q.0), p.1.max(q.1))) {
+                    let pad = if hi > lo { (hi - lo) * 0.06 } else { lo.abs().max(1.0) * 0.5 };
+                    bounds = PlotBounds::from_min_max([a, lo - pad], [b, hi + pad]);
+                    pui.set_plot_bounds(bounds);
+                }
+            }
+            if view.zoom != 1.0 {
+                pui.zoom_bounds(egui::Vec2::splat(view.zoom), bounds.center());
+            }
+            if pui.response().hovered() {
+                let (d, pinch, m) = pui.ctx().input(|i| (i.smooth_scroll_delta(), i.zoom_delta(), i.modifiers));
+                let f = ((d.x + d.y) / 250.0).exp() * pinch;
+                if f != 1.0 {
+                    pui.zoom_bounds_around_hovered(vec2(if m.shift || m.alt { 1.0 } else { f }, if m.command { 1.0 } else { f }));
+                }
+            }
+            for (k, &i) in group.iter().enumerate() {
                 let s = &mut series[i];
-                let color = colors::series(s.slot, dark);
+                let color = colors::series(slots[k], dark);
                 let mut name = s.name.clone();
                 if many_docs {
                     if let Some(d) = docs.iter().find(|d| d.id == s.doc) {
-                        name += &format!(" · {}", d.name);
+                        name = if short { d.name.clone() } else { format!("{name} · {}", d.name) };
                     }
                 }
-                let Some(c) = s.curve.clone() else { continue };
+                let Some(c) = s.shown(form) else { continue };
                 if c.bounds.is_none() {
                     continue;
                 }
@@ -742,17 +1236,17 @@ impl Chart {
                     histogram(pui, &c, s.dy, bins, &name, color, s.id);
                     continue;
                 }
-                let geo = s.geometry(&c, &bounds, px, form);
+                let geo = s.geometry(&c, &bounds, px, if spec { Form::Line } else { form });
                 let hl = selected == Some(s.id) && group.len() > 1;
                 match form {
-                    Form::Line => {
+                    Form::Line | Form::Spectrum => {
                         for part in geo.iter() {
                             let w = if hl { 2.5 } else { 1.8 };
                             if part.len() > 1 {
                                 let pts = PlotPoints::new(part.clone());
                                 pui.line(Line::new(name.clone(), pts).id(s.id).color(color).width(w));
                             }
-                            if part.len() == 1 || (markers && part.len() < 3000) {
+                            if part.len() == 1 || (markers && !spec && part.len() < 3000) {
                                 let pts = PlotPoints::new(part.clone());
                                 pui.points(Points::new(name.clone(), pts).id(s.id).color(color).radius(3.0));
                             }
@@ -774,6 +1268,11 @@ impl Chart {
                 }
             }
         });
+        #[cfg(test)]
+        if k == 0 {
+            let b = out.transform.bounds();
+            self.last_bounds = [b.min()[0], b.max()[0], b.min()[1], b.max()[1]];
+        }
         if out.response.double_clicked() && !moving {
             self.fit = true;
         }
@@ -795,13 +1294,32 @@ impl Chart {
             if r.dragged_by(egui::PointerButton::Primary) {
                 let d = r.drag_delta();
                 let v = t.dvalue_dpos();
-                if let Some(s) = self.series.iter_mut().find(|s| Some(s.id) == self.grabbed) {
+                if let Some(i) = self.series.iter().position(|s| Some(s.id) == self.grabbed) {
+                    let old = [self.series[i].dx, self.series[i].dy];
+                    if r.drag_started() {
+                        self.free = old;
+                    }
                     if self.lock != Lock::Y {
-                        s.dx += d.x as f64 * v[0];
+                        self.free[0] += d.x as f64 * v[0];
                     }
                     if self.lock != Lock::X {
-                        s.dy += d.y as f64 * v[1];
+                        self.free[1] += d.y as f64 * v[1];
                     }
+                    let free = [self.free[0] - old[0], self.free[1] - old[1]];
+                    let hit = if self.snap && !ui.input(|i| i.modifiers.alt) { self.snap(group, i, t, free) } else { None };
+                    let mut to = self.free;
+                    if let Some((by, at)) = hit {
+                        if self.lock != Lock::Y {
+                            to[0] += by[0];
+                        }
+                        if self.lock != Lock::X {
+                            to[1] += by[1];
+                        }
+                        let p = t.position_from_point(&egui_plot::PlotPoint::new(at[0], at[1]));
+                        let c = ui.visuals().strong_text_color();
+                        ui.painter().with_clip_rect(*t.frame()).circle_stroke(p, 8.0, egui::Stroke::new(2.0, c));
+                    }
+                    (self.series[i].dx, self.series[i].dy) = (to[0], to[1]);
                 }
             }
             // Feinjustierung mit den Pfeiltasten, ein Bildpunkt je Druck
@@ -818,6 +1336,38 @@ impl Chart {
         if out.response.drag_stopped() {
             self.grabbed = None;
         }
+    }
+
+    /// Sucht zur frei gezogenen Kurve `i` den nächsten ähnlichen markanten Punkt einer anderen Kurve.
+    /// `by`: Abstand der freien Lage von der gezeichneten. Liefert Korrektur und Einrastpunkt.
+    fn snap(&self, group: &[usize], i: usize, t: &egui_plot::PlotTransform, by: [f64; 2]) -> Option<([f64; 2], [f64; 2])> {
+        const REACH: f32 = 14.0;
+        let geo = |i: usize| self.series[i].geo.as_ref().filter(|_| self.form == Form::Line).map(|g| features(&g.1, t));
+        let mine = geo(i)?;
+        let mut best: Option<(f32, [f64; 2], [f64; 2])> = None;
+        for other in group.iter().filter(|o| **o != i).filter_map(|&o| geo(o)) {
+            for (a, b) in mine.iter().flat_map(|a| other.iter().map(move |b| (a, b))) {
+                // Ähnlich heißt: Die Kurve kommt und geht in fast derselben Richtung.
+                let like = a.dir[0].dot(b.dir[0]).min(a.dir[1].dot(b.dir[1]));
+                if like < 0.85 {
+                    continue;
+                }
+                let gap = [b.at[0] - a.at[0] - by[0], b.at[1] - a.at[1] - by[1]];
+                let px = t.dpos_dvalue();
+                let d = vec2((gap[0] * px[0]) as f32, (gap[1] * px[1]) as f32);
+                let far = match self.lock {
+                    Lock::Free => d.length(),
+                    Lock::X if d.y.abs() < 120.0 => d.x.abs(),
+                    Lock::Y if d.x.abs() < 120.0 => d.y.abs(),
+                    _ => continue,
+                };
+                let score = far + 10.0 * (1.0 - like);
+                if far < REACH && best.is_none_or(|b| score < b.0) {
+                    best = Some((score, gap, b.at));
+                }
+            }
+        }
+        best.map(|b| (b.1, b.2))
     }
 
     /// Kurve, deren gezeichnete Linie dem Zeiger am nächsten liegt.
@@ -855,6 +1405,37 @@ impl Series {
         self.curve.as_ref().map(|c| c.x.clone())
     }
 
+    #[cfg(test)]
+    pub fn limits(&self) -> Option<[f64; 4]> {
+        self.curve.as_ref()?.bounds
+    }
+
+    /// Was die Darstellungsform zeichnet: die Kurve selbst oder ihr Spektrum.
+    fn shown(&self, form: Form) -> Option<Arc<Curve>> {
+        if form == Form::Spectrum { self.spec.clone()? } else { self.curve.clone() }
+    }
+
+    fn offset(&self, form: Form) -> (f64, f64) {
+        if form == Form::Spectrum { (0.0, 0.0) } else { (self.dx, self.dy) }
+    }
+
+    fn unsettled(&self, form: Form) -> bool {
+        self.raw.is_none() || self.stale || self.job.is_some() || self.curve.is_none() || (form == Form::Spectrum && self.spec.is_none())
+    }
+
+    /// Kleinster und größter Wert im sichtbaren X-Bereich.
+    fn y_range(&self, a: f64, b: f64, form: Form) -> Option<(f64, f64)> {
+        let c = self.shown(form)?;
+        let (dx, dy) = self.offset(form);
+        if c.sorted {
+            let i = c.x.partition_point(|v| v + dx < a);
+            let j = c.x.partition_point(|v| v + dx <= b).max(i);
+            return c.minmax(i, j).map(|(l, h)| (c.y[l] + dy, c.y[h] + dy));
+        }
+        let y = c.x.iter().zip(&c.y[..]).filter(|(x, y)| (a..=b).contains(&(*x + dx)) && y.is_finite()).map(|(_, y)| y + dy);
+        y.fold(None, |s, v| Some(s.map_or((v, v), |(l, h): (f64, f64)| (l.min(v), h.max(v)))))
+    }
+
     fn update_x(&mut self, doc: &Document) {
         (self.x_name, self.x_kind) = doc.view.axis_info(self.x).unwrap_or_else(|| ("X".into(), Kind::Number));
         if self.x == Axis::Row {
@@ -862,12 +1443,13 @@ impl Series {
         }
     }
 
-    fn update(&mut self) {
+    fn update(&mut self, spectrum: bool) {
         if let Some(j) = &self.job {
             match j.poll() {
                 Poll::Pending => {}
                 Poll::Ready((c, e)) => {
                     self.curve = Some(c);
+                    (self.spec, self.spec_job) = (None, None);
                     self.error = e;
                     self.job = None;
                 }
@@ -876,6 +1458,17 @@ impl Series {
                     self.job = None;
                 }
             }
+        }
+        match self.spec_job.as_ref().map(Job::poll) {
+            Some(Poll::Ready(c)) => (self.spec, self.spec_job) = (Some(c.map(Arc::new)), None),
+            Some(Poll::Failed) => (self.spec, self.spec_job) = (Some(None), None),
+            _ => {}
+        }
+        if let (true, None, None, Some(c)) = (spectrum && !self.stale && self.job.is_none(), &self.spec, &self.spec_job, &self.curve) {
+            let (c, rate) = (c.clone(), self.rate.or(self.auto_rate).unwrap_or(f64::NAN));
+            self.spec_job = Some(Job::spawn("Spektrum", move |_| {
+                dsp::spectrum(&c.y, rate).map(|(f, a)| Curve::new(Arc::new(f), Arc::new(a)))
+            }));
         }
         if self.stale {
             if let Some((x, y)) = self.raw.clone() {
@@ -899,10 +1492,11 @@ impl Series {
     /// Auf die Bildschirmauflösung verdichtete Punkte, zwischengespeichert je Ansicht.
     fn geometry(&mut self, c: &Arc<Curve>, b: &PlotBounds, px: egui::Vec2, form: Form) -> Arc<Vec<Vec<[f64; 2]>>> {
         let (lo, hi) = (b.min(), b.max());
+        let (dx, dy) = if self.curve.as_ref().is_some_and(|o| Arc::ptr_eq(o, c)) { (self.dx, self.dy) } else { (0.0, 0.0) };
         let key: GeoKey = (
             Arc::as_ptr(c) as usize,
             [lo[0].to_bits(), hi[0].to_bits(), lo[1].to_bits(), hi[1].to_bits()],
-            [self.dx.to_bits(), self.dy.to_bits()],
+            [dx.to_bits(), dy.to_bits()],
             px.x as u32,
             px.y as u32,
             form,
@@ -912,10 +1506,72 @@ impl Series {
                 return g.clone();
             }
         }
-        let g = Arc::new(thin(c, [lo[0], hi[0], lo[1], hi[1]], self.dx, self.dy, px, form));
+        let g = Arc::new(thin(c, [lo[0], hi[0], lo[1], hi[1]], dx, dy, px, form));
         self.geo = Some((key, g.clone()));
         g
     }
+}
+
+/// Gewünschte Änderung der Ansicht in diesem Bild
+#[derive(Clone, Copy)]
+struct View {
+    fit: bool,
+    fit_y: bool,
+    zoom: f32,
+}
+
+/// Markanter Punkt einer gezeichneten Linie: Spitze, Tal oder Knick.
+struct Feature {
+    at: [f64; 2],
+    /// Richtung davor und danach am Bildschirm
+    dir: [egui::Vec2; 2],
+}
+
+/// Vereinfacht die Linie auf wenige Strecken (Douglas-Peucker) und nimmt deren deutliche Ecken.
+/// Rauschen unter der Toleranz fällt dabei weg.
+fn features(parts: &[Vec<[f64; 2]>], t: &egui_plot::PlotTransform) -> Vec<Feature> {
+    const TOLERANCE: f32 = 5.0;
+    let mut out = vec![];
+    for part in parts {
+        let p: Vec<Pos2> = part.iter().map(|q| t.position_from_point(&egui_plot::PlotPoint::new(q[0], q[1]))).collect();
+        if p.len() < 3 {
+            continue;
+        }
+        let mut keep = vec![0, p.len() - 1];
+        let mut todo = vec![(0, p.len() - 1)];
+        while let Some((a, b)) = todo.pop() {
+            let ab = p[b] - p[a];
+            let off = |i: usize| {
+                let v = p[i] - p[a];
+                let f = if ab.length_sq() > 0.0 { (v.dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+                (v - ab * f).length()
+            };
+            let far = (a + 1..b).map(|i| (off(i), i)).max_by(|x, y| x.0.total_cmp(&y.0));
+            if let Some((_, i)) = far.filter(|f| f.0 > TOLERANCE) {
+                keep.push(i);
+                todo.extend([(a, i), (i, b)]);
+            }
+        }
+        keep.sort();
+        for w in keep.windows(3) {
+            let (a, mut i, b) = (w[0], w[1], w[2]);
+            let (before, after) = (p[i] - p[a], p[b] - p[i]);
+            if before.length() < 8.0 || after.length() < 8.0 {
+                continue;
+            }
+            let dir = [before.normalized(), after.normalized()];
+            if dir[0].dot(dir[1]) > 0.9 {
+                continue;
+            }
+            // Bei runden Spitzen und Tälern zählt der wahre Scheitel.
+            if before.y * after.y < 0.0 {
+                let up = before.y < 0.0;
+                i = (a..=b).min_by(|&x, &y| if up { p[x].y.total_cmp(&p[y].y) } else { p[y].y.total_cmp(&p[x].y) }).unwrap();
+            }
+            out.push(Feature { at: part[i], dir });
+        }
+    }
+    out
 }
 
 /// Reduziert eine Kurve auf das, was am Bildschirm unterscheidbar ist. Extremwerte bleiben erhalten.
@@ -1008,8 +1664,9 @@ fn thin(c: &Curve, b: [f64; 4], dx: f64, dy: f64, px: egui::Vec2, form: Form) ->
 fn fit_bounds<'a>(series: impl Iterator<Item = &'a Series>, form: Form) -> Option<[f64; 4]> {
     let mut b: Option<[f64; 4]> = None;
     for s in series {
-        let Some(c) = s.curve.as_ref().and_then(|c| c.bounds) else { continue };
-        let c = [c[0] + s.dx, c[1] + s.dx, c[2] + s.dy, c[3] + s.dy];
+        let Some(c) = s.shown(form).and_then(|c| c.bounds) else { continue };
+        let (dx, dy) = s.offset(form);
+        let c = [c[0] + dx, c[1] + dx, c[2] + dy, c[3] + dy];
         b = Some(b.map_or(c, |b| [b[0].min(c[0]), b[1].max(c[1]), b[2].min(c[2]), b[3].max(c[3])]));
     }
     b.map(|mut b| {
@@ -1042,7 +1699,25 @@ fn histogram(pui: &mut egui_plot::PlotUi<'_>, c: &Arc<Curve>, dy: f64, bins: usi
     pui.bar_chart(BarChart::new(name, bars).id(id).color(color.gamma_multiply(0.85)));
 }
 
-fn steps_ui(ui: &mut Ui, steps: &mut Vec<Step>) -> bool {
+/// Auswahl eines neuen Schritts, Grenzfrequenzen passend zur Abtastrate.
+fn step_menu(ui: &mut Ui, rate: Option<f64>) -> Option<Step> {
+    let mut pick = None;
+    let mut all = Step::ALL.iter();
+    for (k, (group, n)) in Step::GROUPS.iter().enumerate() {
+        if k > 0 {
+            ui.separator();
+        }
+        ui.label(RichText::new(*group).weak());
+        for (name, s) in all.by_ref().take(*n) {
+            if ui.button(*name).clicked() {
+                pick = Some(s.tuned(rate));
+            }
+        }
+    }
+    pick
+}
+
+pub fn steps_ui(ui: &mut Ui, steps: &mut Vec<Step>, rate: Option<f64>) -> bool {
     let mut changed = false;
     let (mut remove, mut up) = (None, None);
     for (i, s) in steps.iter_mut().enumerate() {
@@ -1090,7 +1765,7 @@ fn steps_ui(ui: &mut Ui, steps: &mut Vec<Step>) -> bool {
                             _ => {}
                         }
                     }
-                    Step::MovingAvg(n) | Step::Median(n) => num(ui, "Fenster", n, 1, 1_000_001),
+                    Step::MovingAvg(n) | Step::Median(n) | Step::Rms(n) => num(ui, "Fenster", n, 1, 1_000_001),
                     Step::SavGol { window, order } => {
                         num(ui, "Fenster", window, 3, 9999);
                         num(ui, "Ordnung", order, 1, 6);
@@ -1100,7 +1775,16 @@ fn steps_ui(ui: &mut Ui, steps: &mut Vec<Step>) -> bool {
                         ui.label("Grenzfrequenz");
                         changed |= ui.add(freq(hz)).changed();
                     }
-                    Step::Bandpass { lo, hi, order } => {
+                    Step::Exponential(a) => {
+                        ui.label("Gewicht neuer Werte");
+                        changed |= ui.add(super::num(a).speed(0.005).range(1e-6..=1.0).max_decimals(6)).changed();
+                    }
+                    Step::Hampel { window, sigma } => {
+                        num(ui, "Fenster", window, 3, 9999);
+                        ui.label("Schwelle (σ)");
+                        changed |= ui.add(super::num(sigma).speed(0.05).range(0.1..=100.0).max_decimals(2)).changed();
+                    }
+                    Step::Bandpass { lo, hi, order } | Step::Bandstop { lo, hi, order } => {
                         num(ui, "Ordnung", order, 1, 8);
                         ui.label("von");
                         changed |= ui.add(freq(lo)).changed();
@@ -1113,7 +1797,7 @@ fn steps_ui(ui: &mut Ui, steps: &mut Vec<Step>) -> bool {
                         ui.label("+");
                         changed |= ui.add(super::num(offset).speed(0.01).max_decimals(9)).changed();
                     }
-                    Step::Detrend | Step::Derivative | Step::Integral => {}
+                    Step::Detrend | Step::Derivative | Step::Integral | Step::Abs | Step::Normalize => {}
                 }
             });
         });
@@ -1127,11 +1811,9 @@ fn steps_ui(ui: &mut Ui, steps: &mut Vec<Step>) -> bool {
         changed = true;
     }
     ui.menu_button("➕ Schritt hinzufügen", |ui| {
-        for (name, s) in Step::ALL {
-            if ui.button(name).clicked() {
-                steps.push(s);
-                changed = true;
-            }
+        if let Some(s) = step_menu(ui, rate) {
+            steps.push(s);
+            changed = true;
         }
     });
     changed

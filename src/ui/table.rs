@@ -1,5 +1,6 @@
 //! Virtuelle Tabelle: gezeichnet werden nur sichtbare Zellen.
 
+use crate::core::calc::{Target, letters};
 use crate::core::detect::Kind;
 use crate::core::doc::Document;
 use crate::core::view::ColSrc;
@@ -23,6 +24,13 @@ pub enum Action {
     PlotX(ColSrc),
     Formula(usize),
     Message(String),
+    /// Spalte filtern
+    Filter(usize),
+    /// Einlesemenü, auf Wunsch mit dieser Spalte
+    Import(Option<usize>),
+    /// Kopf- oder Datenzeile wurde umgesetzt
+    Reparsed,
+    Error(String),
 }
 
 struct EditState {
@@ -43,10 +51,18 @@ pub struct TableState {
     kinds: HashMap<ColSrc, Kind>,
     kinds_rev: u64,
     focused_once: bool,
+    /// Erste Zelle beim Auswählen eines Formelbezugs
+    pick: Option<Cell>,
     sized: bool,
 }
 
 impl TableState {
+    /// Öffnet den Zelleneditor mit Formel oder Inhalt.
+    fn start_edit(&mut self, doc: &Document, cell: Cell) {
+        let text = doc.cell_formula(cell.0, cell.1).map_or_else(|| doc.view.cell(cell.0, cell.1), |f| f.0);
+        self.edit = Some(EditState { cell, text, fresh: true });
+    }
+
     pub fn go_to(&mut self, c: Cell) {
         self.anchor = c;
         self.cursor = c;
@@ -109,6 +125,23 @@ impl TableState {
         doc.set_cells(cells.filter(|c| c.0 < nr && c.1 < nc));
         clipped.then(|| "Eingefügte Daten ragten über die Tabelle hinaus und wurden abgeschnitten.".into())
     }
+}
+
+/// Schreibt eine Eingabe in die Zelle; mit `=` beginnt eine Formel.
+pub fn commit(doc: &mut Document, cell: Cell, text: String) -> Result<(), String> {
+    if text.len() > 1 && text.starts_with('=') {
+        if doc.cell_formula(cell.0, cell.1).is_some_and(|f| f.0 == text) {
+            return Ok(());
+        }
+        return doc.set_formula(cell.0, cell.1, &text);
+    }
+    doc.set_cells([(cell.0, cell.1, text)]);
+    Ok(())
+}
+
+/// Erwartet die Formel an dieser Stelle einen Bezug?
+fn wants_ref(text: &str) -> bool {
+    text.starts_with('=') && text.trim_end().ends_with(|c| "=+-*/^(;:<>".contains(c))
 }
 
 /// Zerlegt tabulatorgetrennten Text aus Excel und Co., auch mit Anführungszeichen.
@@ -190,9 +223,9 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
             st.widths.insert(doc.view.col_src(c), w.clamp(DEFAULT_W.min(80.0), 320.0));
         }
     }
-    if st.kinds_rev != doc.revision {
+    if st.kinds_rev != doc.stamp {
         st.kinds.clear();
-        st.kinds_rev = doc.revision;
+        st.kinds_rev = doc.stamp;
     }
 
     let lefts: Vec<f32> = std::iter::once(0.0)
@@ -261,6 +294,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
     let bp = ui.painter_at(body);
     let (sel_r, sel_c) = st.selection();
     let fmt = doc.view.fmt.clone();
+    let formulas: std::collections::HashSet<Target> = doc.view.calcs.iter().map(|c| c.target).collect();
 
     for r in rows.clone() {
         let y = y_of(r);
@@ -297,10 +331,14 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
         for c in cols.clone() {
             let rect = cell_rect(r, c);
             let s = doc.view.cell(r, c);
-            if s.is_empty() && !doc.view.is_edited(r, c) {
+            let cell = doc.view.row_src(r).map(|s| Target::Cell(s, doc.view.cell_col(r, c)));
+            let formula = !formulas.is_empty() && cell.is_some_and(|t| formulas.contains(&t));
+            if s.is_empty() && !formula && !doc.view.is_edited(r, c) {
                 continue;
             }
-            if doc.view.is_edited(r, c) {
+            if formula {
+                bp.rect_filled(rect.shrink(1.0), 0.0, accent.gamma_multiply(0.12));
+            } else if doc.view.is_edited(r, c) {
                 let t = rect.right_top();
                 bp.add(egui::Shape::convex_polygon(vec![t, t - vec2(6.0, 0.0), t + vec2(0.0, 6.0)], vis.warn_fg_color, Stroke::NONE));
             }
@@ -315,8 +353,8 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
                     k += 1;
                 }
             }
-            let g = galley(&s, if meta { weak } else { text }, w);
-            let right = !meta && kind != Kind::Text && r >= fmt.data_start;
+            let g = galley(&s, if meta && !formula { weak } else { text }, w);
+            let right = formula || !meta && kind != Kind::Text && r >= fmt.data_start;
             let x = if right { rect.max.x - 6.0 - g.size().x } else { rect.min.x + 6.0 };
             let clip = Rect::from_min_max(rect.min, pos2(rect.min.x + w, rect.max.y)).intersect(body);
             bp.with_clip_rect(clip).galley(pos2(x, rect.center().y - g.size().y / 2.0), g, text);
@@ -366,7 +404,8 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
         let clip = hp.with_clip_rect(rect.shrink2(vec2(5.0, 0.0)).intersect(head));
         clip.text(rect.min + vec2(6.0, 12.0), Align2::LEFT_CENTER, doc.view.col_name(c), FontId::proportional(13.0), text);
         let unit = doc.view.col_unit(c);
-        let sub = if unit.is_empty() { format!("{}", c + 1) } else { format!("{} · {unit}", c + 1) };
+        let fx = if matches!(doc.view.col_src(c), ColSrc::Virt(k) if formulas.contains(&Target::Col(k))) { " · fx" } else { "" };
+        let sub = if unit.is_empty() { format!("{}{fx}", letters(c)) } else { format!("{}{fx} · {unit}", letters(c)) };
         clip.text(rect.min + vec2(6.0, 28.0), Align2::LEFT_CENTER, sub, FontId::proportional(11.0), weak);
         hp.vline(rect.max.x, rect.y_range(), line);
     }
@@ -412,7 +451,25 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
     if n_rows == 0 || n_cols == 0 {
         return actions;
     }
-    if let Some(p) = resp.interact_pointer_pos() {
+    // Während eine Formel einen Bezug erwartet, wählt die Maus Zellen für die Formel aus.
+    let picking = st.edit.as_ref().is_some_and(|e| wants_ref(&e.text));
+    if picking {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let c = hit(p);
+            if resp.drag_started() || resp.clicked() {
+                st.pick = Some(hit(ui.input(|i| i.pointer.press_origin()).unwrap_or(p)));
+            }
+            if let (Some(a), true) = (st.pick, resp.clicked() || resp.drag_stopped()) {
+                let name = |c: Cell| format!("{}{}", letters(c.1), c.0 + 1);
+                let (lo, hi) = ((a.0.min(c.0), a.1.min(c.1)), (a.0.max(c.0), a.1.max(c.1)));
+                if let Some(e) = &mut st.edit {
+                    e.text += &if lo == hi { name(lo) } else { format!("{}:{}", name(lo), name(hi)) };
+                    e.fresh = true;
+                }
+                st.pick = None;
+            }
+        }
+    } else if let Some(p) = resp.interact_pointer_pos() {
         let c = hit(p);
         let shift = ui.input(|i| i.modifiers.shift);
         let inside = sel_r.contains(&c.0) && sel_c.contains(&c.1);
@@ -437,7 +494,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
         }
         resp.request_focus();
         if resp.double_clicked() {
-            st.edit = Some(EditState { cell: c, text: doc.view.cell(c.0, c.1), fresh: true });
+            st.start_edit(doc, c);
         }
     }
     for r in [&resp, &gr, &hr] {
@@ -447,7 +504,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
     // ---- Zelleneditor --------------------------------------------------------------
     if let Some(mut e) = st.edit.take() {
         let rect = cell_rect(e.cell.0, e.cell.1);
-        let rect = Rect::from_min_size(rect.min, vec2(rect.width().max(160.0), ROW_H)).intersect(body);
+        let rect = Rect::from_min_size(rect.min, vec2(rect.width().max(if e.text.starts_with('=') { 340.0 } else { 160.0 }), ROW_H)).intersect(body);
         let te = egui::TextEdit::singleline(&mut e.text).id(id.with("edit")).font(font).margin(vec2(5.0, 2.0));
         let r = ui.put(rect, te);
         if e.fresh {
@@ -461,8 +518,17 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
         let (enter, tab, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Tab), i.key_pressed(Key::Escape)));
         if esc {
             resp.request_focus();
+        } else if picking && !enter && !tab && (r.lost_focus() || ui.rect_contains_pointer(body)) {
+            // Die Maus zeigt gerade auf Zellen: offen lassen.
+            st.edit = Some(e);
         } else if r.lost_focus() || enter || tab {
-            doc.set_cells([(e.cell.0, e.cell.1, e.text)]);
+            if let Err(m) = commit(doc, e.cell, e.text.clone()) {
+                actions.push(Action::Error(m));
+                // Mit Enter bleibt die Formel zum Verbessern offen.
+                e.fresh = true;
+                st.edit = Some(e);
+                return actions;
+            }
             if enter {
                 st.go_to(((e.cell.0 + 1).min(n_rows - 1), e.cell.1));
             } else if tab {
@@ -523,8 +589,15 @@ fn keyboard(ui: &Ui, doc: &mut Document, st: &mut TableState, page: u64, actions
                         (st.anchor, st.cursor) = ((0, 0), (n_rows - 1, n_cols - 1));
                         continue;
                     }
+                    Key::D if ctrl => {
+                        let (rows, cols) = st.selection();
+                        if let Err(m) = doc.fill_down(rows, cols) {
+                            actions.push(Action::Message(m));
+                        }
+                        continue;
+                    }
                     Key::Enter | Key::F2 => {
-                        st.edit = Some(EditState { cell: (r, c), text: doc.view.cell(r, c), fresh: true });
+                        st.start_edit(doc, (r, c));
                         continue;
                     }
                     Key::Delete | Key::Backspace => {
@@ -574,8 +647,16 @@ fn menu(ui: &mut Ui, doc: &mut Document, st: &mut TableState, actions: &mut Vec<
         }
     }
     ui.add_enabled_ui(doc.ready(), |ui| {
-        if ui.button("Spalte berechnen …").clicked() {
+        if ui.button("Berechnete Spalte …").clicked() {
             actions.push(Action::Formula(cols.start));
+        }
+        if nc == 1 && ui.button("Spalte filtern …").clicked() {
+            actions.push(Action::Filter(cols.start));
+        }
+        if nr > 1 && ui.add(egui::Button::new("Nach unten ausfüllen").shortcut_text("Strg+D")).clicked() {
+            if let Err(m) = doc.fill_down(rows.clone(), cols.clone()) {
+                actions.push(Action::Message(m));
+            }
         }
         ui.separator();
         if ui.button("Zeile darüber einfügen").clicked() {
@@ -598,7 +679,7 @@ fn menu(ui: &mut Ui, doc: &mut Document, st: &mut TableState, actions: &mut Vec<
         }
         ui.separator();
         let col = |c: usize| doc.view.col_src(c);
-        let set = cols.clone().map(col).find_map(|c| doc.view.types.get(&c).copied());
+        let set = cols.clone().map(col).find_map(|c| doc.view.types.get(&c).map(|t| t.kind));
         ui.menu_button("Spaltentyp", |ui| {
             let mut pick = None;
             if ui.radio(set.is_none(), "Automatisch erkennen").clicked() {
@@ -609,8 +690,14 @@ fn menu(ui: &mut Ui, doc: &mut Document, st: &mut TableState, actions: &mut Vec<
                     pick = Some(Some(k));
                 }
             }
+            if nc == 1 {
+                ui.separator();
+                if ui.button("Eigenes Zeitformat …").clicked() {
+                    actions.push(Action::Import(Some(cols.start)));
+                }
+            }
             if let Some(k) = pick {
-                let list: Vec<_> = cols.clone().map(|c| (doc.view.col_src(c), k)).collect();
+                let list: Vec<_> = cols.clone().map(|c| (doc.view.col_src(c), k.map(Into::into))).collect();
                 doc.set_types(list);
                 ui.close();
             }
@@ -639,6 +726,11 @@ fn menu(ui: &mut Ui, doc: &mut Document, st: &mut TableState, actions: &mut Vec<
             };
             if set {
                 doc.set_format(f);
+                actions.push(Action::Reparsed);
+            }
+            ui.separator();
+            if ui.button("Einlesemenü …").clicked() {
+                actions.push(Action::Import(None));
             }
         });
     });
