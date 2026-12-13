@@ -1,6 +1,6 @@
 //! Einlesemenü: Trennzeichen, Kopf- und Datenzeile, Datums- und Zeitformate mit Vorschau.
 
-use crate::core::calc::{Names, letters};
+use crate::core::calc::{Names, letters, parse_range};
 use crate::core::detect::{DELIMS, Format, Kind};
 use crate::core::doc::Document;
 use crate::core::parse::civil_from_days;
@@ -18,6 +18,8 @@ pub struct Profile {
     base: Format,
     fmt: Format,
     types: Vec<(String, Kind, Option<String>)>,
+    #[serde(default)]
+    units: Vec<(String, String)>,
 }
 
 /// Was auf eine oder mehrere Dateien angewendet wird.
@@ -27,6 +29,8 @@ pub struct ReadAs {
     base: Format,
     fmt: Format,
     pub types: Vec<(String, ColType)>,
+    /// Spaltenname und Einheit
+    pub units: Vec<(String, String)>,
 }
 
 impl ReadAs {
@@ -50,7 +54,7 @@ impl ReadAs {
 
     pub fn profile(&self, detected: &Format) -> Profile {
         let types = self.types.iter().map(|(n, t)| (n.clone(), t.kind, t.pattern.as_ref().map(|p| p.text.clone()))).collect();
-        Profile { base: detected.clone(), fmt: self.fmt.clone(), types }
+        Profile { base: detected.clone(), fmt: self.fmt.clone(), types, units: self.units.clone() }
     }
 }
 
@@ -60,7 +64,7 @@ impl Profile {
             let pattern = p.as_ref().and_then(|p| Pattern::new(p).ok()).map(Arc::new);
             (n.clone(), ColType { kind: *k, pattern })
         });
-        ReadAs { targets: vec![doc], base: self.base.clone(), fmt: self.fmt.clone(), types: types.collect() }
+        ReadAs { targets: vec![doc], base: self.base.clone(), fmt: self.fmt.clone(), types: types.collect(), units: self.units.clone() }
     }
 }
 
@@ -85,6 +89,18 @@ struct TypeEdit {
     pattern: String,
 }
 
+#[derive(Clone, Default)]
+struct UnitEdit {
+    /// Spalten wie in Excel, z. B. `E:Z`
+    range: String,
+    unit: String,
+}
+
+/// Spaltenbereich wie in Excel: `E`, `E:Z` oder `E2:Z20`
+pub fn col_text(c: &std::ops::Range<usize>) -> String {
+    if c.len() == 1 { letters(c.start) } else { format!("{}:{}", letters(c.start), letters(c.end - 1)) }
+}
+
 pub struct Import {
     pub doc: u64,
     base: Format,
@@ -99,6 +115,9 @@ pub struct Import {
     /// Vorschau, falls die Datei anders zerlegt wird als derzeit geöffnet
     probe: Option<View>,
     scroll: bool,
+    units: Vec<UnitEdit>,
+    /// „Abbrechen“ wurde gedrückt
+    pub cancel: bool,
 }
 
 const PRESETS: &[(&str, &[&str])] = &[
@@ -168,6 +187,18 @@ impl Import {
                 .entry(c)
                 .or_insert_with(|| TypeEdit { kind: Some(d.view.kind(c)).filter(|k| k.is_time()).or(Some(Kind::Time)), ..Default::default() });
         }
+        // Benachbarte Spalten mit gleicher Einheit stehen in einer Zeile.
+        let mut units: Vec<UnitEdit> = vec![];
+        let mut start = 0;
+        let unit = |c: usize| d.view.units.get(&d.view.col_src(c));
+        for c in 1..=d.view.n_cols() {
+            if c == d.view.n_cols() || unit(c) != unit(start) {
+                if let Some(u) = unit(start) {
+                    units.push(UnitEdit { range: col_text(&(start..c)), unit: u.clone() });
+                }
+                start = c;
+            }
+        }
         let fmt = d.view.fmt.clone();
         Self {
             doc: d.id,
@@ -180,7 +211,73 @@ impl Import {
             remember,
             probe: None,
             scroll: column.is_some(),
+            units,
+            cancel: false,
         }
+    }
+
+    /// Legt eine Zeile für die Einheit dieser Spalten an.
+    pub fn add_unit(&mut self, cols: std::ops::Range<usize>) {
+        let range = col_text(&cols);
+        if !self.units.iter().any(|u| u.range == range) {
+            self.units.push(UnitEdit { range, unit: String::new() });
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_unit(&mut self, range: &str, unit: &str) {
+        self.units.push(UnitEdit { range: range.into(), unit: unit.into() });
+    }
+    #[cfg(test)]
+    pub fn unit_list(&self) -> Vec<(String, String)> {
+        self.units.iter().map(|u| (u.range.clone(), u.unit.clone())).collect()
+    }
+
+    /// Spalten einer Einheit, begrenzt auf die vorhandenen
+    fn unit_cols(e: &UnitEdit, n: usize) -> Result<std::ops::Range<usize>, String> {
+        let (cols, ..) = parse_range(&e.range).ok_or("Bitte wie E, E:Z oder E2:Z20 angeben.")?;
+        if cols.start >= n {
+            return Err(format!("Spalte {} gibt es nicht.", letters(cols.start)));
+        }
+        Ok(cols.start..cols.end.min(n))
+    }
+
+    fn units_ui(&mut self, ui: &mut Ui, v: &View) {
+        use super::kit;
+        let n = v.n_cols();
+        kit::row(ui, |ui| {
+            ui.label(RichText::new("Einheiten").font(kit::bold(13.0)));
+            if ui.button("Einheit hinzufügen").on_hover_text("Legt die Einheit für eine oder viele Spalten fest").clicked() {
+                self.units.push(UnitEdit::default());
+            }
+        });
+        let mut gone = None;
+        for (i, u) in self.units.iter_mut().enumerate() {
+            kit::row(ui, |ui| {
+                ui.label("Spalten");
+                ui.add(egui::TextEdit::singleline(&mut u.range).desired_width(110.0).hint_text("z. B. E:Z"));
+                ui.label("haben die Einheit");
+                ui.add(egui::TextEdit::singleline(&mut u.unit).desired_width(80.0).hint_text("z. B. mm"));
+                if ui.button("✕").on_hover_text("Diese Angabe entfernen").clicked() {
+                    gone = Some(i);
+                }
+                match Self::unit_cols(u, n) {
+                    Ok(c) if c.len() == 1 => ui.label(v.col_name(c.start)),
+                    Ok(c) => {
+                        let count = super::app::thousands(c.len() as u64);
+                        ui.label(format!("{count} Spalten: {} bis {}", v.col_name(c.start), v.col_name(c.end - 1)))
+                    }
+                    Err(_) if u.range.trim().is_empty() => ui.label(""),
+                    Err(e) => ui.colored_label(ui.visuals().error_fg_color, e),
+                };
+            });
+        }
+        if let Some(i) = gone {
+            self.units.remove(i);
+        }
+        let text = "Eine Einheit gilt immer für ganze Spalten, auch bei Angaben wie A1:Z20. Überschneiden sich Angaben, zählt die untere. \
+                    Ohne Angabe gilt die Einheitenzeile der Datei. Die Datei selbst wird nicht verändert.";
+        kit::note(ui, text);
     }
 
     fn col_type(e: &TypeEdit) -> Result<Option<ColType>, String> {
@@ -215,6 +312,8 @@ impl Import {
     /// Liefert die Einstellungen, sobald „Anwenden“ gedrückt wurde. `files`: alle offenen Dateien.
     pub fn ui(&mut self, ui: &mut Ui, d: &Document, files: &[super::FileItem]) -> Option<ReadAs> {
         let v = self.preview(d);
+        // Sonst ziehen die Hinweistexte das Fenster mit jedem Bild weiter auf.
+        ui.set_max_width(944.0);
         // Feste Höhe, sonst zieht der Trennstrich das Fenster auf.
         ui.allocate_ui_with_layout(vec2(800.0, 262.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
             ui.vertical(|ui| {
@@ -230,14 +329,22 @@ impl Import {
         egui::ScrollArea::vertical().id_salt("mitte").max_height(h).auto_shrink([false, true]).show(ui, |ui| {
             self.columns(ui, &v);
             ui.separator();
+            self.units_ui(ui, &v);
+            ui.separator();
             super::pick_files(ui, "Gilt für", files, self.doc, &mut self.files);
         });
         ui.separator();
-        let bad = self.types.values().any(|e| Self::col_type(e).is_err());
+        let n = v.n_cols();
+        let bad = self.types.values().any(|e| Self::col_type(e).is_err())
+            || self.units.iter().any(|u| !u.range.trim().is_empty() && Self::unit_cols(u, n).is_err());
         let mut go = false;
         super::kit::row(ui, |ui| {
             ui.checkbox(&mut self.remember, "Für Dateien mit diesem Aufbau merken und beim Öffnen anwenden");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| go = super::kit::primary(ui, "Anwenden", !bad));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match super::kit::confirm(ui, "Anwenden", !bad) {
+                Some(true) => go = true,
+                Some(false) => self.cancel = true,
+                None => {}
+            });
         });
         if !go {
             return None;
@@ -250,7 +357,15 @@ impl Import {
     pub fn read_as(&mut self, d: &Document) -> ReadAs {
         let names = Names::new(&self.preview(d));
         let types = self.types.iter().filter_map(|(c, e)| Some((names.keys.get(*c)?.clone(), Self::col_type(e).ok()??))).collect();
-        ReadAs { targets: vec![self.doc], base: self.base.clone(), fmt: self.fmt.clone(), types }
+        let mut units = BTreeMap::new();
+        for u in &self.units {
+            if let Ok(cols) = Self::unit_cols(u, names.keys.len()) {
+                let unit = u.unit.trim().trim_matches(|c| "[]".contains(c));
+                units.extend(cols.map(|c| (c, unit.to_owned())));
+            }
+        }
+        let units = units.into_iter().map(|(c, u)| (names.keys[c].clone(), u)).collect();
+        ReadAs { targets: vec![self.doc], base: self.base.clone(), fmt: self.fmt.clone(), types, units }
     }
 
     fn general(&mut self, ui: &mut Ui, d: &Document) {
@@ -374,7 +489,7 @@ impl Import {
             ui.label(RichText::new("Datum und Uhrzeit").font(super::kit::bold(13.0)));
             ui.menu_button("Weitere Spalte …", |ui| {
                 egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                    for c in 0..n.min(500) {
+                    for c in 0..n {
                         if !self.types.contains_key(&c) && ui.button(format!("{} · {}", letters(c), v.col_name(c))).clicked() {
                             self.types.insert(c, TypeEdit { kind: Some(Kind::Time), ..Default::default() });
                         }
@@ -390,9 +505,16 @@ impl Import {
             ui.label(RichText::new("Keine Spalte mit Datum oder Uhrzeit erkannt.").weak());
             return;
         }
+        let text = "Das Programm erkennt Typ und Format von selbst. Steht ganz rechts der richtige Wert, musst du nichts eintragen. \
+                    Sonst wähle eine Vorlage oder beschreibe unter „Selbst festlegen“, wie die Zeit in der Datei geschrieben ist.";
+        super::kit::note(ui, text);
         let mut editor = None;
         egui::ScrollArea::vertical().id_salt("formate").max_height(150.0).show(ui, |ui| {
             egui::Grid::new("zeitformate").num_columns(4).spacing(vec2(10.0, 5.0)).show(ui, |ui| {
+                for t in ["Spalte", "Typ", "Format in der Datei", "In der Datei  →  gelesen als"] {
+                    ui.label(RichText::new(t).weak());
+                }
+                ui.end_row();
                 for c in list {
                     let mut e = self.types.get(&c).cloned().unwrap_or_default();
                     let auto = v.guess_kind(c);
@@ -415,45 +537,54 @@ impl Import {
                             }
                         });
                     });
-                    ui.horizontal(|ui| {
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut e.pattern)
-                                    .desired_width(150.0)
-                                    .hint_text("automatisch")
-                                    .font(egui::TextStyle::Monospace),
-                            )
-                            .changed();
-                        let editing = self.edit == Some(c);
-                        if ui
-                            .selectable_label(editing, "Selbst festlegen")
-                            .on_hover_text("Format aus Bausteinen zusammenstellen oder frei eintippen")
-                            .clicked()
-                        {
-                            self.edit = (!editing).then_some(c);
-                            if !editing && e.pattern.is_empty() {
-                                e.pattern = suggest(&v.cell(self.fmt.data_start, c));
-                                changed = true;
+                    // Zahlen brauchen kein Format; erst der Typ Datum oder Uhrzeit schaltet es frei.
+                    let number = Self::col_type(&e).ok().flatten().map_or(e.kind.unwrap_or(auto), |t| t.kind) == Kind::Number;
+                    ui.add_enabled_ui(!number, |ui| {
+                        ui.horizontal(|ui| {
+                            let first = v.cell(self.fmt.data_start, c);
+                            let known = !number
+                                && v.cell_values(self.fmt.data_start..(self.fmt.data_start + 1).min(v.n_rows()).max(self.fmt.data_start), c..c + 1)
+                                    .first()
+                                    .is_some_and(|x| x.is_finite());
+                            let hint = match (number, known) {
+                                (true, _) => "nicht nötig".to_owned(),
+                                (_, true) => format!("erkannt: {}", suggest(&first)),
+                                _ => "Format eintragen".to_owned(),
+                            };
+                            let edit =
+                                egui::TextEdit::singleline(&mut e.pattern).desired_width(190.0).hint_text(hint).font(egui::TextStyle::Monospace);
+                            changed |= ui.add(edit).on_hover_text("Leer lassen, wenn die Erkennung stimmt").changed();
+                            let editing = self.edit == Some(c);
+                            if ui
+                                .selectable_label(editing, "Selbst festlegen")
+                                .on_hover_text("Format aus Bausteinen zusammenstellen oder frei eintippen")
+                                .clicked()
+                            {
+                                self.edit = (!editing).then_some(c);
+                                if !editing && e.pattern.is_empty() {
+                                    e.pattern = suggest(&v.cell(self.fmt.data_start, c));
+                                    changed = true;
+                                }
                             }
-                        }
-                        ui.menu_button("Vorlagen ⏷", |ui| {
-                            if ui.button("automatisch").clicked() {
-                                e.pattern.clear();
-                                changed = true;
-                            }
-                            for (group, list) in PRESETS {
-                                ui.menu_button(*group, |ui| {
-                                    for p in *list {
-                                        if ui.button(RichText::new(*p).monospace()).clicked() {
-                                            e.pattern = (*p).into();
-                                            changed = true;
+                            ui.menu_button("Vorlagen ⏷", |ui| {
+                                if ui.button("automatisch").clicked() {
+                                    e.pattern.clear();
+                                    changed = true;
+                                }
+                                for (group, list) in PRESETS {
+                                    ui.menu_button(*group, |ui| {
+                                        for p in *list {
+                                            if ui.button(RichText::new(*p).monospace()).clicked() {
+                                                e.pattern = (*p).into();
+                                                changed = true;
+                                            }
                                         }
-                                    }
-                                });
-                            }
+                                    });
+                                }
+                            })
+                            .response
+                            .on_hover_text("Übliche Formate");
                         })
-                        .response
-                        .on_hover_text("Übliche Formate");
                     });
                     let t = Self::col_type(&e);
                     match &t {

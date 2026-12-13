@@ -34,16 +34,18 @@ the first data row are detected, even if a parameter block sits between the head
 Everything can be corrected under "Einlesen": click the header row and the first data row in the preview, choose a
 custom delimiter, or build your own date and time format from parts (`JJJJ_MM_TT`, `hh_mm_ss`, `TT.MM.JJJJ hh:mm:ss.fff`, …)
 with the result shown next to a value from the file. The settings can be applied to any of the open files and remembered
-for future files.
+for future files. Units can be assigned to whole column ranges such as `E:Z`.
 
 **Table.** Edit cells and headers, insert or delete rows and columns, find and replace, undo. This also works for files
 larger than memory. Unchanged rows are saved byte for byte.
 
 **Formulas.** A cell that starts with `=` is calculated: `=MITTELWERT(B22:B100)`, `=MAX([Kraft])`. Click or drag cells to
-insert references, Ctrl+D fills down. Calculated columns such as `([Kraft] - B3) * 9,81` follow every change, and summary rows
-(sum, mean, minimum, maximum, standard deviation, …) are added above the data with one click.
+insert references. Drag the small square at the corner of the selection to fill down, or double-click it to fill to the last row, even with millions of rows. Calculated columns such as `([Kraft] - B3) * 9,81` follow every change, and summary rows
+(sum, mean, minimum, maximum, standard deviation, …) are added above the data with one click, for one column or for thousands at once.
+Besides the usual arithmetic there are functions for measurement data: filters (Savitzky-Golay, Hampel, band-pass, …), rolling
+statistics, scatter and distribution, trend removal, and handling of unreadable values (fill gaps, limit the valid range).
 Column names and functions are suggested while typing, and any part of a long name is enough to find it.
-A calculated or filtered column can be added to several open files at once. CSV cannot store formulas, so the saved file contains their results.
+A calculated or filtered column goes next to its source, to the far right end, or replaces the source, and can be added to several open files at once. CSV cannot store formulas, so the saved file contains their results.
 
 **Charts.** Line, scatter, bar, histogram and frequency spectrum. Zoom with the mouse wheel (Ctrl: X only, Shift: Y only),
 by dragging a rectangle or with the buttons, and pan with the middle mouse button at any time. Show everything in one chart, or split it by unit or by column with a shared X axis.
@@ -65,12 +67,12 @@ The original values stay unchanged; the result can be added as a new column.
 `Datum;Uhrzeit;Counter;Y;P0;…;P2048`: Z columns and Y are detected and uneven feed is corrected.
 The Z range can also be given like in a spreadsheet (`V22:AM500`) or taken from the selection in the table.
 X and Y can each be taken from a column; point lists (`X;Y;Z`) work as well. Zooming in loads the original values.
-Dropouts such as −999 are detected and can be hidden. Plane levelling and profile sections are included.
+Dropouts such as −999 are detected and can be hidden. Plane levelling and profile sections are included. The 3D view turns around the point you click.
 
 **Is anything hidden?** A bar below every plot states how many profiles or points are shown, how many lie outside the view, and how many are
 combined into one line of the image. It turns green as soon as each profile is drawn individually. A table lists rows and columns: total, inside and outside the view,
 still missing, and how many share one point of the image. "Alle Profile laden"
-shows the largest deviation instead of the mean, so that a single spike among a million profiles stays visible.
+uses the finest 3D mesh and shows the largest deviation instead of the mean (minimum, maximum and mean can be chosen as well), so that a single spike among a million profiles stays visible.
 
 **Always responsive.** Long calculations run in the background. A message on the view names the current step and shows progress and, where
 possible, the remaining time.

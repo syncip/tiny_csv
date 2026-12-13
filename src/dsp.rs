@@ -260,7 +260,7 @@ pub fn spectrum(y: &[f64], rate: f64) -> Option<(Vec<f64>, Vec<f64>)> {
 }
 
 /// Überbrückt Lücken linear. `false`, wenn kein einziger Wert gültig ist.
-fn fill_gaps(y: &mut [f64]) -> bool {
+pub fn fill_gaps(y: &mut [f64]) -> bool {
     let Some(first) = y.iter().position(|v| v.is_finite()) else { return false };
     let v0 = y[first];
     y[..first].fill(v0);

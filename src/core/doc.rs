@@ -90,6 +90,9 @@ fn load(path: &Path, limit: u64) -> io::Result<(Data, u64)> {
     Ok((Data::Owned(v), size))
 }
 
+/// So viele Zellen erhalten beim Ausfüllen je eine eigene Formel.
+const CELLS_MAX: u64 = 5000;
+
 impl Document {
     pub fn open(path: &Path) -> io::Result<Self> {
         Self::open_with(path, LOAD_LIMIT)
@@ -198,6 +201,11 @@ impl Document {
         if clean {
             self.saved_revision = self.revision;
         }
+    }
+
+    /// Legt die Einheiten von Spalten neu fest. Sie gelten nur für die Anzeige, die Datei bleibt unverändert.
+    pub fn set_units(&mut self, units: impl IntoIterator<Item = (ColSrc, String)>) {
+        self.view.units = Arc::new(units.into_iter().collect());
     }
 
     fn set_revision(&mut self, r: u64) {
@@ -481,14 +489,104 @@ impl Document {
         }
     }
 
+    /// Füllt sehr viele Zeilen aus. Statt einer Formel je Zelle entsteht eine für die ganze Spalte.
+    fn fill_columns(&mut self, rows: std::ops::Range<u64>, cols: std::ops::Range<usize>) -> Result<(), String> {
+        let v = &self.view;
+        let (start, end) = (v.fmt.data_start, v.n_rows());
+        if rows.start < start {
+            return Err("Beginne mit einer Datenzeile. Kopfzeilen lassen sich nicht über so viele Zeilen ausfüllen.".into());
+        }
+        let names = Names::new(v);
+        let outside = (rows.start - start) + (end - rows.end);
+        let mut jobs = vec![];
+        for c in cols {
+            let (src, name) = (v.col_src(c), v.col_name(c));
+            let own = v.row_src(rows.start).map(|r| Target::Cell(r, src));
+            let first = v.cell(rows.start, c);
+            let text = match v.calcs.iter().find(|c| Some(c.target) == own) {
+                Some(f) => calc::as_column(v, &names, &f.toks, rows.start, src)
+                    .map_err(|e| format!("Die Formel in „{name}“ lässt sich nicht auf so viele Zeilen übertragen. {e}"))?,
+                None if first.trim().is_empty() => "NV".into(),
+                None if super::parse::parse_num(first.as_bytes(), v.fmt.decimal).is_some_and(f64::is_finite) => {
+                    first.trim().replace(v.fmt.decimal as char, ",")
+                }
+                None => return Err(format!("Text lässt sich auf höchstens {CELLS_MAX} Zellen auf einmal ausfüllen.")),
+            };
+            // Was über und unter dem Bereich steht, bleibt erhalten.
+            let blank = match src {
+                ColSrc::Virt(k) => {
+                    let c = &v.virt[k as usize];
+                    let empty = c.vals.iter().chain(c.new_vals.values()).all(|x| x.is_nan());
+                    empty && !v.calcs.iter().any(|c| c.target == Target::Col(k))
+                }
+                ColSrc::Orig(_) => false,
+            };
+            let mut keep = vec![];
+            let mut text = text;
+            if outside > 0 && blank {
+                text = format!("WENN(UND(ZEILE >= {}; ZEILE <= {}); {text}; NV)", rows.start - start + 1, rows.end - start);
+            } else if outside > CELLS_MAX {
+                return Err(format!("In „{name}“ stehen außerhalb des Bereichs schon Werte. Fülle bis zur letzten Zeile aus oder nimm eine neue Spalte."));
+            } else {
+                keep.extend((start..rows.start).chain(rows.end..end));
+            }
+            if matches!(src, ColSrc::Orig(_)) {
+                let label = |r: &u64| Some(*r) != v.fmt.header_row && Some(*r) != v.fmt.unit_row && !v.cell(*r, c).is_empty();
+                keep.extend((v.fmt.table_top()..start).filter(label));
+            }
+            let keep: Vec<_> = keep.into_iter().filter_map(|r| Some((v.row_src(r)?, v.cell(r, c)))).collect();
+            jobs.push((c, src, name, v.col_unit(c), self.bind(&text)?, keep));
+        }
+        self.change(|d| {
+            for (c, src, name, unit, mut toks, keep) in jobs {
+                let inside = |v: &View, r: RowSrc| calc::logical(v, r).is_some_and(|r| rows.contains(&r));
+                let v = d.view.clone();
+                Arc::make_mut(&mut d.view.calcs).retain(|c| !matches!(c.target, Target::Cell(r, c) if c == src && inside(&v, r)));
+                Arc::make_mut(&mut d.view.edits).retain(|r, m| {
+                    if m.contains_key(&src) && inside(&v, *r) {
+                        m.remove(&src);
+                    }
+                    !m.is_empty()
+                });
+                let k = match src {
+                    ColSrc::Virt(k) => k,
+                    ColSrc::Orig(_) => {
+                        let k = d.add_col(c, true, VirtCol { name, unit, ..Default::default() });
+                        // Andere Formeln meinen jetzt die neue Spalte. Zeilen über der Tabelle behalten ihre Zellen.
+                        let top = v.fmt.table_top();
+                        let table = |r: RowSrc| calc::logical(&v, r).is_some_and(|r| r >= top);
+                        let new = |t: &mut Tok| match t {
+                            Tok::Col(c) if *c == src => *c = ColSrc::Virt(k),
+                            Tok::Cell { row, col, .. } if *col == src && table(*row) => *col = ColSrc::Virt(k),
+                            _ => {}
+                        };
+                        for c in Arc::make_mut(&mut d.view.calcs) {
+                            if let Target::Cell(r, t) = &mut c.target {
+                                if *t == src && table(*r) {
+                                    *t = ColSrc::Virt(k);
+                                }
+                            }
+                            c.toks.iter_mut().for_each(new);
+                        }
+                        toks.iter_mut().for_each(new);
+                        k
+                    }
+                };
+                keep.into_iter().for_each(|(r, t)| d.view.put_edit(r, ColSrc::Virt(k), t));
+                d.put_formulas(vec![(Target::Col(k), toks)]);
+            }
+        });
+        Ok(())
+    }
+
     /// Füllt Wert oder Formel der ersten Zeile nach unten aus; Bezüge ohne `$` wandern mit.
     pub fn fill_down(&mut self, rows: std::ops::Range<u64>, cols: std::ops::Range<usize>) -> Result<(), String> {
         let n = rows.end - rows.start;
         if n < 2 {
             return Err("Markiere die Ausgangszelle zusammen mit den Zellen darunter.".into());
         }
-        if n.saturating_mul(cols.len() as u64) > 5000 {
-            return Err("Für so viele Zeilen nimm besser eine berechnete Spalte.".into());
+        if n.saturating_mul(cols.len() as u64) > CELLS_MAX {
+            return self.fill_columns(rows, cols);
         }
         let names = Names::new(&self.view);
         let v = &self.view;
@@ -524,9 +622,6 @@ impl Document {
         let cols: Vec<usize> = cols.iter().copied().filter(|&c| self.view.kind(c) == detect::Kind::Number || self.column_formula(c).is_some()).collect();
         if cols.is_empty() {
             return Err("Die Auswahl enthält keine Zahlenspalte.".into());
-        }
-        if cols.len() as u64 * self.view.n_data_rows() > 400_000_000 {
-            return Err("Das sind zu viele Werte auf einmal. Markiere weniger Spalten.".into());
         }
         let bind = |c: &usize| Ok((*c, calc::bind(&self.view, &names, &format!("{func}([{}])", names.keys[*c]))?));
         let toks: Vec<(usize, Vec<Tok>)> = cols.iter().map(bind).collect::<Result<_, String>>()?;

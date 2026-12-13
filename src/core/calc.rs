@@ -11,6 +11,7 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Target {
@@ -110,7 +111,7 @@ impl Names {
     }
 }
 
-fn logical(v: &View, r: RowSrc) -> Option<u64> {
+pub(super) fn logical(v: &View, r: RowSrc) -> Option<u64> {
     match (&v.rows, r) {
         (Some(m), r) => m.logical(r),
         (None, RowSrc::Orig(r)) => Some(r),
@@ -269,6 +270,56 @@ pub fn shifted(v: &View, names: &Names, toks: &[Tok], rows: u64) -> Vec<Tok> {
         .collect()
 }
 
+/// Funktionen, die jede Zeile für sich rechnen
+const ROWWISE: &[&str] = &[
+    "abs", "wurzel", "sin", "cos", "tan", "arcsin", "arccos", "arctan", "arctan2", "exp", "ln", "log10", "runden", "ganzzahl", "vorzeichen", "potenz",
+    "rest", "wenn", "und", "oder", "nicht", "wennleer", "begrenzen", "gueltig", "istleer", "grad", "bogenmass",
+];
+
+/// Macht aus der Formel der Zelle in Zeile `row` eine für die ganze Spalte `own`: `=H2*2` wird zu `[H]*2`.
+/// Geht nur, wenn jede Zeile dasselbe für sich rechnet.
+pub fn as_column(v: &View, names: &Names, toks: &[Tok], row: u64, own: ColSrc) -> Result<String, String> {
+    let mut bad = None;
+    parse(&render(v, names, toks), names)?.walk(&mut |e| {
+        let Expr::Call(f, args) = e else { return };
+        let each = matches!(*f, "min" | "max") && args.len() > 1;
+        if !ROWWISE.contains(f) && !each {
+            args.iter().for_each(|a| {
+                a.walk(&mut |a| {
+                    if matches!(a, Expr::Cells(..)) {
+                        bad = Some(f.to_uppercase());
+                    }
+                })
+            });
+        }
+    });
+    if let Some(f) = bad {
+        return Err(format!("{f} rechnet darin über einzelne Zellen."));
+    }
+    let mut out = vec![];
+    for t in toks {
+        match t {
+            Tok::Cell { row: r, col, abs } if !abs.0 => {
+                let at = logical(v, *r).ok_or(LOST)?;
+                let col = names.col(v, at, *col).map(|c| v.col_src(c)).ok_or(LOST)?;
+                if col == own {
+                    return Err("Sie bezieht sich auf die eigene Spalte. Dafür gibt es KUMSUMME, VORHER und DIFF.".into());
+                }
+                if at == row {
+                    out.push(Tok::Col(col));
+                } else {
+                    out.extend([Tok::Text("VORHER(".into()), Tok::Col(col), Tok::Text(format!("; {})", row as i64 - at as i64))]);
+                }
+            }
+            Tok::Col(c) if *c == own => return Err("Sie bezieht sich auf die eigene Spalte.".into()),
+            t => out.push(t.clone()),
+        }
+    }
+    let text = render(v, names, &out);
+    parse(&text, names).map_err(|_| "Sie enthält einen Zellbereich.".to_owned())?;
+    Ok(text)
+}
+
 // ---- Syntax ----------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -295,6 +346,31 @@ const FUNCS: &[(&str, &str, usize, usize)] = &[
     ("varianz", "var", 1, 99),
     ("spanne", "range", 1, 99),
     ("effektivwert", "rms", 1, 99),
+    ("varkoeff", "cv", 1, 99),
+    ("stdfehler", "sem", 1, 99),
+    ("scheitelfaktor", "crest", 1, 99),
+    ("schiefe", "skew", 1, 1),
+    ("woelbung", "kurt", 1, 1),
+    ("mad", "mad", 1, 1),
+    ("bestimmtheit", "rsq", 2, 2),
+    ("znorm", "zscore", 1, 1),
+    ("norm", "normalize", 1, 1),
+    ("begrenzen", "clip", 3, 3),
+    ("gueltig", "valid", 3, 3),
+    ("luecken", "interpolate", 1, 1),
+    ("istleer", "isempty", 1, 1),
+    ("grad", "degrees", 1, 1),
+    ("bogenmass", "radians", 1, 1),
+    ("savgol", "savitzky", 2, 3),
+    ("expglatt", "ewma", 2, 2),
+    ("hampel", "despike", 2, 3),
+    ("trendfrei", "detrend", 1, 1),
+    ("gleitstabw", "rollstd", 2, 2),
+    ("gleitmin", "rollmin", 2, 2),
+    ("gleitmax", "rollmax", 2, 2),
+    ("gleiteff", "rollrms", 2, 2),
+    ("bandpass", "bandpass", 4, 5),
+    ("bandsperre", "bandstop", 4, 5),
     ("erster", "first", 1, 1),
     ("letzter", "last", 1, 1),
     ("quantil", "percentile", 2, 2),
@@ -348,13 +424,46 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("ANZAHL([Spalte])", "Zahl der gültigen Werte"),
         ("QUANTIL([Spalte]; 0,95)", "Anteil zwischen 0 und 1"),
         ("STEIGUNG([Y]; [X])", "Ausgleichsgerade, dazu ACHSENABSCHNITT([Y]; [X])"),
+        ("BESTIMMTHEIT([Y]; [X])", "Bestimmtheitsmaß R² der Ausgleichsgeraden"),
         ("KORREL([A]; [B])", "Korrelationskoeffizient"),
     ]),
-    ("Messreihen", &[
+    ("Streuung und Verteilung", &[
+        ("VARIANZ([Spalte])", "Quadrat der Standardabweichung"),
+        ("VARKOEFF([Spalte])", "Standardabweichung geteilt durch den Betrag des Mittelwerts"),
+        ("STDFEHLER([Spalte])", "Standardfehler des Mittelwerts: STABW / WURZEL(ANZAHL)"),
+        ("MAD([Spalte])", "Median der Abweichungen vom Median. Unempfindlich gegen Ausreißer."),
+        ("SCHIEFE([Spalte])", "0 bei symmetrischer Verteilung, positiv bei langem Ausläufer nach oben"),
+        ("WOELBUNG([Spalte])", "0 bei Normalverteilung, größer bei vielen Ausreißern (Exzess)"),
+        ("SCHEITELFAKTOR([Spalte])", "Größter Betrag geteilt durch den Effektivwert, z. B. bei Schwingungen"),
+        ("ZNORM([Spalte])", "Abstand vom Mittelwert in Standardabweichungen"),
+        ("NORM([Spalte])", "Auf den Bereich 0 bis 1 gebracht"),
+    ]),
+    ("Glätten und Filtern", &[
         ("GLATT([Spalte]; 11)", "Gleitender Mittelwert über 11 Werte"),
-        ("MEDIANFILTER([Spalte]; 5)", "Entfernt einzelne Ausreißer"),
+        ("SAVGOL([Spalte]; 21; 3)", "Savitzky-Golay: glättet und erhält Spitzen besser. Fenster, Grad"),
+        ("EXPGLATT([Spalte]; 0,2)", "Exponentielle Glättung. Gewicht des neuen Werts"),
+        ("MEDIANFILTER([Spalte]; 5)", "Gleitender Median, entfernt einzelne Ausreißer"),
+        ("HAMPEL([Spalte]; 11; 3)", "Ersetzt nur Ausreißer durch den Median. Fenster, Schwelle in Streuungen"),
         ("TIEFPASS([Spalte]; 10; 1000)", "Grenzfrequenz, Abtastrate, optional Ordnung"),
         ("HOCHPASS([Spalte]; 1; 1000)", "Grenzfrequenz, Abtastrate, optional Ordnung"),
+        ("BANDPASS([Spalte]; 1; 10; 1000)", "Untere und obere Grenzfrequenz, Abtastrate, optional Ordnung"),
+        ("BANDSPERRE([Spalte]; 45; 55; 1000)", "Sperrt z. B. Netzbrummen. Grenzfrequenzen, Abtastrate, optional Ordnung"),
+        ("TRENDFREI([Spalte])", "Zieht die Ausgleichsgerade ab"),
+    ]),
+    ("Gleitende Kennwerte", &[
+        ("GLEITSTABW([Spalte]; 101)", "Standardabweichung über 101 Werte um jede Zeile"),
+        ("GLEITEFF([Spalte]; 101)", "Effektivwert über 101 Werte um jede Zeile"),
+        ("GLEITMIN([Spalte]; 101)", "Kleinster Wert im Fenster, untere Hüllkurve"),
+        ("GLEITMAX([Spalte]; 101)", "Größter Wert im Fenster, obere Hüllkurve"),
+    ]),
+    ("Ungültige Werte", &[
+        ("WENNLEER([Spalte]; 0)", "Ersatz für leere oder nicht lesbare Werte"),
+        ("LUECKEN([Spalte])", "Füllt Lücken mit einer Geraden zwischen den gültigen Nachbarn"),
+        ("GUELTIG([Spalte]; -100; 100)", "Werte außerhalb der Grenzen gelten als leer, z. B. −999 bei Aussetzern"),
+        ("BEGRENZEN([Spalte]; -100; 100)", "Setzt Werte außerhalb auf die Grenze"),
+        ("ISTLEER([Spalte])", "1 bei leeren oder nicht lesbaren Werten, sonst 0"),
+    ]),
+    ("Verlauf", &[
         ("VORHER([Spalte]; 1)", "Wert n Zeilen darüber"),
         ("DIFF([Spalte])", "Differenz zur Zeile darüber"),
         ("KUMSUMME([Spalte])", "Laufende Summe"),
@@ -364,10 +473,11 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
     ("Rechnen", &[
         ("WENN([Spalte] > 10; 1; 0)", "Vergleiche: = <> < > <= >="),
         ("UND([A] > 1; [B] < 5)", "Ebenso ODER, NICHT"),
-        ("WENNLEER([Spalte]; 0)", "Ersatz für leere oder ungültige Werte"),
         ("RUNDEN([Spalte]; 2)", "Auf zwei Nachkommastellen"),
         ("ABS([Spalte])", "Weitere: WURZEL EXP LN LOG10 SIN COS TAN ARCTAN2 REST POTENZ"),
+        ("GRAD([Spalte])", "Bogenmaß in Grad, umgekehrt BOGENMASS"),
         ("ZEILE", "Laufende Nummer der Datenzeile"),
+        ("NV", "Leerer Wert, z. B. WENN([A] > 5; [A]; NV)"),
     ]),
 ];
 
@@ -478,6 +588,7 @@ impl Parser<'_> {
                 Ok(Expr::Num(std::f64::consts::PI))
             }
             Lex::Ident(n) if n == "zeile" => Ok(Expr::Row),
+            Lex::Ident(n) if n == "nv" => Ok(Expr::Num(f64::NAN)),
             Lex::Ident(n) => {
                 let f = FUNCS.iter().find(|f| f.0 == n || f.1 == n);
                 let f = f.ok_or_else(|| format!("Unbekannt: „{n}“. Spaltennamen gehören in [ ]."))?;
@@ -549,37 +660,190 @@ fn truth(b: bool, nan: bool) -> f64 {
     if nan { f64::NAN } else { b as u8 as f64 }
 }
 
+/// Laufende Kennwerte; Teilergebnisse lassen sich verbinden.
+#[derive(Clone)]
+struct Stats {
+    n: f64,
+    mean: f64,
+    m2: f64,
+    lo: f64,
+    hi: f64,
+    sum: f64,
+    sq: f64,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self { n: 0.0, mean: 0.0, m2: 0.0, lo: f64::INFINITY, hi: f64::NEG_INFINITY, sum: 0.0, sq: 0.0 }
+    }
+}
+
+impl Stats {
+    fn of(y: &[f64]) -> Self {
+        let mut s = Self::default();
+        y.iter().for_each(|v| s.add(*v));
+        s
+    }
+
+    fn add(&mut self, v: f64) {
+        if !v.is_finite() {
+            return;
+        }
+        self.n += 1.0;
+        let d = v - self.mean;
+        self.mean += d / self.n;
+        self.m2 += d * (v - self.mean);
+        self.sum += v;
+        self.sq += v * v;
+        (self.lo, self.hi) = (self.lo.min(v), self.hi.max(v));
+    }
+
+    fn join(&mut self, o: Self) {
+        if o.n == 0.0 {
+            return;
+        }
+        let (n, d) = (self.n + o.n, o.mean - self.mean);
+        self.m2 += o.m2 + d * d * self.n * o.n / n;
+        self.mean += d * o.n / n;
+        (self.n, self.sum, self.sq) = (n, self.sum + o.sum, self.sq + o.sq);
+        (self.lo, self.hi) = (self.lo.min(o.lo), self.hi.max(o.hi));
+    }
+
+    /// `None`, wenn der Kennwert alle Werte zugleich braucht
+    fn get(&self, name: &str) -> Option<f64> {
+        let var = if self.n > 1.0 { self.m2 / (self.n - 1.0) } else { f64::NAN };
+        let rms = (self.sq / self.n).sqrt();
+        Some(match name {
+            "summe" => self.sum,
+            "anzahl" => self.n,
+            "median" => return None,
+            _ if self.n == 0.0 => f64::NAN,
+            "mittelwert" => self.mean,
+            "min" => self.lo,
+            "max" => self.hi,
+            "varianz" => var,
+            "stabw" => var.sqrt(),
+            "spanne" => self.hi - self.lo,
+            "effektivwert" => rms,
+            "varkoeff" => var.sqrt() / self.mean.abs(),
+            "stdfehler" => (var / self.n).sqrt(),
+            "scheitelfaktor" => self.hi.max(-self.lo) / rms,
+            _ => return None,
+        })
+    }
+}
+
+/// Kennwerte über beliebig viele Spalten und Bereiche
+const AGGREGATES: [&str; 13] = [
+    "summe",
+    "mittelwert",
+    "min",
+    "max",
+    "anzahl",
+    "median",
+    "stabw",
+    "varianz",
+    "spanne",
+    "effektivwert",
+    "varkoeff",
+    "stdfehler",
+    "scheitelfaktor",
+];
+
 /// Kennwert über alle gültigen Werte.
 fn aggregate(name: &str, vals: &[Val]) -> f64 {
     let slice = |v| match v {
         &Val::S(ref x) => std::slice::from_ref(x),
         Val::V(x) => &x[..],
     };
-    let all = || vals.iter().flat_map(slice).copied().filter(|x| x.is_finite());
-    let (mut n, mut mean, mut m2, mut lo, mut hi, mut sum, mut sq) = (0.0, 0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY, 0.0, 0.0);
-    for v in all() {
-        n += 1.0;
-        let d = v - mean;
-        mean += d / n;
-        m2 += d * (v - mean);
-        sum += v;
-        sq += v * v;
-        (lo, hi) = (lo.min(v), hi.max(v));
+    let all = || vals.iter().flat_map(slice).copied();
+    let mut s = Stats::default();
+    all().for_each(|v| s.add(v));
+    s.get(name).unwrap_or_else(|| quantile(all().collect(), 0.5))
+}
+
+/// Kennwert und Spalte, wenn die Formel nur daraus besteht, z. B. `SUMME([Kraft])`
+fn plain(e: &Expr) -> Option<(&'static str, usize)> {
+    match e {
+        Expr::Call(f, a) if AGGREGATES.contains(f) => match a[..] {
+            [Expr::Col(c)] => Some((f, c)),
+            _ => None,
+        },
+        _ => None,
     }
-    let var = if n > 1.0 { m2 / (n - 1.0) } else { f64::NAN };
-    match name {
-        "summe" => sum,
-        "anzahl" => n,
-        _ if n == 0.0 => f64::NAN,
-        "mittelwert" => mean,
-        "min" => lo,
-        "max" => hi,
-        "varianz" => var,
-        "stabw" => var.sqrt(),
-        "spanne" => hi - lo,
-        "effektivwert" => (sq / n).sqrt(),
-        _ => quantile(all().collect(), 0.5),
+}
+
+/// Berechnet viele Kennwerte (Formel, Kennwert, Spalte), ohne alle Spalten zugleich im Speicher zu halten.
+fn aggregates(v: &View, list: &[(usize, &'static str, usize)], out: &mut HashMap<usize, f64>, p: &Progress) -> Option<()> {
+    let cols = |median: bool| {
+        let mut c: Vec<usize> = list.iter().filter(|x| (x.1 == "median") == median).map(|x| x.2).collect();
+        c.sort_unstable();
+        c.dedup();
+        c
+    };
+    let (quick, full) = (cols(false), cols(true));
+    let n = v.n_data_rows().max(1);
+    // Je Durchlauf höchstens rund 1 GB an Werten
+    let batch = (120_000_000 / n).max(1) as usize;
+    let passes = !quick.is_empty() as u64 + full.len().div_ceil(batch) as u64;
+    p.total.fetch_max(p.done.load(Relaxed) + passes * n, Relaxed);
+    if !quick.is_empty() {
+        let stats = v.fold(&quick, p, Stats::add, Stats::join)?;
+        for (i, f, c) in list.iter().filter(|x| x.1 != "median") {
+            out.insert(*i, stats[quick.binary_search(c).unwrap()].get(f).unwrap_or(f64::NAN));
+        }
     }
+    for part in full.chunks(batch) {
+        let vals: Vec<f64> = v.extract(part, p)?.into_par_iter().map(|x| quantile(x, 0.5)).collect();
+        for (i, _, c) in list.iter().filter(|x| x.1 == "median") {
+            if let Ok(k) = part.binary_search(c) {
+                out.insert(*i, vals[k]);
+            }
+        }
+    }
+    Some(())
+}
+
+/// Gleitende Auswertung über `window` Werte um jede Zeile. Lücken zählen nicht mit und bleiben Lücken.
+fn rolling(y: &[f64], window: usize, name: &str) -> Vec<f64> {
+    let (h, n) = (window / 2, y.len());
+    let gap = |i: usize, v: f64| if y[i].is_finite() { v } else { f64::NAN };
+    if name == "gleitstabw" {
+        let mean = Stats::of(y).mean;
+        let mut sums = vec![(0.0, 0.0, 0.0); n + 1];
+        for i in 0..n {
+            let (d, a) = (y[i] - mean, sums[i]); // Abstand zum Mittel hält die Summen klein
+            sums[i + 1] = if d.is_finite() { (a.0 + 1.0, a.1 + d, a.2 + d * d) } else { a };
+        }
+        return (0..n)
+            .map(|i| {
+                let (a, b) = (sums[i.saturating_sub(h)], sums[(i + h + 1).min(n)]);
+                let (k, s, q): (f64, f64, f64) = (b.0 - a.0, b.1 - a.1, b.2 - a.2);
+                gap(i, if k > 1.0 { ((q - s * s / k) / (k - 1.0)).max(0.0).sqrt() } else { f64::NAN })
+            })
+            .collect();
+    }
+    // Kandidaten in fallender Güte: vorne steht immer das Extrem des Fensters.
+    let sign = if name == "gleitmin" { -1.0 } else { 1.0 };
+    let mut q = std::collections::VecDeque::<usize>::new();
+    let mut next = 0;
+    (0..n)
+        .map(|i| {
+            while next < (i + h + 1).min(n) {
+                if y[next].is_finite() {
+                    while q.back().is_some_and(|&k| sign * y[k] <= sign * y[next]) {
+                        q.pop_back();
+                    }
+                    q.push_back(next);
+                }
+                next += 1;
+            }
+            while q.front().is_some_and(|&k| k + h < i) {
+                q.pop_front();
+            }
+            gap(i, q.front().map_or(f64::NAN, |&k| y[k]))
+        })
+        .collect()
 }
 
 fn quantile(mut v: Vec<f64>, p: f64) -> f64 {
@@ -669,18 +933,71 @@ impl Ctx<'_> {
         Ok(match name {
             "min" if args.len() > 1 && !ranges => fold(f64::min)?,
             "max" if args.len() > 1 && !ranges => fold(f64::max)?,
-            "summe" | "mittelwert" | "min" | "max" | "anzahl" | "median" | "stabw" | "varianz" | "spanne" | "effektivwert" => {
-                Val::S(aggregate(name, &vals))
+            _ if AGGREGATES.contains(&name) => Val::S(aggregate(name, &vals)),
+            "schiefe" | "woelbung" => {
+                let y = list(0)?;
+                let s = Stats::of(&y);
+                let m = |k: i32| y.iter().filter(|v| v.is_finite()).map(|v| (v - s.mean).powi(k)).sum::<f64>() / s.n;
+                Val::S(if name == "schiefe" { m(3) / m(2).powf(1.5) } else { m(4) / m(2).powi(2) - 3.0 })
+            }
+            "mad" => {
+                let y = list(0)?;
+                let mid = quantile(y.to_vec(), 0.5);
+                Val::S(quantile(y.iter().map(|v| (v - mid).abs()).collect(), 0.5))
+            }
+            "znorm" | "norm" => {
+                let s = Stats::of(&list(0)?);
+                let (a, b) = if name == "norm" { (s.lo, s.hi - s.lo) } else { (s.mean, s.get("stabw").unwrap_or(f64::NAN)) };
+                map(one(), |v| (v - a) / b)
+            }
+            "begrenzen" | "gueltig" => {
+                let (a, b) = (scalar(1)?, scalar(2)?);
+                if a > b {
+                    return Err(format!("„{name}“: Die untere Grenze steht zuerst"));
+                }
+                let keep = |v: f64| if v >= a && v <= b { v } else { f64::NAN };
+                if name == "begrenzen" { map(one(), |v| v.clamp(a, b)) } else { map(one(), keep) }
+            }
+            "luecken" => {
+                let mut y = list(0)?.to_vec();
+                dsp::fill_gaps(&mut y);
+                Val::V(Arc::new(y))
+            }
+            "istleer" => map(one(), |v| v.is_nan() as u8 as f64),
+            "grad" => map(one(), f64::to_degrees),
+            "bogenmass" => map(one(), f64::to_radians),
+            "savgol" => {
+                let order = if args.len() > 2 { scalar(2)?.clamp(1.0, 6.0) as usize } else { 3 };
+                filter(&[], list(0)?, dsp::Step::SavGol { window: window(1)?.min(10_001), order }, f64::NAN)?
+            }
+            "expglatt" => filter(&[], list(0)?, dsp::Step::Exponential(scalar(1)?), f64::NAN)?,
+            "hampel" => {
+                let sigma = if args.len() > 2 { scalar(2)? } else { 3.0 };
+                filter(&[], list(0)?, dsp::Step::Hampel { window: window(1)?, sigma }, f64::NAN)?
+            }
+            "trendfrei" => {
+                let y = list(0)?;
+                let x: Vec<f64> = (0..y.len()).map(|i| i as f64).collect();
+                filter(&x, y, dsp::Step::Detrend, f64::NAN)?
+            }
+            "gleiteff" => filter(&[], list(0)?, dsp::Step::Rms(window(1)?), f64::NAN)?,
+            "gleitstabw" | "gleitmin" | "gleitmax" => Val::V(Arc::new(rolling(&list(0)?, window(1)?, name))),
+            "bandpass" | "bandsperre" => {
+                let order = if args.len() > 4 { scalar(4)?.clamp(1.0, 8.0) as usize } else { 2 };
+                let (lo, hi) = (scalar(1)?, scalar(2)?);
+                let s = if name == "bandpass" { dsp::Step::Bandpass { lo, hi, order } } else { dsp::Step::Bandstop { lo, hi, order } };
+                filter(&[], list(0)?, s, scalar(3)?)?
             }
             "erster" => Val::S(list(0)?.iter().copied().find(|v| v.is_finite()).unwrap_or(f64::NAN)),
             "letzter" => Val::S(list(0)?.iter().copied().rfind(|v| v.is_finite()).unwrap_or(f64::NAN)),
             "quantil" => Val::S(quantile(list(0)?.to_vec(), scalar(1)?)),
-            "steigung" | "achsenabschnitt" | "korrel" => {
+            "steigung" | "achsenabschnitt" | "korrel" | "bestimmtheit" => {
                 let (y, x) = pair()?;
                 let [a, b, r] = regression(&y, &x);
                 Val::S(match name {
                     "steigung" => a,
                     "achsenabschnitt" => b,
+                    "bestimmtheit" => r * r,
                     _ => r,
                 })
             }
@@ -879,7 +1196,10 @@ pub fn run(mut v: View, p: &Progress) -> Option<Results> {
     let mut queue: Vec<usize> = (0..calcs.len()).filter(|&i| open[i] == 0).collect();
     let mut cols = HashMap::new();
     // Alle sofort lesbaren Spalten in einem einzigen Durchlauf holen.
-    load(&v, queue.iter().filter(|&&i| place[i].is_some()).filter_map(|&i| exprs[i].as_ref().ok()), &mut cols, p)?;
+    let simple = |i: usize| exprs[i].as_ref().ok().filter(|_| place[i].is_some()).and_then(plain);
+    let first = queue.iter().filter(|&&i| place[i].is_some() && simple(i).is_none());
+    load(&v, first.filter_map(|&i| exprs[i].as_ref().ok()), &mut cols, p)?;
+    let mut ready: HashMap<usize, f64> = HashMap::new();
 
     let mut out = vec![];
     let mut done = vec![false; calcs.len()];
@@ -903,7 +1223,13 @@ pub fn run(mut v: View, p: &Progress) -> Option<Results> {
             }
         }
         let Some((row, col)) = place[i] else { continue };
+        if !ring && simple(i).is_some() && !ready.contains_key(&i) {
+            // Alle Kennwerte, die jetzt schon feststehen, teilen sich die Durchläufe.
+            let list: Vec<_> = queue[k..].iter().filter_map(|&i| simple(i).map(|(f, c)| (i, f, c))).collect();
+            aggregates(&v, &list, &mut ready, p)?;
+        }
         let val = match &exprs[i] {
+            Ok(_) if !ring && ready.contains_key(&i) => Ok(Val::S(ready[&i])),
             _ if ring => Err("Zirkelbezug: Die Formel hängt von sich selbst ab".to_owned()),
             Err(e) => Err(e.clone()),
             Ok(e) => {

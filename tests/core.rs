@@ -470,3 +470,123 @@ fn berechnete_spalten_und_kennwertzeilen() {
     }
     assert!(!d.dirty() && !d.calc_pending());
 }
+
+/// 6000 Zeilen, 12 Spalten, jede zehnte Zelle der ersten Spalte ist nicht lesbar.
+fn grosses_blatt() -> (tempfile::TempDir, Document) {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("g.csv");
+    let mut s = (0..12).map(|c| format!("S{c}")).collect::<Vec<_>>().join(";") + "\n";
+    for r in 0..6000 {
+        let cell = |c: usize| if c == 0 && r % 10 == 3 { "Fehler".to_owned() } else { format!("{},5", (r * (c + 1)) % 97) };
+        s += &((0..12).map(cell).collect::<Vec<_>>().join(";") + "\n");
+    }
+    std::fs::write(&p, s).unwrap();
+    let mut d = Document::open(&p).unwrap();
+    d.wait_index();
+    (t, d)
+}
+
+#[test]
+fn kennwerte_im_durchlauf_wie_aus_der_ganzen_spalte() {
+    let (_t, mut d) = grosses_blatt();
+    let cols: Vec<usize> = (0..12).collect();
+    for f in ["SUMME", "MITTELWERT", "MIN", "MAX", "ANZAHL", "MEDIAN", "STABW", "SPANNE", "EFFEKTIVWERT", "STDFEHLER"] {
+        let at = d.add_summary(f, f, &cols).unwrap();
+        // Mit „+ 0“ ist es kein reiner Kennwert mehr und wird über die geladene Spalte gerechnet.
+        for c in [0, 1, 11] {
+            let want = tiny_csv::core::calc::column_values(&d.view, &format!("{f}([S{c}]) + 0"), &Progress::default()).unwrap().unwrap()[0];
+            d.recalc();
+            assert_eq!(d.view.cell(at, c), d.view.format_value(want), "{f} von S{c}");
+        }
+    }
+}
+
+#[test]
+fn formel_bis_zur_letzten_zeile_ausfuellen() {
+    let (_t, mut d) = grosses_blatt();
+    let last = d.view.n_rows();
+    let num = |d: &Document, r: u64, c: usize| d.view.cell(r, c).replace(',', ".").parse::<f64>().unwrap_or(f64::NAN);
+    // In eine leere Spalte: Aus der Zellformel wird eine Spaltenformel.
+    d.put_column(2, false, "Neu", "", None);
+    d.set_formula(1, 2, "=B2*2+$B$3").unwrap();
+    d.fill_down(1..last, 2..3).unwrap();
+    d.recalc();
+    assert_eq!(d.column_formula(2).unwrap().0, "=[S1]*2+$B$3");
+    assert!(d.cell_formula(1, 2).is_none());
+    for r in [1, 2, 4711, last - 1] {
+        assert_eq!(num(&d, r, 2), num(&d, r, 1) * 2.0 + num(&d, 2, 1), "Zeile {r}");
+    }
+    d.undo();
+    d.recalc();
+    assert_eq!((d.view.cell(5000, 2).as_str(), d.cell_formula(1, 2).is_some()), ("", true));
+    // Nur ein Teil der Zeilen, mit Bezug auf die Zeile darüber
+    d.set_formula(3, 2, "=B4-B3").unwrap();
+    d.fill_down(3..5900, 2..3).unwrap();
+    d.recalc();
+    assert_eq!(num(&d, 3000, 2), num(&d, 3000, 1) - num(&d, 2999, 1));
+    assert!(d.view.cell(1, 2) != "" && d.view.cell(2, 2).is_empty() && d.view.cell(5900, 2).is_empty() && !d.view.cell(5899, 2).is_empty());
+    // Eine Spalte der Datei: Zeilen außerhalb bleiben, andere Formeln folgen der neuen Spalte.
+    d.add_formula_col(13, "Folge", "", "[S3] + 1").unwrap();
+    let old = d.view.cell(2, 4);
+    d.set_formula(4, 4, "=B5*10").unwrap();
+    d.fill_down(4..last, 4..5).unwrap();
+    d.recalc();
+    assert_eq!((d.view.col_name(4).as_str(), d.view.cell(2, 4)), ("S3", old));
+    assert_eq!(num(&d, 4000, 4), num(&d, 4000, 1) * 10.0);
+    assert_eq!(num(&d, 4000, 13), num(&d, 4000, 4) + 1.0);
+    // Was nicht zeilenweise gilt, wird abgelehnt statt falsch gerechnet.
+    for f in ["=C1+1", "=SUMME(B2:B5)", "=MITTELWERT(B2; D2)"] {
+        d.put_column(0, false, "Z", "", None);
+        d.set_formula(1, 0, f).unwrap();
+        let own = f == "=C1+1";
+        if own {
+            d.set_formula(1, 0, "=A1+1").unwrap();
+        }
+        assert!(d.fill_down(1..last, 0..1).is_err(), "{f}");
+        d.undo();
+        d.undo();
+        if own {
+            d.undo();
+        }
+    }
+    while d.can_undo() {
+        d.undo();
+    }
+    assert!(!d.dirty());
+}
+
+#[test]
+fn funktionen_fuer_messreihen() {
+    let (_t, d) = grosses_blatt();
+    let run = |f: &str| tiny_csv::core::calc::column_values(&d.view, f, &Progress::default()).unwrap().unwrap();
+    let one = |f: &str| run(f)[0];
+    let near = |a: f64, b: f64, n: &str| assert!((a - b).abs() < 1e-9 * b.abs().max(1.0), "{n}: {a} statt {b}");
+    let y = run("[S1]");
+    let n = y.len() as f64;
+    let m = y.iter().sum::<f64>() / n;
+    let mom = |k: i32| y.iter().map(|v| (v - m).powi(k)).sum::<f64>() / n;
+    near(one("SCHIEFE([S1])"), mom(3) / mom(2).powf(1.5), "Schiefe");
+    near(one("WOELBUNG([S1])"), mom(4) / mom(2).powi(2) - 3.0, "Wölbung");
+    near(one("VARKOEFF([S1])"), one("STABW([S1]) / MITTELWERT([S1])"), "Variationskoeffizient");
+    near(one("MITTELWERT(ZNORM([S1]))") + 1.0, 1.0, "Mittel der z-Werte");
+    near(one("STABW(ZNORM([S1]))"), 1.0, "Streuung der z-Werte");
+    near(one("BESTIMMTHEIT([S1] * 3 + 1; [S1])"), 1.0, "Bestimmtheit");
+    for (f, g) in [("GLEITMIN", "MIN"), ("GLEITMAX", "MAX"), ("GLEITSTABW", "STABW")] {
+        // Zeile 100 der Daten steht in Zeile 101 der Datei; die erste Spalte enthält Lücken.
+        near(run(&format!("{f}([S0]; 21)"))[99], one(&format!("{g}(A91:A111)")), f);
+        assert!(run(&format!("{f}([S0]; 21)"))[93].is_nan(), "{f}: Lücken bleiben");
+    }
+    let gaps = run("ISTLEER([S0])");
+    assert_eq!((gaps.iter().sum::<f64>(), gaps[3]), (600.0, 1.0));
+    let full = run("LUECKEN([S0])");
+    near(full[3], (full[2] + full[4]) / 2.0, "Lücke");
+    assert_eq!(one("ANZAHL(GUELTIG([S1]; 10; 20))"), y.iter().filter(|v| (10.0..=20.0).contains(*v)).count() as f64);
+    assert_eq!((one("MAX(BEGRENZEN([S1]; 10; 20))"), one("MIN(BEGRENZEN([S1]; 10; 20))")), (20.0, 10.0));
+    assert!(one("MAX(ABS(TRENDFREI(ZEILE * 3 + 2)))") < 1e-6);
+    // Alles aus der Hilfe lässt sich rechnen.
+    for (f, _) in tiny_csv::core::calc::HELP.iter().flat_map(|g| g.1) {
+        let f = ["[Spalte]", "[A]", "[B]", "[X]", "[Y]"].iter().zip(["[S1]", "[S1]", "[S2]", "[S3]", "[S1]"]).fold((*f).to_owned(), |f, (a, b)| f.replace(a, b));
+        let r = tiny_csv::core::calc::column_values(&d.view, &f, &Progress::default()).unwrap();
+        assert!(r.is_ok(), "{f}: {r:?}");
+    }
+}

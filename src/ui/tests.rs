@@ -414,6 +414,53 @@ fn einrasten_an_knicken() {
 }
 
 #[test]
+fn ausfuellkaestchen_ziehen_und_doppelklicken() {
+    let (_t, mut d) = doc(&kurve());
+    d.put_column(2, false, "Neu", "", None);
+    d.set_formula(1, 2, "=B2+A2").unwrap();
+    let mut st = TableState::default();
+    let mut b = Bench::new();
+    b.frame(vec![], Modifiers::NONE, &mut |ui| _ = table::show(ui, &mut d, &mut st));
+    st.go_to((1, 2));
+    b.frame(vec![], Modifiers::NONE, &mut |ui| _ = table::show(ui, &mut d, &mut st));
+    let at = st.corner - vec2(2.0, 2.0);
+    b.drag(at, at + vec2(0.0, 60.0), Modifiers::NONE, &mut |ui| _ = table::show(ui, &mut d, &mut st));
+    d.recalc();
+    let (rows, cols) = st.selection();
+    assert_eq!((rows.clone(), cols), (1..4 + (rows.end - 4), 2..3));
+    assert!((4..=5).contains(&rows.end), "bis {}", rows.end);
+    assert_eq!((d.view.cell(3, 2).as_str(), d.view.cell(rows.end, 2).as_str()), ("6", ""));
+
+    st.go_to((1, 2));
+    for _ in 0..2 {
+        b.frame(vec![], Modifiers::NONE, &mut |ui| _ = table::show(ui, &mut d, &mut st));
+    }
+    let at = st.corner - vec2(2.0, 2.0);
+    for _ in 0..2 {
+        b.click(at, &mut |ui| _ = table::show(ui, &mut d, &mut st));
+    }
+    d.recalc();
+    assert_eq!((d.view.cell(1000, 2).as_str(), st.cursor), ("2997", (1, 2)));
+}
+
+#[test]
+fn einheiten_fuer_spaltenbereiche() {
+    use super::import::{Import, Profile};
+    let (_t, mut d) = doc("Zeit;P1;P2;P3\n0;1;2;3\n1;2;3;4\n");
+    let mut m = Import::new(&d, None, &[d.id], false);
+    m.set_unit("B2:C3", "mm");
+    m.set_unit("C:Z", "kN");
+    let json = serde_json::to_string(&m.read_as(&d).profile(&d.detected)).unwrap();
+    let units = serde_json::from_str::<Profile>(&json).unwrap().read_as(d.id).units;
+    assert_eq!(units, [("P1", "mm"), ("P2", "kN"), ("P3", "kN")].map(|(a, b)| (a.to_owned(), b.to_owned())));
+    let list: Vec<_> = units.into_iter().enumerate().map(|(i, u)| (d.view.col_src(i + 1), u.1)).collect();
+    d.set_units(list);
+    assert_eq!(((0..4).map(|c| d.view.col_unit(c)).collect::<Vec<_>>(), d.dirty()), (vec!["".into(), "mm".into(), "kN".into(), "kN".into()], false));
+    // Das Fenster zeigt die festgelegten Einheiten wieder, zusammengefasst.
+    assert_eq!(Import::new(&d, None, &[d.id], false).unit_list(), [("B", "mm"), ("C:D", "kN")].map(|(a, b)| (a.to_owned(), b.to_owned())));
+}
+
+#[test]
 fn formel_mit_der_maus() {
     let (_t, mut d) = doc(&kurve());
     let mut st = TableState::default();

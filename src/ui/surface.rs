@@ -196,6 +196,10 @@ pub struct Surface {
     clean: Clean,
     /// Fenster „Ausreißer entfernen“ offen?
     clean_open: bool,
+    /// Einstellungen beim Öffnen des Fensters, für „Abbrechen“
+    clean_before: Option<Clean>,
+    /// Einheit der Z-Werte, falls in der Datei oder von Hand angegeben
+    z_unit: String,
     /// Profil in der Vorschau des Fensters, als Dateizeile ab Datenbeginn
     probe: u64,
     /// Sucht die stärkste Abweichung für die Vorschau.
@@ -244,6 +248,10 @@ pub struct Surface {
     /// Seit wann die Grafikkarte ein neues Netz bekommt
     meshing: Option<Instant>,
     pub camera: Camera,
+    /// Drehpunkt, solange die Maustaste gedrückt ist
+    pivot: Option<Vec3>,
+    /// Zuletzt angeklickte Stelle der Fläche in Spalten und Zeilen
+    spot: Option<[f64; 2]>,
     region: Rect,
     quality: usize,
     height: f32,
@@ -326,6 +334,8 @@ impl Surface {
             applied: None,
             clean: Clean::default(),
             clean_open: false,
+            clean_before: None,
+            z_unit: String::new(),
             probe: 0,
             seek: None,
             steps: Arc::default(),
@@ -364,6 +374,8 @@ impl Surface {
             mesh_version: 0,
             meshing: None,
             camera: Camera::default(),
+            pivot: None,
+            spot: None,
             region: empty,
             quality: 700,
             height: 0.12,
@@ -453,6 +465,7 @@ impl Surface {
         self.file_rows = data.n_data_rows();
         self.spec.cols.end = self.spec.cols.end.min(doc.view.n_cols());
         self.spec.cols.start = self.spec.cols.start.min(self.spec.cols.end.saturating_sub(1));
+        self.z_unit = doc.view.col_unit(self.spec.cols.start);
         let open = |v: f32| if v.abs() >= OPEN { v.signum() * f32::INFINITY } else { v };
         self.spec.valid = if self.use_valid { (open(self.valid.0), open(self.valid.1)) } else { (f32::NEG_INFINITY, f32::INFINITY) };
         self.spec.clean = self.applied;
@@ -648,8 +661,7 @@ impl Surface {
     }
 
     fn shot(&self, rect: Rect, w: usize, h: usize) -> Shot {
-        let agg = if self.all && self.agg == Agg::Mean { Agg::Peak } else { self.agg };
-        Shot { rect, w, h, agg, plane: self.plane, steps: self.steps.clone() }
+        Shot { rect, w, h, agg: self.agg, plane: self.plane, steps: self.steps.clone() }
     }
 
     // ---- Einstellungen ---------------------------------------------------------------
@@ -684,7 +696,7 @@ impl Surface {
         }
         kit::group(ui, "Profile", |ui| {
             if kit::big(ui, icons::PER_COLUMN, "Alle Profile\nladen", self.all).on_hover_text(ALL_HINT).clicked() {
-                self.all = !self.all;
+                self.load_all(!self.all);
             }
             kit::column(ui, |ui| {
                 for (a, icon, n, hint) in [
@@ -693,8 +705,13 @@ impl Surface {
                     (Agg::Max, icons::HIGH, "Größter Wert", "Fallen mehrere Profile auf eine Bildzeile, wird ihr größter Wert gezeigt."),
                 ] {
                     if kit::small(ui, icon, n, self.agg == a).on_hover_text(hint).clicked() {
-                        self.agg = a;
+                        self.set_agg(a, three_d);
                     }
+                }
+            });
+            kit::column(ui, |ui| {
+                if kit::small(ui, icons::OUTLIER, "Abweichung", self.agg == Agg::Peak).on_hover_text(PEAK_HINT).clicked() {
+                    self.set_agg(Agg::Peak, three_d);
                 }
             });
         });
@@ -764,12 +781,11 @@ impl Surface {
             let (dot, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 4.5, color);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let t = if self.all { "Mittelwerte zeigen" } else { "Alle Profile laden" };
-                if (merged || self.all) && self.agg == Agg::Mean && ui.button(t).on_hover_text(ALL_HINT).clicked() {
-                    self.all = !self.all;
+                if merged && !self.all && ui.button("Alle Profile laden").on_hover_text(ALL_HINT).clicked() {
+                    self.load_all(true);
                 }
                 if let Some((a, b)) = c.range {
-                    ui.label(RichText::new(format!("Z {} bis {}", num(a as f64), num(b as f64))).weak())
+                    ui.label(RichText::new(format!("Z {} bis {} {}", num(a as f64), num(b as f64), self.z_unit).trim_end()).weak())
                         .on_hover_text("Kleinster und größter gezeigter Wert");
                 }
                 if c.loading {
@@ -778,7 +794,7 @@ impl Surface {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let out = if rows.all > rows.seen { format!("  ({} {w} außerhalb)", n(rows.all - rows.seen)) } else { String::new() };
                     let r = ui.add(egui::Label::new(text + &out).truncate());
-                    if merged && self.agg == Agg::Mean && !self.all {
+                    if merged && self.agg == Agg::Mean {
                         r.on_hover_text("Einzelne Spitzen können im Mittelwert untergehen. „Alle Profile laden“ macht sie sichtbar.");
                     }
                 });
@@ -816,12 +832,24 @@ impl Surface {
 
     /// Welcher Wert für zusammengefasste Profile steht
     fn how(&self) -> &'static str {
-        match (self.agg, self.all) {
-            (Agg::Mean, true) => "die größte Abweichung",
-            (Agg::Min, _) => "der kleinste Wert",
-            (Agg::Max, _) => "der größte Wert",
-            _ => "der Mittelwert",
+        match self.agg {
+            Agg::Mean => "der Mittelwert",
+            Agg::Min => "der kleinste Wert",
+            Agg::Max => "der größte Wert",
+            Agg::Peak => "die größte Abweichung",
         }
+    }
+
+    /// Feinstes Netz und zunächst der Wert, der keine Spitze verschluckt
+    fn load_all(&mut self, on: bool) {
+        self.all = on;
+        self.agg = if on { Agg::Peak } else { Agg::Mean };
+    }
+
+    fn set_agg(&mut self, a: Agg, three_d: bool) {
+        self.agg = a;
+        // Ohne Netz besteht „Alle Profile laden“ nur aus der größten Abweichung.
+        self.all &= three_d || a == Agg::Peak;
     }
 
     /// Aufstellung, wie viele Profile und Spalten zu sehen, zusammengefasst oder noch nicht gelesen sind
@@ -876,21 +904,50 @@ impl Surface {
             .iter()
             .filter_map(|(d, w)| d.filter(|d| d.merged()).map(|_| (*w).to_owned()))
             .collect();
+        if let (true, Some(full)) = (three_d, self.overview.as_ref().map(|o| o.full()).filter(|f| *f != self.region)) {
+            if kit::buttons(ui, &[("Ganze Datei zeigen", "Hebt den Ausschnitt wieder auf", true)]).is_some() {
+                self.region = full;
+                self.camera.target = Vec3::ZERO;
+            }
+        }
         if merged.is_empty() {
             kit::note(ui, "Jeder Wert im Ausschnitt ist einzeln zu sehen.");
             return;
         }
-        kit::note(ui, format!("Alle Werte im Ausschnitt sind eingerechnet. Vereint sind {}, gezeigt wird {}.", merged.join(" und "), self.how()));
-        if c.rows.merged() {
-            let way = if three_d { "Wähle unter „Ausschnitt“" } else { "Zoome hinein auf" };
-            kit::note(ui, format!("{way} höchstens {} {}, um sie einzeln zu sehen.", n(c.rows.lines), c.word));
+        kit::note(ui, format!("Kein Wert fehlt, aber {} teilen sich Punkte. Gezeigt wird je Punkt:", merged.join(" und ")));
+        let mut agg = self.agg;
+        let mut hit = kit::choice(ui, &mut agg, &[(Agg::Mean, "Mittelwert", ""), (Agg::Peak, "Größte Abweichung", PEAK_HINT)]);
+        hit |= kit::choice(ui, &mut agg, &[(Agg::Min, "Minimum", ""), (Agg::Max, "Maximum", "")]);
+        if hit {
+            self.set_agg(agg, three_d);
         }
-        if self.agg == Agg::Mean {
-            let t = if self.all { "Mittelwerte zeigen" } else { "Alle Profile laden" };
-            if kit::buttons(ui, &[(t, ALL_HINT, true)]).is_some() {
-                self.all = !self.all;
+        if !self.all && kit::buttons(ui, &[("Alle Profile laden", ALL_HINT, true)]).is_some() {
+            self.load_all(true);
+        }
+        if c.rows.merged() {
+            if !three_d {
+                kit::note(ui, format!("Zoome hinein auf höchstens {} {}, um sie einzeln zu sehen.", n(c.rows.lines), c.word));
+                return;
+            }
+            let t = format!("{} {} einzeln ansehen", n(c.rows.lines), c.word);
+            let hint =
+                "Mehr passen nicht in ein 3D-Netz. Verkleinert den Ausschnitt auf die Umgebung der zuletzt angeklickten Stelle, sonst auf die Mitte.";
+            if kit::buttons(ui, &[(&t, hint, true)]).is_some() {
+                self.single(c.rows.lines as f64 / c.rows.seen.max(1) as f64);
             }
         }
+    }
+
+    /// Verkleinert den 3D-Ausschnitt entlang der Profile auf den Anteil `part`.
+    fn single(&mut self, part: f64) {
+        let Some(o) = &self.overview else { return };
+        let (full, flip, r) = (o.full(), o.layout.flipped(), &mut self.region);
+        let spot = self.spot.unwrap_or([(r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0]);
+        let (a, b, mid, end) = if flip { (&mut r.x0, &mut r.x1, spot[0], full.x1) } else { (&mut r.y0, &mut r.y1, spot[1], full.y1) };
+        let span = ((*b - *a) * part).floor().max(2.0).min(end);
+        *a = (mid - span / 2.0).round().clamp(0.0, end - span);
+        *b = *a + span;
+        self.camera.target = Vec3::ZERO;
     }
 
     #[cfg(test)]
@@ -903,7 +960,7 @@ impl Surface {
     }
     #[cfg(test)]
     pub fn set_all(&mut self, on: bool) {
-        self.all = on;
+        self.load_all(on);
     }
     #[cfg(test)]
     pub fn set_clean(&mut self, c: Clean) {
@@ -1077,7 +1134,7 @@ impl Surface {
                             kit::choice(ui, &mut self.quality, &[(400, "schnell", ""), (700, "mittel", ""), (1400, "fein", "")])
                         });
                     });
-                    kit::note(ui, "Links ziehen: drehen. Mittlere oder rechte Taste: verschieben. Mausrad: zoomen.");
+                    kit::note(ui, "Links ziehen: um die angeklickte Stelle drehen. Mittlere oder rechte Taste: verschieben. Mausrad: zoomen.");
                 });
                 kit::section(ui, "ausschnitt", "Ausschnitt", false, |ui| self.region_ui(ui));
             } else {
@@ -1209,6 +1266,9 @@ impl Surface {
         if !self.clean_open {
             return;
         }
+        if self.clean_before.is_none() {
+            self.clean_before = Some(self.clean);
+        }
         let (mut open, mut close) = (true, false);
         let w = kit::window("Ausreißer entfernen").open(&mut open).default_pos(pos2(470.0, 420.0));
         w.show(ctx, |ui| {
@@ -1320,14 +1380,26 @@ impl Surface {
                 if kit::primary(ui, "Anwenden", !same) {
                     self.applied = Some(self.clean);
                 }
-                let b = egui::Button::new("Nicht anwenden").min_size(vec2(120.0, 26.0));
-                if ui.add(b).on_hover_text("Bricht eine laufende Berechnung ab und zeigt wieder alle Werte der Datei").clicked() {
-                    self.applied = None;
-                    close = true;
+                let button = |t: &str, w: f32| egui::Button::new(t).min_size(vec2(w, 26.0));
+                // Ohne offene Änderung gibt es nichts abzubrechen.
+                let (t, hint) = if same { ("Schließen", "") } else { ("Abbrechen", "Schließt das Fenster und verwirft die Änderungen darin") };
+                let r = ui.add(button(t, 96.0));
+                close |= if hint.is_empty() { r.clicked() } else { r.on_hover_text(hint).clicked() };
+                if self.applied.is_some() {
+                    let hint = "Bricht eine laufende Berechnung ab und zeigt wieder alle Werte der Datei";
+                    if ui.add(button("Nicht anwenden", 120.0)).on_hover_text(hint).clicked() {
+                        self.applied = None;
+                        close = true;
+                    }
                 }
             });
         });
         self.clean_open = open && !close;
+        if !self.clean_open {
+            // Was nicht angewendet wurde, gilt beim nächsten Öffnen nicht mehr.
+            let before = self.clean_before.take();
+            self.clean = self.applied.or(before).unwrap_or(self.clean);
+        }
     }
 
     /// Ein Profil vor und nach der Bereinigung
@@ -1504,7 +1576,7 @@ impl Surface {
                 let z = z.map_or("ungültig".to_owned(), |z| num(z as f64));
                 let s = {
                     let c = o.spec.cols.start;
-                    format!("{}   {}   Z {z}", ax.cell(x, doc, c), ay.cell(y, doc, c))
+                    format!("{}   {}   Z {z} {}", ax.cell(x, doc, c), ay.cell(y, doc, c), self.z_unit)
                 };
                 let pos = frame.left_top() + vec2(10.0, 10.0);
                 let g = ui.painter().layout_no_wrap(s, FontId::proportional(13.0), ui.visuals().text_color());
@@ -1527,6 +1599,9 @@ impl Surface {
         }
         let ink = ui.visuals().text_color();
         p.rect_stroke(bar, 0.0, Stroke::new(1.0, ink.gamma_multiply(0.5)), egui::StrokeKind::Outside);
+        if !self.z_unit.is_empty() {
+            p.text(pos2(bar.min.x, bar.max.y + 11.0), Align2::LEFT_CENTER, format!("[{}]", self.z_unit), FontId::proportional(11.5), ink);
+        }
         for v in ticks(lim.0 as f64, lim.1 as f64, (bar.height() as f64 / 45.0).clamp(2.0, 10.0), Kind::Number).0 {
             let t = ((v - lim.0 as f64) / (lim.1 - lim.0) as f64) as f32;
             let at = pos2(bar.max.x, bar.max.y - t.clamp(0.0, 1.0) * bar.height());
@@ -1565,7 +1640,7 @@ impl Surface {
         let Some([x, y]) = self.cursor else { return };
         let (col, row) = (x.floor(), y.floor());
         let axes = self.axes(&o.layout);
-        let key: CutKey = (col as u64, row as u64, self.generation, self.level as u8, self.agg as u8 + 8 * self.all as u8, self.steps.clone());
+        let key: CutKey = (col as u64, row as u64, self.generation, self.level as u8, self.agg as u8, self.steps.clone());
         match self.cut_job.as_ref().map(|(_, j)| j.poll()) {
             Some(Poll::Ready(c)) => self.cut = self.cut_job.take().map(|j| (j.0, Arc::new(c))),
             Some(Poll::Failed) => self.cut = self.cut_job.take().map(|j| (j.0, Arc::default())),
@@ -1618,7 +1693,7 @@ impl Surface {
         match (mode, frame) {
             ("ausreisser", 40) => (self.clean_open, self.applied) = (true, Some(self.clean)),
             ("glatt", 40) => self.steps = Arc::new(vec![Smooth::ALL[1].1, Smooth::ALL[5].1]),
-            ("3d-alle", 40) => self.all = true,
+            ("3d-alle", 40) => self.load_all(true),
             _ => {}
         }
         if let (Some((_, valid)), false) = (self.dropouts, self.use_valid) {
@@ -1647,8 +1722,9 @@ impl Surface {
         let renderer = &mut gpu.as_mut().unwrap().1;
 
         let near = (Camera::default().dist / self.camera.dist).clamp(1.0, 8.0).log2().floor().exp2() as usize;
-        let side = if self.all { renderer.max_side() } else { (self.quality * near).min(renderer.max_side()) };
-        let cells = MAX_MESH.min(renderer.max_side() * renderer.max_side());
+        let (max, most) = renderer.limits();
+        let side = if self.all { max } else { (self.quality * near).min(max) };
+        let cells = MAX_MESH.min(most);
         let r = self.region;
         let fit = |span: f64| (span.ceil() as usize).clamp(2, side);
         let (mut w, mut h) = (fit(r.x1 - r.x0), fit(r.y1 - r.y0));
@@ -1677,12 +1753,35 @@ impl Surface {
         }
         let Some(shown) = renderer.shown() else { return };
 
+        // Längere Seite = 2 Einheiten; sehr lange Scans werden auf 1:2 gestaucht.
+        let lim = self.limits();
+        let [ax, ay] = self.axes(&o.layout);
+        let (lx, ly) = ((shown.x1 - shown.x0) * ax.step, (shown.y1 - shown.y0) * ay.step);
+        let unit = 2.0 / lx.max(ly);
+        let squeeze = |v: f64| if self.true_scale { (v * unit) as f32 } else { (v * unit).max(1.0) as f32 };
+        let sz = if self.true_scale { ((lim.1 - lim.0) as f64 * unit) as f32 } else { self.height * 2.0 };
+        let size = [squeeze(lx), squeeze(ly), sz.max(1e-5)];
+        let look = Look { size, range: lim, shade: if self.shade { 1.0 } else { 0.0 } };
+        let aspect = rect.width() / rect.height().max(1.0);
+
         // Kamera
         let c = &mut self.camera;
         let d = resp.drag_delta();
+        if resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+            // Drehpunkt ist die Stelle der Fläche unter dem Zeiger.
+            let hit = ui.input(|i| i.pointer.interact_pos()).zip(self.solid.raster.as_ref().filter(|r| r.rect == shown)).and_then(|(p, r)| {
+                let p = (p - rect.center()) / (rect.size() / 2.0);
+                c.pick([p.x, -p.y], aspect, r, &look)
+            });
+            if let Some(p) = hit {
+                c.focus(p);
+                let at = |v: f32, size: f32, a: f64, b: f64| a + (b - a) * (v / size + 0.5) as f64;
+                self.spot = Some([at(p.x, size[0], shown.x0, shown.x1), at(p.y, size[1], shown.y0, shown.y1)]);
+            }
+            self.pivot = hit;
+        }
         if resp.dragged_by(PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
-            c.yaw -= d.x * 0.008;
-            c.pitch = (c.pitch + d.y * 0.008).clamp(-1.57, 1.57);
+            c.turn(self.pivot.unwrap_or(c.target), -d.x * 0.008, d.y * 0.008);
         } else if resp.dragged() {
             let [right, up, _] = c.axes();
             let k = c.dist * 0.73 / rect.height();
@@ -1695,20 +1794,14 @@ impl Surface {
         if resp.double_clicked() {
             *c = Camera::default();
         }
+        if !resp.is_pointer_button_down_on() {
+            self.pivot = None;
+        }
 
-        // Längere Seite = 2 Einheiten; sehr lange Scans werden auf 1:2 gestaucht.
-        let lim = self.limits();
-        let [ax, ay] = self.axes(&o.layout);
-        let (lx, ly) = ((shown.x1 - shown.x0) * ax.step, (shown.y1 - shown.y0) * ay.step);
-        let unit = 2.0 / lx.max(ly);
-        let squeeze = |v: f64| if self.true_scale { (v * unit) as f32 } else { (v * unit).max(1.0) as f32 };
-        let sz = if self.true_scale { ((lim.1 - lim.0) as f64 * unit) as f32 } else { self.height * 2.0 };
-        let size = [squeeze(lx), squeeze(ly), sz.max(1e-5)];
         let cam = self.camera;
-        let m = cam.matrix(rect.width() / rect.height().max(1.0));
+        let m = cam.matrix(aspect);
         let scale = ui.ctx().pixels_per_point();
         let px = [(rect.width() * scale) as u32, (rect.height() * scale) as u32];
-        let look = Look { size, range: lim, shade: if self.shade { 1.0 } else { 0.0 } };
         let id = renderer.render(px, m, &cam, look, &self.lut());
 
         // Achsen liegen hinter der Fläche, Beschriftung davor.
@@ -1739,6 +1832,10 @@ impl Surface {
         }
         if let Some(id) = id {
             painter.image(id, rect, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        if let Some(p) = self.pivot.and_then(|p| project(&m, p)) {
+            let p = rect.center() + vec2(p[0] * rect.width() / 2.0, -p[1] * rect.height() / 2.0);
+            painter.circle(p, 5.0, Color32::WHITE, Stroke::new(2.0, kit::of(ui).accent));
         }
         let font = FontId::proportional(12.0);
         let ink = ui.visuals().text_color();
@@ -1861,6 +1958,7 @@ fn lookup(r: &Raster, x: f64, y: f64) -> Option<f32> {
     Some(r.vals[j as usize * r.w + i as usize]).filter(|v| v.is_finite())
 }
 
+const PEAK_HINT: &str = "Zeigt je Punkt den Wert, der am weitesten vom Mittelwert entfernt liegt, egal ob nach oben oder unten.";
 const ALL_HINT: &str = "Holt jedes Profil in die Ansicht. Passen nicht alle einzeln ins Bild, zeigt jede Zeile den Wert mit der größten \
      Abweichung statt des Mittelwerts. So geht kein Ausreißer unter.";
 

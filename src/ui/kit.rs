@@ -574,15 +574,21 @@ pub fn window(title: &str) -> egui::Window<'_> {
         .default_pos(pos2(640.0, 400.0))
 }
 
-/// Fußzeile eines Fensters: Schaltflächen stehen rechts, die wichtigste außen.
-pub fn footer(ui: &mut Ui, ok: &str, enabled: bool) -> bool {
+/// Fußzeile eines Fensters mit „Abbrechen“ und der Bestätigung. `Some(true)`: bestätigt, `Some(false)`: abgebrochen
+pub fn footer(ui: &mut Ui, ok: &str, enabled: bool) -> Option<bool> {
     ui.add_space(4.0);
     ui.separator();
-    let mut go = false;
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
-        go = primary(ui, ok, enabled);
-    });
-    go
+    let mut hit = None;
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| hit = confirm(ui, ok, enabled));
+    hit
+}
+
+/// Bestätigung und links daneben „Abbrechen“, in einer Zeile von rechts nach links
+pub fn confirm(ui: &mut Ui, ok: &str, enabled: bool) -> Option<bool> {
+    let go = primary(ui, ok, enabled);
+    let no = ui.add(egui::Button::new("Abbrechen").min_size(vec2(96.0, 26.0)));
+    let no = no.on_hover_text("Schließt das Fenster und verwirft die Änderungen darin").clicked();
+    if go { Some(true) } else { no.then_some(false) }
 }
 
 /// Hervorgehobene Schaltfläche

@@ -28,6 +28,8 @@ pub enum Action {
     Filter(usize),
     /// Einlesemenü, auf Wunsch mit dieser Spalte
     Import(Option<usize>),
+    /// Einheit dieser Spalten festlegen
+    Units(Range<usize>),
     /// Kopf- oder Datenzeile wurde umgesetzt
     Reparsed,
     Error(String),
@@ -54,6 +56,10 @@ pub struct TableState {
     /// Erste Zelle beim Auswählen eines Formelbezugs
     pick: Option<Cell>,
     sized: bool,
+    /// Letzte Zeile, bis zu der gerade ausgefüllt werden soll
+    fill: Option<u64>,
+    #[cfg(test)]
+    pub corner: Pos2,
 }
 
 impl TableState {
@@ -510,6 +516,47 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
             st.start_edit(doc, c);
         }
     }
+    // Ausfüllkästchen an der unteren rechten Ecke der Auswahl
+    let corner = pos2(x_of(sel_c.end), y_of(sel_r.end));
+    #[cfg(test)]
+    {
+        st.corner = corner;
+    }
+    let room = sel_r.end < n_rows && st.edit.is_none() && doc.ready();
+    if room && (st.fill.is_some() || body.contains(corner - vec2(2.0, 2.0))) {
+        let grip = Rect::from_center_size(corner - vec2(1.0, 1.0), vec2(13.0, 13.0));
+        let g = ui.interact(grip, id.with("ausfuellen"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::Crosshair);
+        if let Some(p) = g.interact_pointer_pos().filter(|_| g.dragged()) {
+            st.fill = Some(hit(p).0.max(sel_r.end - 1));
+            let dy = (p.y - body.max.y).max(0.0) - (body.min.y - p.y).max(0.0);
+            if dy != 0.0 {
+                st.top += (dy * 0.05) as f64;
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some(to) = st.fill {
+            let area = Rect::from_min_max(pos2(x_of(sel_c.start), y_of(sel_r.end)), pos2(x_of(sel_c.end), y_of(to + 1)));
+            if area.is_positive() {
+                bp.rect_filled(area, 0.0, accent.gamma_multiply(0.06));
+                bp.rect_stroke(area, 0.0, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+            }
+        }
+        bp.rect(
+            Rect::from_center_size(corner - vec2(1.0, 1.0), vec2(8.0, 8.0)),
+            0.0,
+            accent,
+            Stroke::new(1.0, vis.extreme_bg_color),
+            egui::StrokeKind::Inside,
+        );
+        let end = if g.double_clicked() { Some(n_rows) } else { st.fill.filter(|_| g.drag_stopped()).map(|r| r + 1) };
+        if let Some(end) = end.filter(|e| *e > sel_r.end) {
+            fill(doc, st, end, &mut actions);
+        }
+        if !g.dragged() {
+            st.fill = None;
+        }
+        g.on_hover_text("Ziehen: nach unten ausfüllen\nDoppelklick: bis zur letzten Zeile ausfüllen");
+    }
     for r in [&resp, &gr, &hr] {
         r.context_menu(|ui| menu(ui, doc, st, &mut actions));
     }
@@ -602,7 +649,7 @@ fn keyboard(ui: &Ui, doc: &mut Document, st: &mut TableState, page: u64, actions
                     Key::D if ctrl => {
                         let (rows, cols) = st.selection();
                         if let Err(m) = doc.fill_down(rows, cols) {
-                            actions.push(Action::Message(m));
+                            actions.push(Action::Error(m));
                         }
                         continue;
                     }
@@ -626,6 +673,19 @@ fn keyboard(ui: &Ui, doc: &mut Document, st: &mut TableState, page: u64, actions
             }
             _ => {}
         }
+    }
+}
+
+/// Überträgt die unterste Zeile der Auswahl bis vor Zeile `end`.
+fn fill(doc: &mut Document, st: &mut TableState, end: u64, actions: &mut Vec<Action>) {
+    let (rows, cols) = st.selection();
+    match doc.fill_down(rows.end - 1..end, cols.clone()) {
+        Ok(()) => {
+            // Die aktive Zelle bleibt oben, damit die Ansicht nicht springt.
+            (st.cursor, st.anchor) = ((rows.start, cols.start), (end - 1, cols.end - 1));
+            actions.push(Action::Message(format!("Bis Zeile {} ausgefüllt.", super::app::thousands(end))));
+        }
+        Err(m) => actions.push(Action::Error(m)),
     }
 }
 
@@ -660,22 +720,20 @@ fn menu(ui: &mut Ui, doc: &mut Document, st: &mut TableState, actions: &mut Vec<
         }
     }
     ui.add_enabled_ui(doc.ready(), |ui| {
-        if ui.button("Berechnete Spalte …").clicked() {
-            actions.push(Action::Formula(cols.start));
-        }
-        if nc == 1 && ui.button("Spalte filtern …").clicked() {
-            actions.push(Action::Filter(cols.start));
-        }
         if nr > 1 && ui.add(egui::Button::new("Nach unten ausfüllen").shortcut_text("Strg+D")).clicked() {
             if let Err(m) = doc.fill_down(rows.clone(), cols.clone()) {
-                actions.push(Action::Message(m));
+                actions.push(Action::Error(m));
             }
         }
+        let last = doc.view.n_rows();
+        if rows.end < last && ui.button("Bis zur letzten Zeile ausfüllen").clicked() {
+            fill(doc, st, last, actions);
+        }
         ui.separator();
-        if ui.button("Zeile darüber einfügen").clicked() {
+        if ui.button("Leere Zeile darüber einfügen").clicked() {
             doc.insert_rows(rows.start, 1);
         }
-        if ui.button("Zeile darunter einfügen").clicked() {
+        if ui.button("Leere Zeile darunter einfügen").clicked() {
             doc.insert_rows(rows.end, 1);
         }
         if nr < doc.view.n_rows() && ui.button(format!("{} löschen", plural(nr, "Zeile", "Zeilen"))).clicked() {
@@ -686,11 +744,23 @@ fn menu(ui: &mut Ui, doc: &mut Document, st: &mut TableState, actions: &mut Vec<
         if ui.button("Leere Spalte links einfügen").clicked() {
             doc.put_column(cols.start, false, "Neu", "", None);
         }
+        if ui.button("Leere Spalte rechts einfügen").clicked() {
+            doc.put_column(cols.end, false, "Neu", "", None);
+        }
         if nc < doc.view.n_cols() && ui.button(format!("{} löschen", plural(nc as u64, "Spalte", "Spalten"))).clicked() {
             doc.delete_cols(cols.clone());
             st.go_to((st.cursor.0, cols.start.min(doc.view.n_cols().saturating_sub(1))));
         }
         ui.separator();
+        if ui.button("Berechnete Spalte …").clicked() {
+            actions.push(Action::Formula(cols.start));
+        }
+        if nc == 1 && ui.button("Spalte filtern …").clicked() {
+            actions.push(Action::Filter(cols.start));
+        }
+        if ui.button("Einheit festlegen …").clicked() {
+            actions.push(Action::Units(cols.clone()));
+        }
         let col = |c: usize| doc.view.col_src(c);
         let set = cols.clone().map(col).find_map(|c| doc.view.types.get(&c).map(|t| t.kind));
         ui.menu_button("Spaltentyp", |ui| {

@@ -9,7 +9,7 @@ use super::{icons, kit};
 use crate::core::calc::{self, Names, Results};
 use crate::core::detect::Enc;
 use crate::core::doc::Document;
-use crate::core::job::{Job, Poll};
+use crate::core::job::{Job, Poll, heavy};
 use crate::core::save::{self, SaveOpts};
 use crate::core::view::{Axis, ColSrc, ColType, Data, Rule};
 use crate::dsp::{self, Step};
@@ -34,13 +34,15 @@ enum Mode {
 struct Settings {
     recent: Vec<PathBuf>,
     auto_update: bool,
+    /// Neue berechnete Spalten ans Ende statt neben die Ausgangsspalte
+    at_end: bool,
     /// Gemerkte Einleseeinstellungen je Aufbau
     profiles: HashMap<String, Profile>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { recent: vec![], auto_update: true, profiles: HashMap::new() }
+        Self { recent: vec![], auto_update: true, at_end: false, profiles: HashMap::new() }
     }
 }
 
@@ -52,12 +54,14 @@ struct Open {
     signature: Option<String>,
     /// Spaltentypen, die nach dem Einlesen zu setzen sind
     types: Option<Vec<(String, ColType)>>,
+    /// Ebenso die Einheiten
+    units: Option<Vec<(String, String)>>,
     calc: Option<(u64, Job<Option<Results>>)>,
 }
 
 impl Open {
     fn new(doc: Document) -> Self {
-        Self { doc, table: TableState::default(), surface: None, signature: None, types: None, calc: None }
+        Self { doc, table: TableState::default(), surface: None, signature: None, types: None, units: None, calc: None }
     }
 }
 
@@ -80,12 +84,49 @@ struct ExportDialog {
     cols: (usize, usize),
 }
 
+/// Wohin eine berechnete Spalte kommt
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Place {
+    Beside,
+    End,
+    Replace,
+}
+
+impl Place {
+    /// Neue Spalten landen dort, wo zuletzt eine angelegt wurde.
+    fn fresh(at_end: bool) -> Self {
+        if at_end { Place::End } else { Place::Beside }
+    }
+
+    /// Stelle der neuen Spalte; `col` ist die Ausgangsspalte. Fehlt sie, bleibt nur das Ende.
+    fn index(self, col: Option<usize>, n: usize) -> usize {
+        match (self, col) {
+            (Place::Beside, Some(c)) => c + 1,
+            (Place::Replace, Some(c)) => c,
+            _ => n,
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, name: &str, replace: &str) {
+        for (p, t) in [
+            (Place::Beside, format!("Neue Spalte rechts neben „{name}“")),
+            (Place::End, "Neue Spalte ganz rechts am Ende".to_owned()),
+            (Place::Replace, replace.to_owned()),
+        ] {
+            kit::row(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                ui.radio_value(self, p, t)
+            });
+        }
+    }
+}
+
 struct FormulaDialog {
     doc: u64,
     col: usize,
     text: String,
     name: String,
-    replace: bool,
+    place: Place,
     /// Dateien, in denen die Spalte entsteht
     files: HashSet<u64>,
     error: Option<String>,
@@ -96,7 +137,7 @@ struct FilterDialog {
     col: usize,
     steps: Vec<Step>,
     rate: Option<f64>,
-    replace: bool,
+    place: Place,
     /// Dateien, in denen die Spalte entsteht
     files: HashSet<u64>,
     error: Option<String>,
@@ -448,6 +489,10 @@ impl App {
                 Some(Err(e)) => self.fail(format!("{file}: {e}")),
                 Some(Ok(v)) if self.open[i].doc.revision == c.rev => {
                     self.open[i].doc.put_column(c.at, c.replace, &c.name, &c.unit, Some(&v));
+                    if !c.replace {
+                        let t = &mut self.open[i].table;
+                        t.go_to((t.cursor.0, c.at));
+                    }
                     self.say(format!("Spalte „{}“ berechnet.", c.name));
                 }
                 _ => self.fail(format!("{file} wurde währenddessen geändert. Bitte erneut berechnen.")),
@@ -489,6 +534,7 @@ impl App {
                     let r = p.read_as(o.doc.id);
                     o.doc.set_format(r.format_for(&o.doc.view.fmt));
                     o.types = Some(r.types);
+                    o.units = Some(r.units);
                 }
                 o.signature = Some(sig);
                 if !o.doc.ready() {
@@ -505,6 +551,11 @@ impl App {
                 self.chart.reparsed(&o.doc);
                 o.surface = None;
             }
+            if let Some(list) = o.units.take() {
+                let (names, d) = (Names::new(&o.doc.view), &mut o.doc);
+                let list: Vec<_> = list.into_iter().filter_map(|(n, u)| Some((d.view.col_src(names.find(&n)?), u))).collect();
+                d.set_units(list);
+            }
             // Formeln folgen jeder Änderung.
             if let Some((rev, j)) = &o.calc {
                 match j.poll() {
@@ -518,7 +569,7 @@ impl App {
             }
             if o.doc.calc_pending() && o.calc.is_none() {
                 let v = o.doc.view.clone();
-                o.calc = Some((o.doc.revision, Job::spawn("Formeln", move |p| calc::run(v, p))));
+                o.calc = Some((o.doc.revision, Job::spawn("Formeln", move |p| heavy(|| calc::run(v, p)))));
             }
         }
         // Sicherungen, die beim Speichern noch gesperrt waren
@@ -566,11 +617,13 @@ impl App {
                 }
                 let fmt = self.open[i].doc.view.fmt.clone();
                 let types = self.open[i].doc.view.types.clone();
+                let units = self.open[i].doc.view.units.clone();
                 match Document::open(&s.path) {
                     Ok(mut d) => {
                         d.set_format(fmt);
                         let pos = |c: &ColSrc| s.order.iter().position(|o| o == c).map(|i| ColSrc::Orig(i as u32));
                         d.set_types(types.iter().filter_map(|(c, k)| Some((pos(c)?, Some(k.clone())))));
+                        d.set_units(units.iter().filter_map(|(c, u)| Some((pos(c)?, u.clone()))));
                         self.chart.rebind(s.doc, &d, &s.order);
                         if self.active == s.doc {
                             self.active = d.id;
@@ -753,20 +806,29 @@ impl App {
                     .on_hover_text("Neue Spalte aus einer Formel, z. B. [Kraft] * 2")
                     .clicked()
                 {
-                    self.formula = Some(FormulaDialog::new(&self.open[i].doc, col, self.chart.targets(id)));
+                    self.formula = Some(FormulaDialog::new(&self.open[i].doc, col, self.chart.targets(id), self.settings.at_end));
                 }
                 if kit::big(ui, icons::FILTER, "Spalte\nfiltern", false).on_hover_text("Glättet oder filtert die Spalte der aktiven Zelle").clicked()
                 {
-                    self.filter = Some(FilterDialog::new(id, col, self.chart.targets(id)));
+                    self.filter = Some(FilterDialog::new(id, col, self.chart.targets(id), self.settings.at_end));
                 }
                 let hint = "Fügt direkt über den Daten eine Zeile ein, die den Kennwert je Spalte berechnet.";
                 let b = kit::big(ui, icons::SUM, "Kennwert-\nzeile ⏷", false).on_hover_text(hint);
                 let picked = kit::menu(&b, |ui| {
-                    ui.label(RichText::new(if cols.len() > 1 { "Für die markierten Spalten" } else { "Für alle Zahlenspalten" }).weak());
-                    SUMMARIES.into_iter().filter(|(_, n)| ui.button(*n).clicked()).last()
+                    let t = if cols.len() == 1 {
+                        format!("Für „{}“", self.open[i].doc.view.col_name(col))
+                    } else {
+                        format!("Für {} markierte Spalten", thousands(cols.len() as u64))
+                    };
+                    ui.label(RichText::new(t).weak());
+                    let list = |ui: &mut Ui| SUMMARIES.into_iter().filter(|(_, n)| ui.button(*n).clicked()).last();
+                    let some = list(ui).map(|f| (f, false));
+                    ui.separator();
+                    let all = ui.menu_button("Für alle Zahlenspalten", |ui| list(ui).map(|f| (f, true)));
+                    some.or(all.inner.flatten())
                 });
-                if let Some(Some((f, n))) = picked {
-                    self.add_summary(i, f, n);
+                if let Some(Some(((f, n), all))) = picked {
+                    self.add_summary(i, f, n, all);
                 }
             });
             kit::group(ui, "Auswerten", |ui| {
@@ -785,11 +847,11 @@ impl App {
         });
     }
 
-    fn add_summary(&mut self, i: usize, f: &str, n: &str) {
+    fn add_summary(&mut self, i: usize, f: &str, n: &str, all: bool) {
         let o = &mut self.open[i];
         let (cell, cols) = (o.table.cursor, o.table.selection().1);
-        let list: Vec<usize> = if cols.len() > 1 { cols.collect() } else { (0..o.doc.view.n_cols()).collect() };
-        match if list.len() > 500 { Err("Markiere höchstens 500 Spalten.".into()) } else { o.doc.add_summary(f, n, &list) } {
+        let list: Vec<usize> = if all { (0..o.doc.view.n_cols()).collect() } else { cols.collect() };
+        match o.doc.add_summary(f, n, &list) {
             Ok(row) => {
                 o.table.go_to((row, cell.1));
                 self.say(format!("Zeile „{n}“ über den Daten eingefügt."));
@@ -1075,7 +1137,7 @@ impl App {
                 self.chart.set_x(&docs, d.id, Axis::Col(s));
                 self.say("X-Achse gesetzt.");
             }
-            Action::Formula(c) => self.formula = Some(FormulaDialog::new(d, c, self.chart.targets(d.id))),
+            Action::Formula(c) => self.formula = Some(FormulaDialog::new(d, c, self.chart.targets(d.id), self.settings.at_end)),
             Action::Heatmap(rows, cols) => {
                 let o = &mut self.open[i];
                 let s = o.surface.get_or_insert_with(|| Surface::new(&o.doc));
@@ -1084,8 +1146,14 @@ impl App {
                     Err(e) => self.fail(e),
                 }
             }
-            Action::Filter(col) => self.filter = Some(FilterDialog::new(d.id, col, self.chart.targets(d.id))),
+            Action::Filter(col) => self.filter = Some(FilterDialog::new(d.id, col, self.chart.targets(d.id), self.settings.at_end)),
             Action::Import(c) => self.open_import(c),
+            Action::Units(cols) => {
+                self.open_import(None);
+                if let Some(m) = &mut self.import {
+                    m.add_unit(cols);
+                }
+            }
             Action::Reparsed => self.chart.reparsed(d),
             Action::Error(m) => self.fail(m),
             Action::Message(m) => self.say(m),
@@ -1191,7 +1259,7 @@ impl App {
         let Some(mut e) = self.export.take() else { return };
         let Some(i) = self.pos(e.doc) else { return };
         let (nr, nc) = (self.open[i].doc.view.n_data_rows().max(1), self.open[i].doc.view.n_cols());
-        let (mut keep, mut go) = (true, false);
+        let (mut keep, mut foot) = (true, None);
         kit::window("Exportieren").open(&mut keep).show(ctx, |ui| {
             ui.set_width(400.0);
             let (w, o) = (120.0, &mut e.opts);
@@ -1225,8 +1293,12 @@ impl App {
             if e.opts.delim == b',' && e.opts.decimal == b',' {
                 kit::note(ui, "Komma ist Trennzeichen und Dezimaltrenner zugleich. Zahlen werden deshalb in Anführungszeichen gesetzt.");
             }
-            go = kit::footer(ui, "Speichern unter …", true);
+            foot = kit::footer(ui, "Speichern unter …", true);
         });
+        if foot == Some(false) {
+            return;
+        }
+        let go = foot.is_some();
         if go {
             let d = &self.open[i].doc;
             let mut dlg = rfd::FileDialog::new().add_filter("CSV", &["csv", "tsv", "txt"]).set_file_name(&d.name);
@@ -1251,7 +1323,7 @@ impl App {
         let Some(i) = self.pos(f.doc) else { return };
         let v = &self.open[i].doc.view;
         let mut keep = true;
-        let mut go = false;
+        let (mut go, mut foot) = (false, None);
         let files = self.file_items(f.doc);
         kit::window("Berechnete Spalte").open(&mut keep).show(ctx, |ui| {
             ui.set_width(600.0);
@@ -1271,10 +1343,10 @@ impl App {
             });
             kit::note(ui, "Tippe einen Teil des Spaltennamens, wähle mit ↑ ↓ und übernimm mit Enter. Beispiel: ([Kraft] - B3) * 9,81");
             ui.add_space(4.0);
-            kit::row(ui, |ui| ui.radio_value(&mut f.replace, false, "Als neue Spalte rechts daneben, rechnet bei Änderungen mit"));
-            let t = format!("„{}“ durch das Ergebnis ersetzen (einmalig)", v.col_name(f.col));
-            kit::row(ui, |ui| ui.radio_value(&mut f.replace, true, t));
-            ui.add_enabled_ui(!f.replace, |ui| {
+            let name = v.col_name(f.col);
+            f.place.ui(ui, &name, &format!("„{name}“ durch das Ergebnis ersetzen (einmalig)"));
+            kit::note(ui, "Eine neue Spalte rechnet bei Änderungen mit.");
+            ui.add_enabled_ui(f.place != Place::Replace, |ui| {
                 kit::prop_w(ui, 60.0, "Name", "", |ui| kit::wide(ui, egui::TextEdit::singleline(&mut f.name)));
             });
             ui.add_space(4.0);
@@ -1282,8 +1354,12 @@ impl App {
             if let Some(e) = &f.error {
                 kit::error(ui, e);
             }
-            go |= kit::footer(ui, "Berechnen", true);
+            foot = kit::footer(ui, "Berechnen", true);
         });
+        if foot == Some(false) {
+            return;
+        }
+        go |= foot.is_some();
         if go {
             match self.add_formula(&f) {
                 Ok(n) => {
@@ -1320,16 +1396,20 @@ impl App {
         for (k, at) in &places {
             let d = &self.open[*k].doc;
             let mut r = calc::bind(&d.view, &Names::new(&d.view), &f.text).map(|_| ());
-            if f.replace && at.is_none() {
+            if f.place == Place::Replace && at.is_none() {
                 r = Err("Die zu ersetzende Spalte fehlt.".into());
             }
             r.map_err(|e| if places.len() > 1 { format!("{}: {e}", d.name) } else { e })?;
         }
         for (k, at) in &places {
             let d = &mut self.open[*k].doc;
-            if !f.replace {
-                // Fehlt die Nachbarspalte, kommt die neue ans Ende.
-                d.add_formula_col(at.map_or(d.view.n_cols(), |c| c + 1), &f.name, "", &f.text)?;
+            if f.place != Place::Replace {
+                let at = f.place.index(*at, d.view.n_cols());
+                d.add_formula_col(at, &f.name, "", &f.text)?;
+                self.settings.at_end = f.place == Place::End;
+                // Am Ende wäre die neue Spalte sonst oft nicht zu sehen.
+                let t = &mut self.open[*k].table;
+                t.go_to((t.cursor.0, at));
                 continue;
             }
             let (view, text, at) = (d.view.clone(), f.text.clone(), at.unwrap());
@@ -1353,7 +1433,7 @@ impl App {
             return;
         }
         let name = self.open[i].doc.view.col_name(f.col);
-        let (mut keep, mut go) = (true, false);
+        let (mut keep, mut foot) = (true, None);
         let files = self.file_items(f.doc);
         kit::window("Spalte filtern").open(&mut keep).show(ctx, |ui| {
             ui.set_width(380.0);
@@ -1369,15 +1449,18 @@ impl App {
                 }
             }
             ui.separator();
-            kit::row(ui, |ui| ui.radio_value(&mut f.replace, false, "Als neue Spalte rechts daneben"));
-            kit::row(ui, |ui| ui.radio_value(&mut f.replace, true, "Spalte ersetzen"));
+            f.place.ui(ui, &name, "Spalte ersetzen");
             super::pick_files(ui, "Anwenden in", &files, f.doc, &mut f.files);
             if let Some(e) = &f.error {
                 kit::error(ui, e);
             }
             kit::note(ui, "Mit sofortiger Vorschau geht das im Diagramm unter „Vorverarbeitung“.");
-            go = kit::footer(ui, "Anwenden", !f.steps.is_empty() && self.computing.is_empty());
+            foot = kit::footer(ui, "Anwenden", !f.steps.is_empty() && self.computing.is_empty());
         });
+        if foot == Some(false) {
+            return;
+        }
+        let go = foot.is_some();
         if go {
             let places = self.places(f.doc, f.col, &f.files);
             let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
@@ -1394,10 +1477,10 @@ impl App {
                 self.computing.push(Computing {
                     doc: d.id,
                     rev: d.revision,
-                    at: if f.replace { at } else { at + 1 },
-                    replace: f.replace,
+                    at: f.place.index(Some(at), d.view.n_cols()),
+                    replace: f.place == Place::Replace,
                     unit: d.view.col_unit(at),
-                    name: if f.replace { name.clone() } else { format!("{name} (gefiltert)") },
+                    name: if f.place == Place::Replace { name.clone() } else { format!("{name} (gefiltert)") },
                     job: Job::spawn("Spalte filtern", move |p| {
                         let mut v = view.axis_values(&axes, p)?;
                         let (mut y, x) = (v.pop()?, v.pop()?);
@@ -1405,6 +1488,9 @@ impl App {
                         Some(dsp::apply_in(&x, &mut y, &steps, rate, p).map(|()| y))
                     }),
                 });
+            }
+            if f.place != Place::Replace {
+                self.settings.at_end = f.place == Place::End;
             }
             if !missing.is_empty() {
                 self.fail(format!("„{name}“ fehlt in: {}", missing.join(", ")));
@@ -1420,9 +1506,9 @@ impl App {
         let mut keep = true;
         let mut done = None;
         let files = self.file_items(m.doc);
-        kit::window("Einlesen").open(&mut keep).default_width(820.0).show(ctx, |ui| done = m.ui(ui, &self.open[i].doc, &files));
+        kit::window("Einlesen").open(&mut keep).default_width(820.0).max_width(960.0).show(ctx, |ui| done = m.ui(ui, &self.open[i].doc, &files));
         let Some(read) = done else {
-            if keep {
+            if keep && !m.cancel {
                 self.import = Some(m);
             }
             return;
@@ -1446,6 +1532,13 @@ impl App {
     fn apply_read(&mut self, read: &ReadAs) {
         for o in self.open.iter_mut().filter(|o| read.targets.contains(&o.doc.id)) {
             let f = read.format_for(&o.doc.view.fmt);
+            o.units = Some(read.units.clone());
+            // Wer nur Einheiten ändert, behält Ansicht und Einstellungen.
+            let names = Names::new(&o.doc.view);
+            let types = read.types.iter().filter_map(|(n, t)| Some((o.doc.view.col_src(names.find(n)?), t.clone()))).collect::<HashMap<_, _>>();
+            if f == o.doc.view.fmt && types == *o.doc.view.types {
+                continue;
+            }
             o.doc.set_format(f);
             o.types = Some(read.types.clone());
             o.surface = None;
@@ -1602,7 +1695,7 @@ impl App {
                 "format" => self.open_import(None),
                 "formel-alle" => {
                     self.mode = Mode::Table;
-                    let mut f = FormulaDialog::new(&self.open[0].doc, 1, self.open.iter().map(|o| o.doc.id).collect());
+                    let mut f = FormulaDialog::new(&self.open[0].doc, 1, self.open.iter().map(|o| o.doc.id).collect(), false);
                     f.text = format!("{} * 2", f.text);
                     let r = self.add_formula(&f);
                     self.say(format!("{r:?}"));
@@ -1616,6 +1709,22 @@ impl App {
                     let row = o.doc.add_summary("MITTELWERT", "Mittelwert", &cols).unwrap_or(0);
                     let _ = o.doc.add_summary("MAX", "Maximum", &cols);
                     o.table.go_to((row, 1));
+                }
+                "einheit" => {
+                    self.open_import(None);
+                    if let Some(m) = &mut self.import {
+                        m.add_unit(4..24);
+                    }
+                }
+                "ausfuellen" => {
+                    self.mode = Mode::Table;
+                    let o = &mut self.open[0];
+                    o.doc.put_column(5, false, "Test", "", None);
+                    let _ = o.doc.set_formula(1, 5, "=E2*2");
+                    let n = o.doc.view.n_rows();
+                    let r = o.doc.fill_down(1..n, 5..6);
+                    o.table.go_to((1, 5));
+                    self.say(format!("{r:?}"));
                 }
                 _ => {}
             }
@@ -1644,7 +1753,7 @@ impl App {
             self.open_import(Some(0));
         }
         if frames == 2 && mode == "formel" {
-            self.formula = Some(FormulaDialog::new(&self.open[0].doc, 1, self.open.iter().map(|o| o.doc.id).collect()));
+            self.formula = Some(FormulaDialog::new(&self.open[0].doc, 1, self.open.iter().map(|o| o.doc.id).collect(), true));
         }
         if let (20, "formel", Some(f)) = (frames, mode.as_str(), &mut self.formula) {
             f.text = "2 * [kraft".into();
@@ -1670,7 +1779,7 @@ impl FormulaDialog {
         egui::Id::unique("spaltenformel")
     }
 
-    fn new(d: &Document, col: usize, files: Vec<u64>) -> Self {
+    fn new(d: &Document, col: usize, files: Vec<u64>, at_end: bool) -> Self {
         let names = Names::new(&d.view);
         let name = names.keys.get(col).cloned().unwrap_or_default();
         Self {
@@ -1678,7 +1787,7 @@ impl FormulaDialog {
             col,
             text: format!("[{name}]"),
             name: format!("{name} neu"),
-            replace: false,
+            place: Place::fresh(at_end),
             files: files.into_iter().collect(),
             error: None,
         }
@@ -1686,8 +1795,8 @@ impl FormulaDialog {
 }
 
 impl FilterDialog {
-    fn new(doc: u64, col: usize, files: Vec<u64>) -> Self {
-        Self { doc, col, steps: vec![], rate: None, replace: false, files: files.into_iter().collect(), error: None }
+    fn new(doc: u64, col: usize, files: Vec<u64>, at_end: bool) -> Self {
+        Self { doc, col, steps: vec![], rate: None, place: Place::fresh(at_end), files: files.into_iter().collect(), error: None }
     }
 }
 
@@ -1876,5 +1985,27 @@ impl eframe::App for App {
         if self.script.is_none() {
             eframe::set_value(storage, "einstellungen", &self.settings);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stelle_der_berechneten_spalte() {
+        assert_eq!([Place::Beside, Place::End, Place::Replace].map(|p| p.index(Some(2), 9)), [3, 9, 2]);
+        // In einer anderen Datei kann die Ausgangsspalte fehlen.
+        assert_eq!(Place::Beside.index(None, 9), 9);
+
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("t.csv");
+        std::fs::write(&p, "A;B;C\n1;2;3\n4;5;6\n").unwrap();
+        let mut d = Document::open(&p).unwrap();
+        d.wait_index();
+        let at = Place::End.index(Some(0), d.view.n_cols());
+        d.add_formula_col(at, "Summe", "", "[A] + [C]").unwrap();
+        d.recalc();
+        assert_eq!((d.view.n_cols(), d.view.col_name(3).as_str(), d.view.cell(2, 3).as_str()), (4, "Summe", "10"));
     }
 }

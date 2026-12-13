@@ -723,6 +723,12 @@ impl Chart {
         });
         self.loads = loads;
 
+        // Eine neue Einheit ändert nur die Beschriftung, die Werte bleiben geladen.
+        for s in &mut self.series {
+            if let Some((d, c)) = docs.iter().find(|d| d.id == s.doc && d.ready()).and_then(|d| Some((d, d.view.col_pos(s.col)?))) {
+                s.unit = d.view.col_unit(c);
+            }
+        }
         self.series.retain(|s| docs.iter().find(|d| d.id == s.doc).is_some_and(|d| (0..d.view.n_cols()).any(|c| d.view.col_src(c) == s.col)));
         for d in docs.iter().filter(|d| d.ready()) {
             if self.loads.iter().any(|l| l.doc == d.id) {

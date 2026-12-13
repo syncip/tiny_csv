@@ -23,12 +23,23 @@ impl Vec3 {
     pub const fn new(x: f32, y: f32, z: f32) -> Self {
         Self { x, y, z }
     }
+
+    fn dot(self, o: Self) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
 }
 
 impl std::ops::Add for Vec3 {
     type Output = Self;
     fn add(self, o: Self) -> Self {
         Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+}
+
+impl std::ops::Sub for Vec3 {
+    type Output = Self;
+    fn sub(self, o: Self) -> Self {
+        self + o * -1.0
     }
 }
 
@@ -61,7 +72,77 @@ fn cross(a: Vec3, b: Vec3) -> Vec3 {
     Vec3::new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
 }
 
+/// Halber Öffnungswinkel der Kamera in der Höhe
+const HALF_VIEW: f32 = 0.35;
+
 impl Camera {
+    /// Dreht um `pivot`. Der Punkt behält dabei seinen Platz im Bild.
+    pub fn turn(&mut self, pivot: Vec3, yaw: f32, pitch: f32) {
+        let (old, rel) = (self.axes(), self.target - pivot);
+        self.yaw += yaw;
+        self.pitch = (self.pitch + pitch).clamp(-1.57, 1.57);
+        let new = self.axes();
+        self.target = (0..3).fold(pivot, |t, k| t + new[k] * rel.dot(old[k]));
+    }
+
+    /// Legt das Ziel in die Tiefe von `p`, damit der Zoom dorthin führt. Das Bild ändert sich nicht.
+    pub fn focus(&mut self, p: Vec3) {
+        let back = self.axes()[2];
+        let eye = self.target + back * self.dist;
+        self.dist = (eye - p).dot(back).clamp(0.05, 20.0);
+        self.target = eye - back * self.dist;
+    }
+
+    /// Punkt der Fläche unter einer Bildstelle (−1…1, y nach oben)
+    pub fn pick(&self, at: [f32; 2], aspect: f32, r: &Raster, look: &Look) -> Option<Vec3> {
+        let [right, up, back] = self.axes();
+        let k = HALF_VIEW.tan();
+        let eye = self.target + back * self.dist;
+        let dir = right * (at[0] * aspect * k) + up * (at[1] * k) - back;
+        // Strecke des Sehstrahls über der Grundfläche
+        let [sx, sy, sz] = look.size;
+        let (mut a, mut b) = (0.0f32, f32::INFINITY);
+        for (o, d, h) in [(eye.x, dir.x, sx * 0.5), (eye.y, dir.y, sy * 0.5), (eye.z, dir.z, sz * 0.66)] {
+            if d.abs() < 1e-9 {
+                if o.abs() > h {
+                    return None;
+                }
+                continue;
+            }
+            let (s, t) = ((-h - o) / d, (h - o) / d);
+            (a, b) = (a.max(s.min(t)), b.min(s.max(t)));
+        }
+        if a >= b || !b.is_finite() || r.w < 2 || r.h < 2 {
+            return None;
+        }
+        let span = (look.range.1 - look.range.0).max(1e-20);
+        let height = |p: Vec3| {
+            let i = ((p.x / sx + 0.5) * (r.w - 1) as f32).round().clamp(0.0, (r.w - 1) as f32) as usize;
+            let j = ((p.y / sy + 0.5) * (r.h - 1) as f32).round().clamp(0.0, (r.h - 1) as f32) as usize;
+            let z = r.vals[j * r.w + i];
+            z.is_finite().then(|| (((z - look.range.0) / span).clamp(-0.15, 1.15) - 0.5) * sz)
+        };
+        let n = (2 * r.w.max(r.h)).min(8000);
+        let mut last: Option<(f32, f32)> = None;
+        for s in 0..=n {
+            let t = a + (b - a) * s as f32 / n as f32;
+            let p = eye + dir * t;
+            let Some(gap) = height(p).map(|z| p.z - z) else {
+                last = None;
+                continue;
+            };
+            if let Some((u, before)) = last {
+                if (before > 0.0) != (gap > 0.0) {
+                    return Some(eye + dir * (u + (t - u) * before / (before - gap)));
+                }
+            }
+            last = Some((t, gap));
+        }
+        // An Lücken oder knapp daneben zählt die mittlere Höhe.
+        let t = -eye.z / dir.z;
+        (t >= a && t <= b).then(|| eye + dir * t)
+    }
+
     /// Rechts, oben, zum Betrachter. Z zeigt nach oben.
     pub fn axes(&self) -> [Vec3; 3] {
         let (sy, cy) = self.yaw.sin_cos();
@@ -76,7 +157,7 @@ impl Camera {
         let eye = self.target + b * self.dist;
         let d = |a: Vec3| -(a.x * eye.x + a.y * eye.y + a.z * eye.z);
         let view = [[r.x, u.x, b.x, 0.0], [r.y, u.y, b.y, 0.0], [r.z, u.z, b.z, 0.0], [d(r), d(u), d(b), 1.0]];
-        let f = 1.0 / (0.35f32).tan();
+        let f = 1.0 / HALF_VIEW.tan();
         let (n, z) = (self.dist * 0.01, self.dist + 4.0);
         let proj = [[f / aspect, 0.0, 0.0, 0.0], [0.0, f, 0.0, 0.0], [0.0, 0.0, z / (n - z), -1.0], [0.0, 0.0, n * z / (n - z), 0.0]];
         mul(proj, view)
@@ -312,11 +393,10 @@ impl Renderer {
         Self { rs: rs.clone(), pipeline, layout, uniform, mesh: None, next: None, target: None, id: None, last: None }
     }
 
-    /// Größte Kantenlänge des Netzes, die Grafikspeichergrenzen einhält.
-    pub fn max_side(&self) -> usize {
+    /// Größte Kantenlänge und größte Punktzahl eines Netzes, die die Grafikkarte zulässt
+    pub fn limits(&self) -> (usize, usize) {
         let l = self.rs.device.limits();
-        let by_buffer = ((l.max_buffer_size / 24) as f64).sqrt() as usize;
-        by_buffer.min(l.max_texture_dimension_2d as usize)
+        (l.max_texture_dimension_2d as usize, (l.max_buffer_size / 24) as usize)
     }
 
     /// Baut das Netz im Hintergrund. Bis es fertig ist, bleibt das bisherige stehen.
@@ -449,5 +529,32 @@ mod tests {
         assert!(project(&m, Vec3::new(0.5, 0.0, 0.0)).unwrap()[0] > 0.1, "X zeigt nach rechts");
         assert!(project(&m, Vec3::new(0.0, 0.0, 0.5)).unwrap()[1] > 0.1, "Z zeigt nach oben");
         assert!(project(&m, Vec3::new(0.0, -10.0, 0.0)).is_none(), "hinter der Kamera");
+    }
+
+    #[test]
+    fn drehen_um_einen_punkt_der_flaeche() {
+        // Schräge Ebene mit einer Lücke
+        let mut vals: Vec<f32> = (0..200 * 100).map(|k| (k % 200) as f32 / 199.0).collect();
+        vals[0] = f32::NAN;
+        let r = Raster { w: 200, h: 100, rect: Rect { x0: 0.0, x1: 200.0, y0: 0.0, y1: 100.0 }, vals };
+        let look = Look { size: [2.0, 1.0, 0.4], range: (0.0, 1.0), shade: 1.0 };
+        let mut c = Camera::default();
+        let p = Vec3::new(0.5, 0.2, 0.1); // liegt auf der Ebene
+        let at = project(&c.matrix(1.5), p).unwrap();
+        let hit = c.pick(at, 1.5, &r, &look).unwrap();
+        assert!((hit - p).dot(hit - p).sqrt() < 0.01, "{hit:?}");
+        assert!(c.pick([0.98, 0.98], 1.5, &r, &look).is_none(), "neben der Fläche");
+
+        let same = |c: &Camera| {
+            let q = project(&c.matrix(1.5), p).unwrap();
+            assert!((q[0] - at[0]).abs() < 1e-4 && (q[1] - at[1]).abs() < 1e-4, "{q:?} statt {at:?}");
+        };
+        c.focus(p);
+        same(&c);
+        for _ in 0..50 {
+            c.turn(p, 0.05, -0.04);
+            same(&c);
+        }
+        assert!((c.yaw - 1.8).abs() < 1e-3, "{}", c.yaw);
     }
 }

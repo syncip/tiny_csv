@@ -345,6 +345,8 @@ pub struct View {
     pub edits: Arc<Edits>,
     /// Vom Benutzer festgelegte Spaltentypen
     pub types: Arc<HashMap<ColSrc, ColType>>,
+    /// Vom Benutzer festgelegte Einheiten; sie gehen der Einheitenzeile vor
+    pub units: Arc<HashMap<ColSrc, String>>,
     /// Formeln; ihre Ergebnisse stehen in `virt` und `edits`
     pub calcs: Arc<Vec<Calc>>,
     /// Zeilen ab hier zählen nicht mit (Ausschnitt für die Heatmap).
@@ -366,6 +368,7 @@ impl View {
             rules: Arc::default(),
             edits: Arc::default(),
             types: Arc::default(),
+            units: Arc::default(),
             calcs: Arc::default(),
             end: None,
             cache: Arc::default(),
@@ -596,6 +599,9 @@ impl View {
     }
 
     pub fn col_unit(&self, col: usize) -> String {
+        if let Some(u) = self.units.get(&self.col_src(col)) {
+            return u.clone();
+        }
         self.fmt.unit_row.map_or_else(String::new, |u| {
             self.cell(u, col).trim().trim_matches(|c| "[]()".contains(c)).to_owned()
         })
@@ -719,7 +725,8 @@ impl View {
         let pats: Vec<Option<&Pattern>> = srcs.iter().map(|c| self.types.get(c)?.pattern.as_deref()).collect();
         let k = cols.len().max(1);
         let chunk = 4096usize;
-        p.total.store(n as u64, Relaxed);
+        // Mehrere Durchläufe zählen als eine Rechnung.
+        p.total.fetch_max(p.done.load(Relaxed) + n as u64, Relaxed);
         // Zeilenweise verschachtelt, danach nach Spalten getrennt.
         let mut flat = vec![f64::NAN; n * k];
         flat.par_chunks_mut(chunk * k).enumerate().for_each(|(i, out)| {
@@ -730,9 +737,12 @@ impl View {
             let rows = (out.len() / k) as u64;
             self.for_rows(first..first + rows, |row, src, line| {
                 let o = (row - first) as usize * k;
-                for (j, &c) in srcs.iter().enumerate() {
-                    out[o + j] = self.value(row, src, line, c, kinds[j], pats[j]);
-                }
+                self.values(src, line, &srcs, |j, plain| {
+                    out[o + j] = match plain {
+                        Some(raw) => self.read_value(raw, kinds[j], pats[j]),
+                        None => self.value(row, src, line, srcs[j], kinds[j], pats[j]),
+                    }
+                });
             });
             p.add(rows);
         });
@@ -743,6 +753,72 @@ impl View {
             return Some(if cols.is_empty() { vec![] } else { vec![flat] });
         }
         Some((0..k).into_par_iter().map(|j| flat.iter().skip(j).step_by(k).copied().collect()).collect())
+    }
+
+    /// Gibt für jede Spalte das Feld der Zeile weiter, oder `None`, wenn es einzeln zu lesen ist.
+    /// Viele Spalten teilen sich so eine einzige Zerlegung der Zeile.
+    #[inline]
+    fn values(&self, src: RowSrc, line: &[u8], cols: &[ColSrc], mut f: impl FnMut(usize, Option<&[u8]>)) {
+        if cols.len() < 8 || !self.rules.is_empty() || (!self.edits.is_empty() && self.edits.contains_key(&src)) {
+            return (0..cols.len()).for_each(|j| f(j, None));
+        }
+        let offs = split_offsets(line, self.fmt.delim);
+        for (j, c) in cols.iter().enumerate() {
+            match *c {
+                ColSrc::Orig(i) => {
+                    let i = i as usize;
+                    f(j, Some(if i + 1 < offs.len() { &line[offs[i] as usize..offs[i + 1] as usize - 1] } else { b"" }));
+                }
+                ColSrc::Virt(_) => f(j, None),
+            }
+        }
+    }
+
+    /// Verrechnet alle Werte der Spalten in einem Durchlauf, ohne sie im Speicher zu halten.
+    /// `T` sammelt eine Spalte über einen Block; die Blöcke werden in ihrer Reihenfolge verbunden.
+    pub fn fold<T: Default + Clone + Send>(
+        &self,
+        cols: &[usize],
+        p: &Progress,
+        add: impl Fn(&mut T, f64) + Sync,
+        join: impl Fn(&mut T, T),
+    ) -> Option<Vec<T>> {
+        let n = self.n_data_rows();
+        let kinds: Vec<Kind> = cols.iter().map(|&c| self.kind(c)).collect();
+        let srcs: Vec<ColSrc> = cols.iter().map(|&c| self.col_src(c)).collect();
+        let pats: Vec<Option<&Pattern>> = srcs.iter().map(|c| self.types.get(c)?.pattern.as_deref()).collect();
+        p.total.fetch_max(p.done.load(Relaxed) + n, Relaxed);
+        let block = (1u64 << 22).div_ceil(cols.len().max(1) as u64).clamp(1024, 65536);
+        let blocks: Vec<u64> = (0..n.div_ceil(block)).collect();
+        let mut out = vec![T::default(); cols.len()];
+        for some in blocks.chunks(rayon::current_num_threads() * 4) {
+            let parts: Vec<Vec<T>> = some
+                .par_iter()
+                .map(|b| {
+                    let mut acc = vec![T::default(); cols.len()];
+                    if p.cancelled() {
+                        return acc;
+                    }
+                    let rows = b * block..((b + 1) * block).min(n);
+                    self.for_rows(self.fmt.data_start + rows.start..self.fmt.data_start + rows.end, |row, src, line| {
+                        self.values(src, line, &srcs, |j, plain| {
+                            let v = match plain {
+                                Some(raw) => self.read_value(raw, kinds[j], pats[j]),
+                                None => self.value(row, src, line, srcs[j], kinds[j], pats[j]),
+                            };
+                            add(&mut acc[j], v);
+                        });
+                    });
+                    p.add(rows.end - rows.start);
+                    acc
+                })
+                .collect();
+            if p.cancelled() {
+                return None;
+            }
+            parts.into_iter().for_each(|part| out.iter_mut().zip(part).for_each(|(a, b)| join(a, b)));
+        }
+        Some(out)
     }
 
     /// Läuft über logische Zeilen; eingefügte Zeilen haben keine Originalbytes.
