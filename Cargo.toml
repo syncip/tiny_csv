@@ -8,19 +8,29 @@ edition = "2024"
 
 [dependencies]
 bytemuck = "1.25.2"
+bytes = "1.12.2"
+calamine = "0.40"
 eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts", "persistence"] }
 egui_plot = "0.39.0"
 fast-float2 = "0.2.4"
+flate2 = "1.1.11"
+hdf5-reader = "0.13.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+itoa = "1.0.19"
 memchr = "2.8.4"
 memmap2 = "0.9.12"
 parking_lot = "0.13.0"
+parquet = { version = "60.2", default-features = false, features = ["snap", "brotli", "flate2-rust_backend", "lz4", "zstd"] }
 rayon = "1.12.0"
 rfd = "0.18.0"
 rustfft = "6.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 sysinfo = "0.40.5"
+tempfile = "3.27.0"
 velopack = { version = "1.2.161", default-features = false }
+zip = { version = "8", default-features = false, features = ["deflate"] }
+zmij = "1.0.23"
+zstd = "0.14.5"
 
 [build-dependencies]
 winresource = "0.1.34"
@@ -28,7 +38,6 @@ winresource = "0.1.34"
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png", "ico"] }
 serde_json = "1.0.157"
-tempfile = "3.27.0"
 
 [profile.release]
 lto = "thin"

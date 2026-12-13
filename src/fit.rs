@@ -1,5 +1,6 @@
 //! Best-Fit: legt eine Kurve so auf eine andere, dass die Abweichung am kleinsten wird.
 
+use crate::core::job::Progress;
 use crate::dsp::align_x;
 
 /// Was angepasst werden darf
@@ -219,7 +220,6 @@ pub fn fit(a: (&[f64], &[f64]), b: (&[f64], &[f64]), start: [f64; 2], window: Op
     if ax.len() < 3 || bx.len() < 3 {
         return Err("Beide Kurven brauchen mindestens drei Werte.".into());
     }
-    let rising = |x: &[f64]| x.windows(2).all(|w| w[0] <= w[1]) && x[0] < x[x.len() - 1];
     if !rising(&ax) || (o.x && !rising(&bx)) {
         return Err("Best-Fit braucht steigende X-Werte.".into());
     }
@@ -280,6 +280,117 @@ pub fn fit(a: (&[f64], &[f64]), b: (&[f64], &[f64]), start: [f64; 2], window: Op
         n: c.x.len(),
         weak: false,
     })
+}
+
+fn rising(x: &[f64]) -> bool {
+    x.windows(2).all(|w| w[0] <= w[1]) && x.first() < x.last()
+}
+
+/// Mittlerer Verlauf aller Kurven, mit `median` unempfindlich gegen einzelne abweichende.
+fn middle(curves: &[(Vec<f64>, Vec<f64>)], window: (f64, f64), median: bool) -> (Vec<f64>, Vec<f64>) {
+    let ends = curves.iter().map(|c| (c.0[0], c.0[c.0.len() - 1]));
+    let (lo, hi) = ends.fold((f64::INFINITY, f64::NEG_INFINITY), |m, e| (m.0.min(e.0), m.1.max(e.1)));
+    let (lo, hi) = (lo.max(window.0), hi.min(window.1));
+    let n = curves.iter().map(|c| c.0.len()).max().unwrap_or(0).clamp(2, 50_000);
+    let mut vals = vec![];
+    let at = |x: f64, vals: &mut Vec<f64>| {
+        vals.clear();
+        for (cx, cy) in curves.iter().filter(|c| c.0[0] <= x && x <= c.0[c.0.len() - 1]) {
+            let k = cx.partition_point(|v| *v < x).clamp(1, cx.len() - 1);
+            let (p, q) = (cx[k - 1], cx[k]);
+            let t = if q > p { (x - p) / (q - p) } else { 0.0 };
+            vals.push(cy[k - 1] + (cy[k] - cy[k - 1]) * t);
+        }
+        // Wo weniger als die Hälfte der Kurven liegt, sagt ihr Mittel nichts über alle.
+        if vals.len() * 2 < curves.len().max(3) {
+            return None;
+        }
+        if !median || vals.len() < 3 {
+            return Some(vals.iter().sum::<f64>() / vals.len() as f64);
+        }
+        vals.sort_by(f64::total_cmp);
+        let m = vals.len() / 2;
+        Some(if vals.len() % 2 == 1 { vals[m] } else { (vals[m - 1] + vals[m]) / 2.0 })
+    };
+    (0..n).map(|i| lo + (hi - lo) * i as f64 / (n - 1) as f64).filter_map(|x| Some((x, at(x, &mut vals)?))).unzip()
+}
+
+/// Legt beliebig viele Kurven aufeinander, ohne dass eine als Bezug liegen bleibt: Alle rücken an ihren
+/// gemeinsamen Verlauf. Im Mittel bleiben Lage, Höhe, Faktor und Neigung unverändert.
+pub fn together(
+    curves: &[(&[f64], &[f64])],
+    start: &[[f64; 2]],
+    window: Option<(f64, f64)>,
+    o: &Options,
+    p: &Progress,
+) -> Vec<Result<Fit, String>> {
+    const ROUNDS: usize = 4;
+    type Item<'a> = ((&'a [f64], &'a [f64]), [f64; 2], Result<Fit, String>);
+    let win = window.unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+    let still = Options { x: false, y: false, scale: false, tilt: false, robust: false, wide: false };
+    let here = |s: [f64; 2]| Fit { dx: s[0], dy: s[1], factor: 1.0, tilt: 0.0, before: None, after: 0.0, r: 0.0, n: 0, weak: false };
+    let bent = |c: (&[f64], &[f64]), f: &Fit| -> Vec<f64> {
+        let x0 = origin(c.0);
+        c.0.iter().zip(c.1).map(|(x, y)| f.factor * y + if f.tilt == 0.0 { 0.0 } else { f.tilt * (x - x0) }).collect()
+    };
+    let placed = |c: (&[f64], &[f64]), f: &Fit| -> (Vec<f64>, Vec<f64>) {
+        let y = bent(c, f);
+        c.0.iter().zip(&y).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (x + f.dx, y + f.dy)).unzip()
+    };
+    let mut list: Vec<Item<'_>> = curves.iter().zip(start).map(|(c, s)| (*c, *s, Ok(here(*s)))).collect();
+    p.total.store((list.len() * (ROUNDS + 1)) as u64, std::sync::atomic::Ordering::Relaxed);
+    // Zuerst grob auf die erste Kurve, danach mehrfach an den gemeinsamen Verlauf
+    let mut target = list.first().map(|l| placed(l.0, &here(l.1))).unwrap_or_default();
+    for round in 0..=ROUNDS {
+        for (k, (c, _, f)) in list.iter_mut().enumerate() {
+            if p.cancelled() {
+                return vec![];
+            }
+            p.add(1);
+            if round == 0 && k == 0 {
+                continue;
+            }
+            if let Ok(at) = f {
+                // Nach der ersten Runde liegen alle schon fast richtig.
+                let o = Options { wide: o.wide && round == 0, ..*o };
+                *f = fit((&target.0, &target.1), *c, [at.dx, at.dy], Some(win), &o);
+            }
+        }
+        level(&mut list);
+        let all: Vec<_> = list.iter().filter_map(|l| Some(placed(l.0, l.2.as_ref().ok()?))).filter(|c| c.0.len() > 2 && rising(&c.0)).collect();
+        if all.len() < 2 {
+            return list.into_iter().map(|l| l.2.and(Err("Es bleiben keine zwei Kurven, die sich überlappen.".into()))).collect();
+        }
+        target = middle(&all, win, o.robust);
+        if target.0.len() < 3 {
+            return list.into_iter().map(|l| l.2.and(Err("Die Kurven überlappen sich in X zu wenig.".into()))).collect();
+        }
+    }
+    let rest = |c: (&[f64], &[f64]), at: [f64; 2]| fit((&target.0, &target.1), c, at, Some(win), &still);
+    list.into_iter()
+        .map(|(c, s, f)| {
+            let f = f?;
+            let now = rest((c.0, &bent(c, &f)), [f.dx, f.dy])?;
+            Ok(Fit { before: rest(c, s).ok().map(|b| b.after), after: now.after, r: now.r, n: now.n, ..f })
+        })
+        .collect()
+}
+
+/// Nimmt heraus, was allen Kurven gemeinsam ist. Sonst wanderte der ganze Stapel oder schrumpfte auf null.
+fn level(list: &mut [((&[f64], &[f64]), [f64; 2], Result<Fit, String>)]) {
+    let mut on: Vec<(f64, [f64; 2], &mut Fit)> = list.iter_mut().filter_map(|(c, s, f)| Some((origin(c.0), *s, f.as_mut().ok()?))).collect();
+    let n = on.len().max(1) as f64;
+    let tilt = on.iter().map(|l| l.2.tilt).sum::<f64>() / n;
+    let factor = (on.iter().map(|l| l.2.factor.abs().max(1e-300).ln()).sum::<f64>() / n).exp();
+    let pivot = on.iter().map(|l| l.0 + l.2.dx).sum::<f64>() / n;
+    for (x0, _, f) in &mut on {
+        f.dy = (f.dy - tilt * (*x0 + f.dx - pivot)) / factor;
+        f.tilt = (f.tilt - tilt) / factor;
+        f.factor /= factor;
+    }
+    let dx = on.iter().map(|l| l.2.dx - l.1[0]).sum::<f64>() / n;
+    let dy = on.iter().map(|l| l.2.dy - l.1[1]).sum::<f64>() / n;
+    on.iter_mut().for_each(|l| (l.2.dx, l.2.dy) = (l.2.dx - dx, l.2.dy - dy));
 }
 
 #[cfg(test)]
@@ -347,6 +458,43 @@ mod tests {
         let f = fit((&x, &a), (&x, &b), [0.0, 0.0], None, &Options { x: false, scale: true, ..Default::default() }).unwrap();
         assert!(f.weak && f.factor == 1.0);
         near(f.dy, 2.0, 0.15);
+    }
+
+    #[test]
+    fn viele_kurven_aufeinander() {
+        let x: Vec<f64> = (0..1500).map(|i| i as f64 * 0.013).collect();
+        // Verschiebung, Höhe und Faktor je Kurve
+        let form = [(0.0, 0.0, 1.0), (1.5, 3.0, 1.2), (-0.8, -2.0, 0.8), (0.4, 10.0, 1.1), (-1.1, 4.0, 0.95)];
+        let mut s = 3;
+        let y: Vec<Vec<f64>> =
+            form.iter().map(|(d, h, f)| x.iter().map(|x| (shape(x + d) - h) / f + 0.01 * noise(&mut s)).collect()).collect();
+        let curves: Vec<(&[f64], &[f64])> = y.iter().map(|y| (&x[..], &y[..])).collect();
+        for scale in [false, true] {
+            let y: Vec<Vec<f64>> = form.iter().map(|(d, h, f)| x.iter().map(|x| (shape(x + d) - h) / if scale { *f } else { 1.0 }).collect()).collect();
+            let curves: Vec<(&[f64], &[f64])> = y.iter().map(|y| (&x[..], &y[..])).collect();
+            let o = Options { scale, ..Default::default() };
+            let r: Vec<Fit> = together(&curves, &[[0.0; 2]; 5], None, &o, &Progress::default()).into_iter().map(Result::unwrap).collect();
+            for (f, g) in r.iter().zip(&form).skip(1) {
+                near(f.dx - r[0].dx, g.0, 0.01);
+                assert!(f.after < 0.05 && f.r > 0.999 && f.before.unwrap() > f.after, "{f:?}");
+                if scale {
+                    near(f.factor / r[0].factor, g.2, 0.01);
+                } else {
+                    near(f.dy - r[0].dy, g.1, 0.02);
+                }
+            }
+            // Der Stapel als Ganzes bleibt, wo er war.
+            near(r.iter().map(|f| f.dx).sum::<f64>(), 0.0, 1e-9);
+            near(r.iter().map(|f| f.dy).sum::<f64>(), 0.0, 1e-9);
+            near(r.iter().map(|f| f.factor).product::<f64>(), 1.0, 1e-9);
+        }
+        // Eine Kurve ganz woanders scheitert allein.
+        let far: Vec<f64> = x.iter().map(|x| x + 1e6).collect();
+        let mut more = curves.clone();
+        more.push((&far, &y[0]));
+        let r = together(&more, &[[0.0; 2]; 6], None, &Options { x: false, ..Default::default() }, &Progress::default());
+        assert!(r[5].is_err() && r[..5].iter().all(Result::is_ok), "{r:?}");
+        assert!(together(&curves[..1], &[[0.0; 2]], None, &Options::default(), &Progress::default())[0].is_err());
     }
 
     #[test]

@@ -1,0 +1,18 @@
+rng(1);
+t = (0:99)'/1000; Kraft = single(sin(t*50)*12.5); Zaehler = int16(1:100); Z = randn(100,6); ok = Kraft>0;
+klein = magic(4); name = 'Prüfstand 3'; liste = {1,'abc',[1 2 3]};
+s.zeit = t; s.kanal.werte = int32((1:100)'*7); s.kanal.einheit = 'N';
+m(1).a = 1; m(2).a = [2 3];
+k = complex([1 2 3],[4 5 6]); wuerfel = reshape(1:24,[2 3 4]); sp = sparse([1 3],[2 1],[5 7],3,3); leer = [];
+gross = uint64(18446744073709551615); T = table(t,Kraft); txt = ["a" "b"];
+v = {'t','Kraft','Zaehler','Z','ok','klein','name','liste','s','m','k','wuerfel','sp','leer','gross','T','txt'};
+save('v7.mat',v{:}); save('v6.mat',v{:},'-v6'); save('v73.mat',v{:},'-v7.3'); 
+x = Z(:,1:2); save('v4.mat','x','klein','-v4');
+Zeit = datetime(2026,3,1,12,0,0)+seconds(t); Zeit.TimeZone='UTC'; Text = repmat("a;b",100,1); Text(3)=missing;
+Ganz = int32(1:100)'; Luecke = t; Luecke(5)=NaN; Tag = dateshift(Zeit,'start','day')+caldays((0:99)');
+P = table(Zeit,t,Kraft,Ganz,ok,Text,Luecke);
+parquetwrite('snappy.parquet',P); parquetwrite('gzip.parquet',P,'VariableCompression','gzip'); parquetwrite('brotli.parquet',P,'VariableCompression','brotli');
+P.Zeit.TimeZone=''; writetable(P,'mappe.xlsx','Sheet','Messung'); writetable(table(klein),'mappe.xlsx','Sheet','Klein');
+h5create('frei.h5','/gruppe/werte',[5 1000],'ChunkSize',[5 100],'Deflate',5,'Shuffle',true); h5write('frei.h5','/gruppe/werte',reshape(1:5000,5,1000));
+writematrix(Z,'erwartet_Z.csv','Delimiter',';');
+G = single(randn(200000,200)); save('gross73.mat','G','-v7.3'); save('gross7.mat','G','-v7'); parquetwrite('gross.parquet',array2table(G));

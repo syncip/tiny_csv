@@ -9,17 +9,70 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::sync::atomic::Ordering::Relaxed;
 
+/// Auswahl von Messwerten: alle in einem X-Bereich, auf Wunsch auch in Y begrenzt.
+/// Sind Anfang und Ende in X gleich, ist der nächstgelegene einzelne Messwert gemeint.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Area {
+    pub x: [f64; 2],
+    pub y: Option<[f64; 2]>,
+}
+
+impl Area {
+    pub fn point(x: f64, y: f64) -> Self {
+        Self { x: [x, x], y: Some([y, y]) }
+    }
+
+    /// Rahmen zwischen zwei gegenüberliegenden Ecken
+    pub fn frame(a: [f64; 2], b: [f64; 2]) -> Self {
+        Self { x: [a[0].min(b[0]), a[0].max(b[0])], y: Some([a[1].min(b[1]), a[1].max(b[1])]) }
+    }
+
+    pub fn is_point(&self) -> bool {
+        self.x[0] == self.x[1]
+    }
+
+    pub fn span(&self) -> [f64; 2] {
+        [self.x[0].min(self.x[1]), self.x[0].max(self.x[1])]
+    }
+}
+
+/// Anzahl und Mittelwert der ausgewählten Messwerte. Mehrfach gewählte zählen einmal.
+pub fn picked(x: &[f64], y: &[f64], areas: &[Area]) -> Option<(usize, f64)> {
+    let ok = |i: &usize| x[*i].is_finite() && y[*i].is_finite();
+    let len = x.len().min(y.len());
+    let (points, frames): (Vec<&Area>, Vec<&Area>) = areas.iter().partition(|a| a.is_point());
+    let mut single = vec![];
+    if !points.is_empty() {
+        let (lo, hi) = (0..len).filter(ok).fold((f64::INFINITY, f64::NEG_INFINITY), |s, i| (s.0.min(x[i]), s.1.max(x[i])));
+        for a in points.iter().filter(|a| a.x[0] >= lo && a.x[0] <= hi) {
+            let far = |i: usize| ((x[i] - a.x[0]).abs(), a.y.map_or(0.0, |[p, q]| (y[i] - (p + q) / 2.0).abs()));
+            let near = (0..len).filter(ok).map(|i| (far(i), i)).min_by(|(a, _), (b, _)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            single.extend(near.map(|m| m.1));
+        }
+    }
+    let inside = |i: usize| {
+        frames.iter().any(|a| {
+            let [lo, hi] = a.span();
+            x[i] >= lo && x[i] <= hi && a.y.is_none_or(|[p, q]| y[i] >= p && y[i] <= q)
+        })
+    };
+    // Laufender Mittelwert, damit große Nullpunkte keine Stellen kosten
+    let mean = |(n, m): (usize, f64), i: usize| (n + 1, m + (y[i] - m) / (n + 1) as f64);
+    let (n, m) = (0..len).filter(ok).filter(|&i| inside(i) || single.contains(&i)).fold((0, 0.0), mean);
+    (n > 0).then_some((n, m))
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ZeroRef {
     /// Mittelwert der ersten n Werte
     FirstN(usize),
-    /// Mittelwert im X-Bereich
-    Range(f64, f64),
+    /// Mittelwert der ausgewählten Bereiche und Punkte; ohne Auswahl bleibt alles, wie es ist
+    Areas(Vec<Area>),
     Mean,
     Min,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Step {
     Zero(ZeroRef),
     MovingAvg(usize),
@@ -147,7 +200,7 @@ pub fn apply_in(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64, p: &Prog
         if p.cancelled() {
             return Err("Abgebrochen".into());
         }
-        match *s {
+        match s.clone() {
             Step::Zero(r) => {
                 let pick = |sel: &dyn Fn(usize) -> bool| {
                     let (s, n) = y.iter().enumerate().filter(|(i, _)| !gaps[*i] && sel(*i)).fold((0.0, 0usize), |(s, n), (_, v)| (s + v, n + 1));
@@ -158,7 +211,12 @@ pub fn apply_in(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64, p: &Prog
                         let first = gaps.iter().position(|g| !g).unwrap_or(0);
                         pick(&|i| i < first + n.max(1))?
                     }
-                    ZeroRef::Range(a, b) => pick(&|i| x[i] >= a.min(b) && x[i] <= a.max(b))?,
+                    ZeroRef::Areas(list) if list.is_empty() => 0.0,
+                    ZeroRef::Areas(list) => {
+                        // Überbrückte Lücken sind keine Messwerte.
+                        let real: Vec<f64> = y.iter().zip(&gaps).map(|(v, g)| if *g { f64::NAN } else { *v }).collect();
+                        picked(x, &real, &list).ok_or("Nullabgleich: In den gewählten Bereichen liegen keine Messwerte")?.1
+                    }
                     ZeroRef::Mean => pick(&|_| true)?,
                     ZeroRef::Min => y.iter().copied().fold(f64::INFINITY, f64::min),
                 };
@@ -615,11 +673,11 @@ mod tests {
     fn rms(y: &[f64]) -> f64 {
         (y.iter().map(|v| v * v).sum::<f64>() / y.len() as f64).sqrt()
     }
-    fn gain(f: f64, step: Step) -> f64 {
+    fn gain(f: f64, step: &Step) -> f64 {
         let x = xs(20_000, 1000.0);
         let mut y = sine(&x, f);
         let r0 = rms(&y[5000..15000]);
-        apply(&x, &mut y, &[step], sample_rate(&x).unwrap()).unwrap();
+        apply(&x, &mut y, &[step.clone()], sample_rate(&x).unwrap()).unwrap();
         rms(&y[5000..15000]) / r0
     }
 
@@ -628,10 +686,10 @@ mod tests {
         for order in 1..=8 {
             let lp = Step::Lowpass { hz: 50.0, order };
             let hp = Step::Highpass { hz: 50.0, order };
-            assert!((gain(50.0, lp) - 0.5f64.sqrt()).abs() < 0.01, "TP {order}: {}", gain(50.0, lp));
-            assert!((gain(50.0, hp) - 0.5f64.sqrt()).abs() < 0.01, "HP {order}: {}", gain(50.0, hp));
-            assert!(gain(1.0, lp) > 0.99 && gain(1.0, hp) < 0.01);
-            assert!(gain(450.0, hp) > 0.99 && gain(450.0, lp) < 0.01);
+            assert!((gain(50.0, &lp) - 0.5f64.sqrt()).abs() < 0.01, "TP {order}: {}", gain(50.0, &lp));
+            assert!((gain(50.0, &hp) - 0.5f64.sqrt()).abs() < 0.01, "HP {order}: {}", gain(50.0, &hp));
+            assert!(gain(1.0, &lp) > 0.99 && gain(1.0, &hp) < 0.01);
+            assert!(gain(450.0, &hp) > 0.99 && gain(450.0, &lp) < 0.01);
         }
         assert!(butter(600.0, 1000.0, 2, false).is_err());
         assert!(butter(1.0, f64::NAN, 2, false).is_err());
@@ -640,10 +698,10 @@ mod tests {
     #[test]
     fn sperre_spektrum_und_ausreisser() {
         let stop = Step::Bandstop { lo: 40.0, hi: 60.0, order: 4 };
-        assert!(gain(49.0, stop) < 0.01 && gain(5.0, stop) > 0.99 && gain(300.0, stop) > 0.99, "{}", gain(49.0, stop));
+        assert!(gain(49.0, &stop) < 0.01 && gain(5.0, &stop) > 0.99 && gain(300.0, &stop) > 0.99, "{}", gain(49.0, &stop));
         for order in 1..=8 {
             let s = Step::Bandstop { lo: 40.0, hi: 60.0, order };
-            assert!((gain(40.0, s) - 0.5f64.sqrt()).abs() < 0.01 && (gain(60.0, s) - 0.5f64.sqrt()).abs() < 0.01, "{order}");
+            assert!((gain(40.0, &s) - 0.5f64.sqrt()).abs() < 0.01 && (gain(60.0, &s) - 0.5f64.sqrt()).abs() < 0.01, "{order}");
         }
         let x = xs(10_000, 1000.0);
         let y: Vec<f64> = sine(&x, 50.0).iter().zip(sine(&x, 120.0)).map(|(a, b)| 3.0 * a + b + 7.0).collect();
@@ -697,15 +755,37 @@ mod tests {
     }
 
     #[test]
+    fn nullabgleich_aus_rahmen_und_punkten() {
+        let x = xs(8, 1.0);
+        let y = [1.0, 2.0, 90.0, f64::NAN, 3.0, 10.0, 20.0, 30.0];
+        let frame = Area::frame([4.5, 50.0], [-1.0, 0.0]);
+        // Der Ausreißer liegt über dem Rahmen, die Lücke zählt nicht.
+        assert_eq!(picked(&x, &y, &[frame]), Some((3, 2.0)));
+        // Ein Punkt trifft den nächsten Messwert; doppelt Gewähltes zählt einmal.
+        assert_eq!(picked(&x, &y, &[Area { x: [5.2, 5.2], y: None }]), Some((1, 10.0)));
+        assert_eq!(picked(&x, &y, &[frame, frame, Area::point(4.0, 3.0), Area::point(5.0, 10.0)]), Some((4, 4.0)));
+        assert_eq!(picked(&x, &y, &[Area::point(99.0, 1.0)]), None);
+        // Bei gleichem X entscheidet die Höhe, z. B. auf Hin- und Rückweg.
+        assert_eq!(picked(&[1.0, 2.0, 1.0], &[5.0, 6.0, 9.0], &[Area::point(1.0, 8.5)]), Some((1, 9.0)));
+        let mut z = y.to_vec();
+        apply(&x, &mut z, &[Step::Zero(ZeroRef::Areas(vec![frame]))], 1.0).unwrap();
+        assert_eq!((z[0], z[7]), (-1.0, 28.0));
+        let mut same = y[4..].to_vec();
+        apply(&x[4..], &mut same, &[Step::Zero(ZeroRef::Areas(vec![]))], 1.0).unwrap();
+        assert_eq!(same, y[4..]);
+    }
+
+    #[test]
     fn nullabgleich_und_luecken() {
+        let areas = |a| Step::Zero(ZeroRef::Areas(a));
         let x = xs(6, 1.0);
         let mut y = vec![5.0, 7.0, f64::NAN, 11.0, 13.0, 15.0];
         apply(&x, &mut y, &[Step::Zero(ZeroRef::FirstN(2))], 1.0).unwrap();
         assert_eq!((y[0], y[1], y[3]), (-1.0, 1.0, 5.0));
         assert!(y[2].is_nan());
-        apply(&x, &mut y, &[Step::Zero(ZeroRef::Range(4.0, 5.0))], 1.0).unwrap();
+        apply(&x, &mut y, &[areas(vec![Area { x: [5.0, 4.0], y: None }])], 1.0).unwrap();
         assert_eq!(y[4] + y[5], 0.0);
-        assert!(apply(&x, &mut y, &[Step::Zero(ZeroRef::Range(50.0, 60.0))], 1.0).is_err());
+        assert!(apply(&x, &mut y, &[areas(vec![Area { x: [50.0, 60.0], y: None }])], 1.0).is_err());
         apply(&x, &mut y, &[Step::Detrend], 1.0).unwrap();
         assert!(y.iter().filter(|v| v.is_finite()).all(|v| v.abs() < 1e-9));
         let mut all_nan = vec![f64::NAN; 6];

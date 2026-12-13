@@ -165,10 +165,10 @@ impl Chart {
             }
         };
         let me = &self.series[i];
-        let others: Vec<&Series> = group.iter().filter(|k| **k != i).map(|&k| &self.series[k]).collect();
+        let others: Vec<&Series> = group.iter().filter(|k| **k != i).map(|&k| &self.series[k]).filter(|s| !self.tied(me, s)).collect();
 
         if let Some(p) = pin.filter(|_| o.points && self.dotted()) {
-            let a = [p[0] + me.dx, p[1] + me.dy];
+            let a = [me.map[0].to(p[0]), me.map[1].to(p[1])];
             let dots = || others.iter().filter_map(|s| s.geo.as_ref()).flat_map(|g| g.1.iter().flatten().copied());
             if let Some(((d, gap), b)) = dots().filter_map(|b| Some((far(a, b)?, b))).min_by(|p, q| p.0.0.total_cmp(&q.0.0)) {
                 // In einer dichten Punktwolke liegt immer etwas in der Nähe. Dort gehen Enden und Formen vor.
@@ -221,7 +221,7 @@ impl Chart {
                     let b = screen(t, *q);
                     let d = (b - p).length();
                     if d < dot.0 {
-                        dot = (d, [q[0] - s.dx, q[1] - s.dy]);
+                        dot = (d, [s.map[0].from(q[0]), s.map[1].from(q[1])]);
                     }
                     if let Some(a) = last.filter(|_| lines) {
                         let ab = b - a;
@@ -244,7 +244,7 @@ impl Series {
         let Some(c) = &self.curve else { return vec![] };
         let ok = |i: &usize| c.x[*i].is_finite() && c.y[*i].is_finite();
         let n = c.x.len().min(c.y.len());
-        [(0..n).find(ok), (0..n).rev().find(ok)].into_iter().flatten().map(|i| [c.x[i] + self.dx, c.y[i] + self.dy]).collect()
+        [(0..n).find(ok), (0..n).rev().find(ok)].into_iter().flatten().map(|i| [self.map[0].to(c.x[i]), self.map[1].to(c.y[i])]).collect()
     }
 
     /// Verlauf als Linienzug, auch wenn Punkte oder Balken gezeichnet sind.
@@ -255,6 +255,6 @@ impl Series {
         // Eine Punktwolke ohne Reihenfolge hat keinen Verlauf.
         let c = self.curve.as_ref().filter(|c| c.sorted)?;
         let (lo, hi) = (t.bounds().min(), t.bounds().max());
-        Some(Arc::new(thin(c, [lo[0], hi[0], lo[1], hi[1]], self.dx, self.dy, t.frame().size(), Form::Line)))
+        Some(Arc::new(thin(c, [lo[0], hi[0], lo[1], hi[1]], self.map, t.frame().size(), Form::Line)))
     }
 }

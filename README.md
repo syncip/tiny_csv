@@ -1,6 +1,7 @@
 # tiny_csv
 
-A fast Windows tool for measurement data in CSV files: view, edit, calculate, plot.
+A fast Windows tool for measurement data: view, edit, calculate, plot. Made for CSV, and it also opens Excel, Parquet, MATLAB,
+HDF5, compressed and binary files.
 From 10 columns × 30,000 rows up to line scanner data with 2050 columns × 1,000,000 rows (14 GB).
 
 **[Download](https://github.com/syncip/tiny_csv/releases/latest)**
@@ -37,6 +38,20 @@ custom delimiter, or build your own date and time format from parts (`JJJJ_MM_TT
 with the result shown next to a value from the file. The settings can be applied to any of the open files and remembered
 for future files. Units can be assigned to whole column ranges such as `E:Z`.
 
+**Other file types.** The type is recognised from the content, not from the extension.
+
+| Type | Notes |
+|---|---|
+| `.csv.gz`, `.csv.zst`, `.zip` | If an archive holds several files, you choose which to open |
+| `.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods` | Each sheet opens in its own tab |
+| `.parquet` | All common compressions. List columns are skipped and named in a message |
+| `.mat` | All versions including 7.3. Structs are split into their fields, and variables of equal length share one table. MATLAB objects such as `table`, `string` and `datetime` are not readable; convert them to a struct or numbers first |
+| `.h5`, `.hdf5` | Numeric and text datasets |
+| Binary | You describe the layout: header, byte order, and fields with type, count, unit, factor and offset. Raw bytes are coloured by field and a preview updates as you type. Layouts can be saved as templates and remembered per file extension |
+
+These files are translated into a table when opened, so every view and calculation works with them. The original is never
+changed; saving creates a CSV file. Tables above 256 MB are kept in a temporary file that deletes itself.
+
 **Invalid values.** Empty fields and text count as missing. Under "Einlesen" you can also declare substitute values such as
 `-999` (or let the program look for them) and a valid range per column range, and either leave a gap or use a fixed value.
 The rule applies to charts, heatmap, 3D, statistics, filters and formulas alike, and the file itself stays untouched.
@@ -58,17 +73,22 @@ by dragging a rectangle or with the buttons, and pan with the middle mouse butto
 **Several files at once.** Tick which of the open files belong together, or take all with the same header in one click.
 Column selection, X axis and preprocessing then apply to all ticked files. Columns are matched by name.
 
+**Several axes.** Under "Achsen" each unit or each curve can have its own Y axis, and each file its own X axis. Moving a curve then moves
+only its axis, so axis labels and readouts keep showing the measured values. Drag an axis to shift it, use the mouse wheel on it to stretch it.
+
 **Free choice of axes.** In every chart an axis can be the row number, any column, or two columns for date and time
 that are combined into one timestamp.
 
 **Aligning curves.** Drag curves in X and Y with the mouse. They snap at the measuring point you grab, at the first and last point,
-and at similar peaks, valleys and corners; what counts and from what distance is set under "Einrasten". "Best-Fit" lays one or all
-curves onto a reference: shift in X and Y, optional scaling and drift removal, robust against outliers, for the whole curve or
+and at similar peaks, valleys and corners; what counts and from what distance is set under "Einrasten". "Best-Fit" lays any number of
+curves onto a reference curve, or all of them onto their common course so that none is favoured: shift in X and Y, optional scaling and drift removal, robust against outliers, for the whole curve or
 just the visible part. The preview is live and shows the remaining deviation. Offsets can also be typed in.
+Every move can be undone and redone (Ctrl+Z, Ctrl+Y), and one button puts everything back in place.
 
 **Preprocessing.** Zero offset, moving average, median, exponential smoothing, Savitzky-Golay, outlier removal, low-pass,
 high-pass, band-pass and band-stop without phase shift, RMS, scaling, normalising, detrending, derivative, integral.
 The original values stay unchanged; the result can be added as a new column.
+For the zero offset, drag frames around the values that should average zero, or click single points in the chart.
 
 **Heatmap and 3D.** For line scanners with one row per profile, including extra columns such as
 `Datum;Uhrzeit;Counter;Y;P0;…;P2048`: Z columns and Y are detected and uneven feed is corrected.

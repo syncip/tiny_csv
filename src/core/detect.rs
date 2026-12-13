@@ -204,6 +204,11 @@ pub struct Detected {
 
 /// `head` beginnt am Dateianfang (ohne BOM), `middle` ist ein Ausschnitt aus der Mitte.
 pub fn detect(head: &[u8], middle: &[u8], complete: bool) -> Detected {
+    detect_as(head, middle, complete, None)
+}
+
+/// Wie `detect`, mit bekanntem Trennzeichen und Dezimaltrenner
+pub fn detect_as(head: &[u8], middle: &[u8], complete: bool, known: Option<(u8, u8)>) -> Detected {
     let mut top = lines(head, 2000);
     if !complete && top.len() > 1 && top.len() < 2000 {
         top.pop(); // letzte Zeile ist womöglich abgeschnitten
@@ -249,7 +254,7 @@ pub fn detect(head: &[u8], middle: &[u8], complete: bool) -> Detected {
             best = (score, d);
         }
     }
-    let delim = best.1;
+    let delim = known.map_or(best.1, |k| k.0);
 
     let (mut comma, mut dot) = (0, 0);
     for l in body.iter().chain(top.iter().rev().take(50)) {
@@ -263,7 +268,7 @@ pub fn detect(head: &[u8], middle: &[u8], complete: bool) -> Detected {
             }
         }
     }
-    let decimal = if comma > dot { b',' } else { b'.' };
+    let decimal = known.map_or(if comma > dot { b',' } else { b'.' }, |k| k.1);
 
     let (cols, _) = mode(body.iter().map(|l| fields(l, delim).len()));
     let (header_row, unit_row, data_start) = find_rows(&top, &body, delim, decimal, cols).unwrap_or_else(|| {

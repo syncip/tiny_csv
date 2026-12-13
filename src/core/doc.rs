@@ -3,6 +3,7 @@
 use super::calc::{self, Calc, Names, Outcome, Results, Target, Tok};
 use super::detect::{self, Enc, Format};
 use super::job::{Job, Progress};
+use super::source::Origin;
 use super::view::{ColSrc, ColType, Data, Edit, Edits, Invalid, InvalidMap, Piece, RowMap, RowSrc, Rule, View, VirtCol, quotes_balanced};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -37,6 +38,10 @@ pub struct Document {
     pub path: PathBuf,
     pub name: String,
     pub size: u64,
+    /// Aus einem anderen Dateityp übersetzt; die Datei unter `path` ist dann kein Text.
+    pub origin: Option<Origin>,
+    /// Was beim Übersetzen nicht mitkam
+    pub notes: Vec<String>,
     pub view: View,
     /// Ursprünglich erkannte Einleseeinstellungen
     pub detected: Format,
@@ -72,6 +77,22 @@ fn decode_utf16(b: &[u8], le: bool) -> Vec<u8> {
         .into_bytes()
 }
 
+/// Wandelt UTF-16 mit Kennung um, alles andere bleibt.
+pub(super) fn to_utf8(v: Vec<u8>) -> Vec<u8> {
+    match v.get(..2) {
+        Some([0xFF, 0xFE]) => decode_utf16(&v[2..], true),
+        Some([0xFE, 0xFF]) => decode_utf16(&v[2..], false),
+        _ => v,
+    }
+}
+
+/// Was über die Tabelle schon bekannt ist
+pub enum Shape {
+    /// Trennzeichen und Dezimaltrenner, falls bekannt
+    Detect(Option<(u8, u8)>),
+    Known(detect::Detected),
+}
+
 fn load(path: &Path, limit: u64) -> io::Result<(Data, u64)> {
     let mut f = File::open(path)?;
     let size = f.metadata()?.len();
@@ -82,12 +103,7 @@ fn load(path: &Path, limit: u64) -> io::Result<(Data, u64)> {
     }
     let mut v = Vec::with_capacity(size as usize + 1);
     f.read_to_end(&mut v)?;
-    match v.get(..2) {
-        Some([0xFF, 0xFE]) => v = decode_utf16(&v[2..], true),
-        Some([0xFE, 0xFF]) => v = decode_utf16(&v[2..], false),
-        _ => {}
-    }
-    Ok((Data::Owned(v), size))
+    Ok((Data::Owned(to_utf8(v)), size))
 }
 
 /// So viele Zellen erhalten beim Ausfüllen je eine eigene Formel.
@@ -100,29 +116,22 @@ impl Document {
 
     pub fn open_with(path: &Path, limit: u64) -> io::Result<Self> {
         let (data, size) = load(path, limit)?;
-        let bom = if data.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
-        let body = &data[bom..];
-        let head = &body[..body.len().min(4 << 20)];
-        let mid = body.len() / 2;
-        let middle = if body.len() > 8 << 20 { &body[mid..(mid + (2 << 20)).min(body.len())] } else { &[][..] };
-        let mut det = detect::detect(head, middle, head.len() == body.len());
-        det.format.bom = bom > 0;
-        let m = middle.iter().position(|&b| b == b'\n').map_or(&[][..], |p| &middle[p..]);
-        let ansi = bom == 0 && [head, m].iter().any(|s| detect::detect_encoding(s) == Enc::Cp1252);
-        det.format.enc = if ansi { Enc::Cp1252 } else { Enc::Utf8 };
-        if det.format.quoted_newlines {
-            det.format.quoted_newlines = if size <= LOAD_LIMIT {
-                quotes_balanced(&data)
-            } else {
-                head.split(|&b| b == b'\n').any(|l| l.iter().filter(|&&b| b == b'"').count() % 2 == 1)
-            };
-        }
+        Ok(Self::from_data(path, data, size, Shape::Detect(None)))
+    }
+
+    pub(super) fn from_data(path: &Path, data: Data, size: u64, shape: Shape) -> Self {
+        let det = match shape {
+            Shape::Known(d) => d,
+            Shape::Detect(known) => Self::examine(&data, size, known),
+        };
         let revision = next_revision();
         let mut doc = Self {
             id: NEXT_ID.fetch_add(1, Relaxed),
             path: path.to_owned(),
             name: path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
             size,
+            origin: None,
+            notes: vec![],
             detected: det.format.clone(),
             view: View::new(Arc::new(data), det.format, det.columns),
             revision,
@@ -136,7 +145,28 @@ impl Document {
             new_rows: 0,
         };
         doc.start_index();
-        Ok(doc)
+        doc
+    }
+
+    fn examine(data: &Data, size: u64, known: Option<(u8, u8)>) -> detect::Detected {
+        let bom = if data.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+        let body = &data[bom..];
+        let head = &body[..body.len().min(4 << 20)];
+        let mid = body.len() / 2;
+        let middle = if body.len() > 8 << 20 { &body[mid..(mid + (2 << 20)).min(body.len())] } else { &[][..] };
+        let mut det = detect::detect_as(head, middle, head.len() == body.len(), known);
+        det.format.bom = bom > 0;
+        let m = middle.iter().position(|&b| b == b'\n').map_or(&[][..], |p| &middle[p..]);
+        let ansi = bom == 0 && [head, m].iter().any(|s| detect::detect_encoding(s) == Enc::Cp1252);
+        det.format.enc = if ansi { Enc::Cp1252 } else { Enc::Utf8 };
+        if det.format.quoted_newlines {
+            det.format.quoted_newlines = if size <= LOAD_LIMIT {
+                quotes_balanced(data)
+            } else {
+                head.split(|&b| b == b'\n').any(|l| l.iter().filter(|&&b| b == b'"').count() % 2 == 1)
+            };
+        }
+        det
     }
 
     fn start_index(&mut self) {

@@ -58,7 +58,7 @@ pub fn parse_range(text: &str) -> Option<(Range<usize>, Option<u64>, Option<u64>
         let n = t.bytes().take_while(u8::is_ascii_uppercase).count();
         let col = t[..n].bytes().fold(0, |c, b| c * 26 + (b - b'A') as usize + 1);
         let row = if n == t.len() { None } else { Some(t[n..].trim().parse().ok().filter(|r| *r > 0)?) };
-        (1..=4).contains(&n).then_some((col - 1, row))
+        (1..=4).contains(&n).then(|| (col - 1, row))
     };
     let (a, b) = t.split_once(':').unwrap_or((&t, &t));
     let (a, b) = (one(a)?, one(b)?);

@@ -485,7 +485,7 @@ fn savgol(r: &mut Raster, size: [f64; 2], on: [bool; 2], order: usize) {
         let step = dsp::Step::SavGol { window: window.min(if w % 2 == 0 { w.saturating_sub(1) } else { w }), order };
         vals.par_chunks_mut(w).for_each(|row| {
             let mut y: Vec<f64> = row.iter().map(|v| *v as f64).collect();
-            if y.len() > order + 2 && dsp::apply(&[], &mut y, &[step], f64::NAN).is_ok() {
+            if y.len() > order + 2 && dsp::apply(&[], &mut y, std::slice::from_ref(&step), f64::NAN).is_ok() {
                 row.iter_mut().zip(y).for_each(|(o, v)| *o = v as f32);
             }
         });

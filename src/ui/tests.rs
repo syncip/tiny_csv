@@ -11,11 +11,21 @@ use std::time::Duration;
 struct Bench {
     ctx: egui::Context,
     time: f64,
+    /// Texte des letzten Bilds und wo sie stehen
+    texts: Vec<(String, Rect)>,
+}
+
+fn collect_texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+    match s {
+        egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+        egui::Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, out)),
+        _ => {}
+    }
 }
 
 impl Bench {
     fn new() -> Self {
-        Self { ctx: egui::Context::default(), time: 0.0 }
+        Self { ctx: egui::Context::default(), time: 0.0, texts: vec![] }
     }
 
     fn frame(&mut self, events: Vec<Event>, mods: Modifiers, f: &mut dyn FnMut(&mut Ui)) {
@@ -30,6 +40,13 @@ impl Bench {
         };
         let mut out = self.ctx.run_ui(input, |ui| f(ui));
         out.textures_delta.clear(); // es gibt keine Grafikkarte
+        self.texts.clear();
+        out.shapes.iter().for_each(|s| collect_texts(&s.shape, &mut self.texts));
+    }
+
+    /// Mitte einer Beschriftung; die zuletzt gezeichnete liegt oben.
+    fn text(&self, t: &str) -> Pos2 {
+        self.texts.iter().rev().find(|x| x.0 == t).unwrap_or_else(|| panic!("„{t}“ fehlt")).1.center()
     }
 
     fn click(&mut self, p: Pos2, f: &mut dyn FnMut(&mut Ui)) {
@@ -139,6 +156,112 @@ fn kurve_mit_der_maus_verschieben() {
 }
 
 #[test]
+fn verschieben_rueckgaengig() {
+    let (_t, d) = doc(&kurve());
+    let mut b = Bench::new();
+    let mut c = Chart::default();
+    c.toggle(&[&d], d.id, 1);
+    settle(&mut b, &mut c, &d);
+    assert!(!c.can_undo_move(&d));
+    let at = |c: &Chart| [c.series[0].dx, c.series[0].dy];
+    let mut seen = vec![at(&c)];
+    for _ in 0..2 {
+        b.drag(pos2(500.0, 350.0), pos2(560.0, 300.0), Modifiers::SHIFT, &mut |ui| c.show(ui, &[&d], false));
+        settle(&mut b, &mut c, &d);
+        seen.push(at(&c));
+    }
+    assert!(seen[0] != seen[1] && seen[1] != seen[2]);
+    // Jeder Zug ist genau ein Schritt.
+    for k in [1, 0] {
+        assert!(c.can_undo_move(&d));
+        c.undo_move();
+        settle(&mut b, &mut c, &d);
+        assert_eq!(at(&c), seen[k]);
+    }
+    assert!(!c.can_undo_move(&d) && c.can_redo_move());
+    c.redo_move(&[&d]);
+    settle(&mut b, &mut c, &d);
+    assert_eq!(at(&c), seen[1]);
+}
+
+/// Auf eigenen Achsen wandert nur die Achse, die Werte der Kurven bleiben.
+#[test]
+fn eigene_achsen() {
+    use super::chart::OwnY;
+    let (_t, d) = doc(&(0..1000).fold(String::from("Zeit;Kraft;Weg\n"), |s, i| s + &format!("{};{};{}\n", i, i * 2, 5.0 - i as f64 / 1000.0)));
+    let (_u, e) = doc(&(0..1000).fold(String::from("Zeit;Kraft;Weg\n"), |s, i| s + &format!("{};{};{}\n", 1_000_000 + i, i * 2, i)));
+    let docs = [&d, &e];
+    let mut b = Bench::new();
+    let mut c = Chart::default();
+    c.toggle(&docs, d.id, 1);
+    c.toggle(&docs, d.id, 2);
+    c.toggle(&docs, e.id, 1);
+    c.set_one_plot();
+    c.set_axes(OwnY::Curve, true);
+    settle_all(&mut b, &mut c, &docs);
+    // Alle Kurven füllen die Höhe, und die zweite Datei beginnt an derselben Stelle.
+    let v = c.shown_bounds();
+    assert!(v[0] > -100.0 && v[1] < 1100.0 && v[3] < 2300.0, "{v:?}");
+    let (from, to) = (c.drawn(1), c.drawn(2));
+    assert!((from[2] - 0.0).abs() < 1e-6 && (from[3] - 1998.0).abs() < 1e-6, "{from:?}");
+    assert!(to[0].abs() < 1e-6 && (to[1] - 999.0).abs() < 1e-6, "{to:?}");
+    // Die Kurve „Weg“ fällt von links oben nach rechts unten.
+    b.drag(pos2(330.0, 190.0), pos2(380.0, 130.0), Modifiers::SHIFT, &mut |ui| c.show(ui, &docs, false));
+    settle_all(&mut b, &mut c, &docs);
+    assert!(c.series.iter().all(|s| (s.dx, s.dy) == (0.0, 0.0)));
+    let moved = c.drawn(1);
+    assert!(moved[0] > from[0] + 10.0 && moved[2] > from[2] + 50.0, "{from:?} {moved:?}");
+    c.undo_move();
+    settle_all(&mut b, &mut c, &docs);
+    assert_eq!(c.drawn(1), from);
+    // Ziehen an der Achse selbst: die innerste gehört zur ersten Kurve.
+    let first = c.drawn(0);
+    b.drag(pos2(180.0, 300.0), pos2(180.0, 200.0), Modifiers::NONE, &mut |ui| c.show(ui, &docs, false));
+    settle_all(&mut b, &mut c, &docs);
+    assert!(c.drawn(0)[2] > first[2] + 100.0 && c.drawn(1) == from, "{first:?} {:?}", c.drawn(0));
+}
+
+/// Rahmen und Punkte mit der Maus wählen, danach liegt ihr Mittelwert auf Null.
+#[test]
+fn nullabgleich_im_diagramm_waehlen() {
+    use crate::dsp::{Step, ZeroRef};
+    let (_t, d) = doc(&(0..1000).fold(String::from("Zeit;Kraft\n"), |s, i| s + &format!("{};{}\n", i, 500 + i * 2)));
+    let mut b = Bench::new();
+    let mut c = Chart::default();
+    c.toggle(&[&d], d.id, 1);
+    settle(&mut b, &mut c, &d);
+    c.pick_zero(0);
+    settle(&mut b, &mut c, &d);
+    assert_eq!(c.max_y(0), Some(2498.0), "während der Auswahl bleibt die Kurve, wie sie war");
+    let areas = |c: &Chart| match &c.series[0].steps[..] {
+        [Step::Zero(ZeroRef::Areas(a))] => a.clone(),
+        s => panic!("{s:?}"),
+    };
+    let view = c.shown_bounds();
+    // Oben links liegt keine Kurve, quer durch die Mitte schon.
+    b.drag(pos2(150.0, 40.0), pos2(250.0, 90.0), Modifiers::NONE, &mut |ui| c.show(ui, &[&d], false));
+    assert!(areas(&c).is_empty());
+    b.drag(pos2(400.0, 50.0), pos2(600.0, 620.0), Modifiers::NONE, &mut |ui| c.show(ui, &[&d], false));
+    let a = areas(&c);
+    assert!(a.len() == 1 && a[0].x[0] > 200.0 && a[0].x[1] < 800.0 && a[0].y.is_some(), "{a:?}");
+    assert_eq!(c.shown_bounds(), view, "Ziehen bewegt die Ansicht nicht");
+    let mean = a[0].x[0].ceil() + a[0].x[1].floor() + 500.0;
+    // Esc beendet die Auswahl, danach ist die Kurve abgeglichen.
+    assert!(c.cancel().is_some() && !c.picking());
+    settle(&mut b, &mut c, &d);
+    assert!((c.max_y(0).unwrap() - (2498.0 - mean)).abs() < 1e-6, "{:?} {mean}", c.max_y(0));
+    // Ein Klick wählt einen Punkt, der zweite nimmt ihn zurück.
+    c.set_steps(0, vec![]);
+    c.pick_zero(0);
+    settle(&mut b, &mut c, &d);
+    for n in [1, 0] {
+        b.time += 1.0;
+        b.click(pos2(535.0, 335.0), &mut |ui| c.show(ui, &[&d], false));
+        assert_eq!(areas(&c).len(), n);
+    }
+}
+
+#[test]
 fn diagrammformen_und_vorverarbeitung() {
     use super::chart::Form;
     let (_t, mut d) = doc(&kurve());
@@ -214,6 +337,37 @@ fn heatmap_laedt_details_beim_zoomen() {
     } else {
         panic!("Ausschnitt verfehlt die Spitze: {v:?}");
     }
+}
+
+/// Nach Esc ließ sich „Anwenden“ nicht mehr drücken, weil sich die Einstellungen nicht geändert hatten.
+#[test]
+fn ausreisser_nach_abbruch_wieder_anwenden() {
+    let row = |y: usize| (0..50).map(|x| if (x, y) == (25, 500) { "77".into() } else { format!("{}", x % 5) }).collect::<Vec<String>>();
+    let (_t, d) = doc(&(0..1000).map(|y| row(y).join(";") + "\n").collect::<String>());
+    let mut b = Bench::new();
+    let mut s = Surface::new(&d);
+    s.open_clean();
+    let show = |s: &mut Surface, ui: &mut Ui| {
+        s.heatmap(ui, &d, 1_000_000);
+        s.windows(ui.ctx(), &d);
+    };
+    let wait = |b: &mut Bench, s: &mut Surface| {
+        for _ in 0..60 {
+            b.frame(vec![], Modifiers::NONE, &mut |ui| show(s, ui));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&mut b, &mut s);
+    assert!(s.shown_max().unwrap() > 10.0);
+    // Abbruch im selben Bild, in dem das Rechnen beginnt
+    s.set_clean(Default::default());
+    b.frame(vec![], Modifiers::NONE, &mut |ui| show(&mut s, ui));
+    assert!(s.cancel(false, None).is_some());
+    wait(&mut b, &mut s);
+    assert!(!s.is_complete());
+    b.click(b.text("Anwenden"), &mut |ui| show(&mut s, ui));
+    wait(&mut b, &mut s);
+    assert!(s.is_complete() && s.shown_max().unwrap() < 10.0);
 }
 
 #[test]

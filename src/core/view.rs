@@ -21,13 +21,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 pub enum Data {
     Map(memmap2::Mmap),
     Owned(Vec<u8>),
+    /// Übersetzte Tabelle in einer Datei, die sich beim Schließen löscht. Die Abbildung muss zuerst enden.
+    Temp(memmap2::Mmap, std::fs::File),
 }
 
 impl std::ops::Deref for Data {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         match self {
-            Data::Map(m) => m,
+            Data::Map(m) | Data::Temp(m, _) => m,
             Data::Owned(v) => v,
         }
     }

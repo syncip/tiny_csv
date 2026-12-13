@@ -7,6 +7,7 @@ mod icons;
 mod import;
 mod kit;
 mod monitor;
+mod source;
 mod surface;
 mod table;
 #[cfg(test)]
@@ -17,6 +18,7 @@ use crate::core::parse::civil_from_days;
 use crate::core::view::{Axis, View};
 use eframe::egui::{self, DragValue, Ui, emath::Numeric};
 use kit::section;
+use surface::ticks;
 
 /// Zahlenfeld, das Komma und Punkt annimmt und mit Komma anzeigt.
 fn num<N: Numeric>(v: &mut N) -> DragValue<'_> {

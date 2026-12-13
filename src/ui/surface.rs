@@ -320,14 +320,14 @@ fn num(v: f64) -> String {
 }
 
 /// Runde Teilungswerte zwischen `a` und `b`.
-fn ticks(a: f64, b: f64, n: f64, kind: Kind) -> (Vec<f64>, f64) {
+pub(super) fn ticks(a: f64, b: f64, n: f64, kind: Kind) -> (Vec<f64>, f64) {
     let raw = (b - a) / n;
     if !(raw > 0.0 && raw.is_finite()) {
         return (vec![], 1.0);
     }
     let p = 10f64.powf(raw.log10().floor());
     let step = [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * p).find(|s| *s >= raw * 0.999).unwrap_or(p * 10.0);
-    let step = if kind.is_time() { super::time_step(raw * 0.7) } else { step };
+    let step = if kind.is_time() && raw > 0.5 { super::time_step(raw * 0.7) } else { step };
     let first = (a / step).ceil() as i64;
     ((first..).map(|i| i as f64 * step).take_while(|v| *v <= b + step * 1e-6).take(30).collect(), step)
 }
@@ -605,6 +605,19 @@ impl Surface {
         self.cut_job.take()?;
         self.cursor = None;
         Some("Schnitte abgebrochen.")
+    }
+
+    /// Nach einem Abbruch ist das Bild unvollständig, bis weitergerechnet wird.
+    fn stopped(&self) -> bool {
+        self.halted || self.heat.halted || self.solid.halted
+    }
+
+    /// Wendet die Einstellungen des Fensters an, nach einem Abbruch auch unverändert noch einmal.
+    pub fn apply_clean(&mut self) {
+        self.applied = Some(self.clean);
+        if self.stopped() {
+            self.resume();
+        }
     }
 
     fn resume(&mut self) {
@@ -1032,6 +1045,11 @@ impl Surface {
         (self.applied, self.clean) = (Some(c), c);
     }
 
+    #[cfg(test)]
+    pub fn open_clean(&mut self) {
+        self.clean_open = true;
+    }
+
     pub fn side_panel(&mut self, ui: &mut Ui, doc: &Document, three_d: bool, marked: (Range<u64>, Range<usize>)) {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -1428,6 +1446,8 @@ impl Surface {
                     });
                     let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
                     kit::gauge(ui, bar, b.part);
+                } else if self.applied.is_some() && self.stopped() {
+                    kit::warn(ui, "Abgebrochen. Das Bild ist nicht vollständig. „Anwenden“ beginnt von vorn.");
                 } else if let (Some(o), true) = (self.overview.as_ref().filter(|o| o.spec.clean.is_some()), self.applied.is_some()) {
                     let all = (o.profiles(o.full()) * o.spec.cols.len() as u64).max(1);
                     let share = super::fmt_num(o.removed as f64 * 100.0 / all as f64, 0..=3);
@@ -1442,8 +1462,8 @@ impl Surface {
                 }
             });
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::primary(ui, "Anwenden", !same) {
-                    self.applied = Some(self.clean);
+                if kit::primary(ui, "Anwenden", !same || self.stopped()) {
+                    self.apply_clean();
                 }
                 let button = |t: &str, w: f32| egui::Button::new(t).min_size(vec2(w, 26.0));
                 // Ohne offene Änderung gibt es nichts abzubrechen.

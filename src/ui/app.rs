@@ -4,6 +4,7 @@ use super::chart::{Chart, Request, SnapOpts};
 use super::gpu::Renderer;
 use super::import::{self, Import, Profile, ReadAs};
 use super::monitor::Monitor;
+use super::source::{self as files, Build, Choice};
 use super::surface::Surface;
 use super::table::{self, Action, TableState};
 use super::{icons, kit};
@@ -12,12 +13,13 @@ use crate::core::detect::Enc;
 use crate::core::doc::Document;
 use crate::core::job::{Job, Poll, heavy};
 use crate::core::save::{self, SaveOpts};
+use crate::core::source::{self, CANCELLED, Origin, Probe, binary, size_text};
 use crate::core::view::{Axis, ColSrc, ColType, Data, Invalid, Rule};
 use crate::dsp::{self, Step};
 use crate::update::Updater;
 use eframe::egui::{self, Align, Color32, Context, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -41,11 +43,23 @@ struct Settings {
     profiles: HashMap<String, Profile>,
     /// Woran Kurven beim Verschieben einrasten
     snap: SnapOpts,
+    /// Aufbau von Binärdateien je Endung
+    layouts: HashMap<String, binary::Layout>,
+    /// Benannte Vorlagen dafür
+    templates: BTreeMap<String, binary::Layout>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { recent: vec![], auto_update: true, at_end: false, profiles: HashMap::new(), snap: SnapOpts::default() }
+        Self {
+            recent: vec![],
+            auto_update: true,
+            at_end: false,
+            profiles: HashMap::new(),
+            snap: SnapOpts::default(),
+            layouts: HashMap::new(),
+            templates: BTreeMap::new(),
+        }
     }
 }
 
@@ -79,6 +93,13 @@ impl Open {
             calc_off: None,
         }
     }
+}
+
+/// Ergebnis beim Öffnen: ein Dokument oder eine Rückfrage
+enum Opened {
+    Doc(Box<Document>),
+    Choose(source::Kind, Vec<source::Part>),
+    Layout,
 }
 
 struct SaveDone {
@@ -210,7 +231,10 @@ pub struct App {
     monitor: Monitor,
     col_filter: String,
 
-    opening: Vec<Job<(PathBuf, Result<Document, String>)>>,
+    opening: Vec<Job<(PathBuf, Result<Opened, String>)>>,
+    /// Offene Rückfragen, die vorderste zuerst
+    choices: Vec<Choice>,
+    builds: Vec<Build>,
     saving: Option<Job<SaveDone>>,
     computing: Vec<Computing>,
     leftovers: Vec<PathBuf>,
@@ -290,16 +314,6 @@ pub(super) fn enc_combo(ui: &mut Ui, id: &str, e: &mut Enc) {
     });
 }
 
-fn size_text(b: u64) -> String {
-    let (v, u) = match b {
-        0..1_000 => return format!("{b} Byte"),
-        1_000..1_000_000 => (b as f64 / 1e3, "kB"),
-        1_000_000..1_000_000_000 => (b as f64 / 1e6, "MB"),
-        _ => (b as f64 / 1e9, "GB"),
-    };
-    format!("{v:.1} {u}").replace('.', ",")
-}
-
 pub(super) fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut o = String::new();
@@ -348,6 +362,8 @@ impl App {
             settings,
             col_filter: String::new(),
             opening: vec![],
+            choices: vec![],
+            builds: vec![],
             saving: None,
             computing: vec![],
             leftovers: vec![],
@@ -381,18 +397,66 @@ impl App {
 
     fn open_path(&mut self, p: &Path) {
         let p = std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
-        if let Some(o) = self.open.iter().find(|o| o.doc.path == p) {
+        // Aus Mappen und Archiven lassen sich weitere Teile öffnen.
+        let whole = |o: &Option<Origin>| !matches!(o, Some(Origin::Part { label: true, .. }));
+        if let Some(o) = self.open.iter().find(|o| o.doc.path == p && whole(&o.doc.origin)) {
             self.active = o.doc.id;
             return;
         }
-        self.opening.push(Job::spawn(format!("Öffne {}", p.display()), move |_| {
-            let d = Document::open(&p).map_err(|e| e.to_string());
+        let known = self.settings.layouts.get(&files::extension(&p)).cloned();
+        self.opening.push(Job::spawn(format!("Öffne {}", p.display()), move |j| {
+            let go = || {
+                Ok(match source::probe(&p, j)? {
+                    Probe::Text => Opened::Doc(Box::new(Document::open(&p).map_err(|e| e.to_string())?)),
+                    Probe::Ready(o) => Opened::Doc(Box::new(heavy(|| source::open(&p, &o, j))?)),
+                    Probe::Choose(k, l) => Opened::Choose(k, l),
+                    Probe::Layout => {
+                        let len = std::fs::metadata(&p).map_or(0, |m| m.len());
+                        match known.filter(|l| l.check(len).is_ok() && l.fit(len).rest == 0) {
+                            Some(l) => Opened::Doc(Box::new(heavy(|| source::open(&p, &Origin::Binary(l), j))?)),
+                            None => Opened::Layout,
+                        }
+                    }
+                })
+            };
+            let r = go();
+            (p, r)
+        }));
+    }
+
+    fn open_origin(&mut self, p: PathBuf, origin: Origin) {
+        if let Some(o) = self.open.iter().find(|o| o.doc.path == p && o.doc.origin.as_ref() == Some(&origin)) {
+            self.active = o.doc.id;
+            return;
+        }
+        self.opening.push(Job::spawn(format!("Öffne {}", p.display()), move |j| {
+            let d = heavy(|| source::open(&p, &origin, j)).map(|d| Opened::Doc(Box::new(d)));
             (p, d)
         }));
     }
 
+    /// Öffnet das Fenster für den Aufbau: für eine offene Binärdatei zum Ändern, sonst zum Anlegen.
+    fn open_build(&mut self, i: usize) {
+        let d = &self.open[i].doc;
+        let (layout, replaces) = match &d.origin {
+            Some(Origin::Binary(l)) => (Some(l.clone()), Some(d.id)),
+            _ => (None, None),
+        };
+        self.builds.insert(0, Build::new(d.path.clone(), layout, replaces));
+    }
+
+    fn pick_binary(&mut self) {
+        for f in rfd::FileDialog::new().add_filter("Alle Dateien", &["*"]).pick_files().unwrap_or_default() {
+            let known = self.settings.layouts.get(&files::extension(&f)).cloned();
+            self.builds.push(Build::new(f, known, None));
+        }
+    }
+
     fn open_dialog(&mut self) {
-        let mut d = rfd::FileDialog::new().add_filter("Messdaten", &["csv", "tsv", "txt", "dat", "asc", "log"]).add_filter("Alle Dateien", &["*"]);
+        let mut d = rfd::FileDialog::new()
+            .add_filter("Messdaten", &[&source::TEXT_EXT[..], &source::OTHER_EXT[..]].concat())
+            .add_filter("CSV und Text", &source::TEXT_EXT)
+            .add_filter("Alle Dateien", &["*"]);
         if let Some(dir) = self.pos(self.active).and_then(|i| self.open[i].doc.path.parent()) {
             d = d.set_directory(dir);
         }
@@ -420,7 +484,8 @@ impl App {
         }
     }
 
-    fn start_save(&mut self, i: usize, path: PathBuf, opts: SaveOpts) {
+    /// `adopt`: Der Reiter gehört danach zur gespeicherten Datei.
+    fn start_save(&mut self, i: usize, path: PathBuf, opts: SaveOpts, adopt: bool) {
         let d = &self.open[i].doc;
         if self.saving.is_some() || !d.ready() {
             self.fail("Bitte warte, bis die laufende Aufgabe fertig ist.");
@@ -433,7 +498,11 @@ impl App {
         }
         let (v, id, rev) = (d.view.clone(), d.id, d.revision);
         let plain = opts.rows.is_none() && opts.cols.is_none() && opts.step == 1 && opts.meta;
-        let reopen = path == d.path;
+        let reopen = path == d.path || adopt;
+        if path == d.path && d.origin.is_some() {
+            self.fail("Die ursprüngliche Datei bleibt erhalten. Speichere unter einem anderen Namen.");
+            return;
+        }
         if !plain && reopen {
             self.fail("Ein Ausschnitt kann das geöffnete Original nicht überschreiben. Wähle einen anderen Namen.");
             return;
@@ -452,9 +521,16 @@ impl App {
     fn save_active(&mut self) {
         if let Some(i) = self.pos(self.active) {
             let d = &self.open[i].doc;
-            if d.dirty() {
+            if d.origin.is_some() {
+                let dir = d.path.parent().unwrap_or(Path::new(""));
+                let dlg = rfd::FileDialog::new().add_filter("CSV", &source::TEXT_EXT).set_directory(dir).set_file_name(files::csv_name(&d.name));
+                if let Some(p) = dlg.save_file() {
+                    let o = SaveOpts::like(&d.view);
+                    self.start_save(i, p, o, true);
+                }
+            } else if d.dirty() {
                 let (p, o) = (d.path.clone(), SaveOpts::like(&d.view));
-                self.start_save(i, p, o);
+                self.start_save(i, p, o, true);
             }
         }
     }
@@ -469,12 +545,25 @@ impl App {
                 self.fail("Die Datei konnte nicht geöffnet werden.");
                 false
             }
-            Poll::Ready((p, Ok(doc))) => {
+            Poll::Ready((p, Ok(Opened::Choose(k, l)))) => {
+                self.choices.push(Choice::new(p, k, l));
+                false
+            }
+            Poll::Ready((p, Ok(Opened::Layout))) => {
+                let known = self.settings.layouts.get(&files::extension(&p)).cloned();
+                self.builds.push(Build::new(p, known, None));
+                false
+            }
+            Poll::Ready((_, Err(e))) if e == CANCELLED => false,
+            Poll::Ready((p, Ok(Opened::Doc(doc)))) => {
+                if !doc.notes.is_empty() {
+                    self.say(doc.notes.join(" "));
+                }
                 self.active = doc.id;
                 self.settings.recent.retain(|r| *r != p);
                 self.settings.recent.insert(0, p);
                 self.settings.recent.truncate(12);
-                self.open.push(Open::new(doc));
+                self.open.push(Open::new(*doc));
                 false
             }
             Poll::Ready((p, Err(e))) => {
@@ -646,7 +735,11 @@ impl App {
                 let v = &self.open[i].doc.view;
                 let formulas = !v.calcs.is_empty();
                 if formulas && matches!(*v.data, Data::Owned(_)) {
-                    self.open[i].doc.mark_saved(s.rev);
+                    let d = &mut self.open[i].doc;
+                    d.mark_saved(s.rev);
+                    if d.origin.take().is_some() {
+                        (d.path, d.name) = (s.path.clone(), name.clone());
+                    }
                     self.say(format!("{name} gespeichert. In der Datei stehen die Ergebnisse, die Formeln bleiben bis zum Schließen aktiv."));
                     return;
                 }
@@ -763,12 +856,33 @@ impl App {
         });
     }
 
+    /// Gelten Rückgängig und Wiederholen gerade den Verschiebungen im Diagramm?
+    fn moves(&self, i: usize) -> [bool; 2] {
+        let chart = self.mode == Mode::Chart;
+        [chart && self.chart.can_undo_move(&self.open[i].doc), chart && self.chart.can_redo_move()]
+    }
+
+    fn undo(&mut self, i: usize) {
+        if self.moves(i)[0] { self.chart.undo_move() } else { self.open[i].doc.undo() }
+    }
+
+    fn redo(&mut self, i: usize) {
+        if self.moves(i)[1] {
+            let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+            self.chart.redo_move(&docs);
+        } else {
+            self.open[i].doc.redo();
+        }
+    }
+
     fn ribbon(&mut self, ui: &mut Ui) {
         let cur = self.pos(self.active);
         let (dirty, undo, redo, ready) = cur.map_or((false, false, false, false), |i| {
             let d = &self.open[i].doc;
-            (d.dirty(), d.can_undo(), d.can_redo(), d.ready())
+            let [undo, redo] = self.moves(i);
+            (d.dirty(), undo || d.can_undo(), redo || d.can_redo(), d.ready())
         });
+        let moves = cur.map_or([false; 2], |i| self.moves(i));
         let idle = self.saving.is_none();
         let on = |ui: &mut Ui, yes: bool, icon: icons::Icon, text: &str, hint: &str| {
             let r = ui.add_enabled_ui(yes, |ui| kit::small(ui, icon, text, false)).inner;
@@ -781,14 +895,26 @@ impl App {
                     if kit::big(ui, icons::OPEN, "Öffnen", false).on_hover_text("Strg+O, oder Dateien ins Fenster ziehen").clicked() {
                         self.open_dialog();
                     }
-                    let save = ui.add_enabled_ui(dirty && idle && ready, |ui| kit::big(ui, icons::SAVE, "Speichern", false)).inner;
-                    if save.on_hover_text("Strg+S").clicked() {
+                    let other = cur.is_some_and(|i| self.open[i].doc.origin.is_some());
+                    let save = ui.add_enabled_ui((dirty || other) && idle && ready, |ui| kit::big(ui, icons::SAVE, "Speichern", false)).inner;
+                    if save.on_hover_text(if other { "Als CSV speichern (Strg+S)" } else { "Strg+S" }).clicked() {
                         self.save_active();
                     }
                     kit::column(ui, |ui| {
                         let recent = self.settings.recent.clone();
-                        let b = ui.add_enabled_ui(!recent.is_empty(), |ui| kit::small(ui, icons::RECENT, "Zuletzt ⏷", false)).inner;
+                        let b = kit::small(ui, icons::RECENT, "Mehr ⏷", false).on_hover_text("Zuletzt geöffnete Dateien und Binärdateien");
                         kit::menu(&b, |ui| {
+                            if ui.button("Binärdatei öffnen …").on_hover_text("Du legst selbst fest, wie die Datei aufgebaut ist.").clicked() {
+                                self.pick_binary();
+                            }
+                            if let Some(i) = cur.filter(|i| matches!(self.open[*i].doc.origin, Some(Origin::Binary(_)))) {
+                                if ui.button("Aufbau dieser Datei ändern …").clicked() {
+                                    self.open_build(i);
+                                }
+                            }
+                            if !recent.is_empty() {
+                                ui.separator();
+                            }
                             for p in recent {
                                 let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
                                 if ui.button(n).on_hover_text(p.display().to_string()).clicked() {
@@ -797,7 +923,7 @@ impl App {
                             }
                         });
                         let hint = "Speichern unter, anderes Format oder nur ein Ausschnitt";
-                        if on(ui, cur.is_some() && idle && ready, icons::EXPORT, "Exportieren", hint) {
+                        if on(ui, cur.is_some() && idle && ready, icons::EXPORT, "Export", hint) {
                             self.open_export();
                         }
                         if on(ui, cur.is_some() && self.mode != Mode::Table, icons::IMAGE, "Als Bild", "Diagramm, Heatmap oder 3D-Ansicht als PNG") {
@@ -812,11 +938,13 @@ impl App {
                         self.open_import(None);
                     }
                     kit::column(ui, |ui| {
-                        if on(ui, undo, icons::UNDO, "Rückgängig", "Strg+Z") {
-                            self.open[cur.unwrap()].doc.undo();
+                        let hint = if moves[0] { "Letzte Verschiebung im Diagramm zurücknehmen (Strg+Z)" } else { "Strg+Z" };
+                        if on(ui, undo, icons::UNDO, "Rückgängig", hint) {
+                            self.undo(cur.unwrap());
                         }
-                        if on(ui, redo, icons::REDO, "Wiederholen", "Strg+Y") {
-                            self.open[cur.unwrap()].doc.redo();
+                        let hint = if moves[1] { "Zurückgenommene Verschiebung wiederherstellen (Strg+Y)" } else { "Strg+Y" };
+                        if on(ui, redo, icons::REDO, "Wiederholen", hint) {
+                            self.redo(cur.unwrap());
                         }
                         if on(ui, ready, icons::SEARCH, "Suchen", "Suchen und ersetzen (Strg+F)") {
                             (self.find.open, self.find.focus) = (true, true);
@@ -1045,13 +1173,19 @@ impl App {
     }
 
     fn status(&mut self, ui: &mut Ui) {
-        let (mut import, mut abort, mut calc) = (false, false, false);
+        let (mut import, mut abort, mut calc, mut build) = (false, false, false, None);
         let work = self.work();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             if let Some(i) = self.pos(self.active) {
                 let o = &self.open[i];
                 let (v, f) = (&o.doc.view, &o.doc.view.fmt);
+                if let Some(s) = &o.doc.origin {
+                    let r = kit::cell(ui, files::label(s), matches!(s, Origin::Binary(_))).on_hover_text(files::hint(s, o.doc.size));
+                    if r.clicked() && matches!(s, Origin::Binary(_)) {
+                        build = Some(i);
+                    }
+                }
                 for t in [
                     if f.enc == Enc::Utf8 { "UTF-8".to_owned() } else { "ANSI".to_owned() },
                     format!("Trennung: {}", delim_name(f.delim)),
@@ -1105,11 +1239,17 @@ impl App {
                         bar(ui, n, f);
                     }
                 }
-                if !self.opening.is_empty() {
-                    ui.add(egui::Spinner::new().size(14.0));
+                if let Some(j) = self.opening.first() {
+                    match j.progress.fraction() {
+                        f if f > 0.0 => bar(ui, "Öffnen", f),
+                        _ => _ = ui.add(egui::Spinner::new().size(14.0)),
+                    }
                 }
             });
         });
+        if let Some(i) = build {
+            self.open_build(i);
+        }
         if import {
             self.open_import(None);
         }
@@ -1344,12 +1484,41 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &Context) {
+        self.source_dialogs(ctx);
         self.export_dialog(ctx);
         self.formula_dialog(ctx);
         self.filter_dialog(ctx);
         self.import_dialog(ctx);
         self.about_dialog(ctx);
         self.confirm_dialog(ctx);
+    }
+
+    /// Rückfragen zum Inhalt einer Datei, eine nach der anderen
+    fn source_dialogs(&mut self, ctx: &Context) {
+        if let Some(c) = self.choices.first_mut() {
+            if let Some(go) = c.show(ctx) {
+                let c = self.choices.remove(0);
+                for o in if go { c.origins() } else { vec![] } {
+                    self.open_origin(c.path.clone(), o);
+                }
+            }
+            return;
+        }
+        let Some(b) = self.builds.first_mut() else { return };
+        let Some(go) = b.show(ctx, &mut self.settings.templates) else { return };
+        let b = self.builds.remove(0);
+        if !go {
+            return;
+        }
+        if b.remember {
+            self.settings.layouts.insert(files::extension(&b.path), b.layout.clone());
+        }
+        // Der alte Stand macht Platz, solange darin keine eigene Arbeit steckt.
+        let same = b.replaces.and_then(|id| self.pos(id)).is_some_and(|i| self.open[i].doc.origin == Some(Origin::Binary(b.layout.clone())));
+        if let Some(id) = b.replaces.filter(|id| !same && self.pos(*id).is_some_and(|i| !self.open[i].doc.dirty())) {
+            self.close(id);
+        }
+        self.open_origin(b.path, Origin::Binary(b.layout));
     }
 
     fn export_dialog(&mut self, ctx: &Context) {
@@ -1398,7 +1567,8 @@ impl App {
         let go = foot.is_some();
         if go {
             let d = &self.open[i].doc;
-            let mut dlg = rfd::FileDialog::new().add_filter("CSV", &["csv", "tsv", "txt"]).set_file_name(&d.name);
+            let mut dlg = rfd::FileDialog::new().add_filter("CSV", &["csv", "tsv", "txt"]);
+            dlg = dlg.set_file_name(if d.origin.is_some() { files::csv_name(&d.name) } else { d.name.clone() });
             if let Some(dir) = d.path.parent() {
                 dlg = dlg.set_directory(dir);
             }
@@ -1406,7 +1576,7 @@ impl App {
                 let mut o = e.opts.clone();
                 o.rows = (!e.all_rows).then(|| e.rows.0 - 1..e.rows.1);
                 o.cols = (!e.all_cols).then(|| e.cols.0 - 1..e.cols.1);
-                self.start_save(i, p, o);
+                self.start_save(i, p, o, false);
                 return;
             }
         }
@@ -1535,7 +1705,7 @@ impl App {
         kit::window("Spalte filtern").open(&mut keep).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.add(egui::Label::new(RichText::new(&name).font(kit::bold(13.0))).truncate());
-            super::chart::steps_ui(ui, &mut f.steps, f.rate);
+            super::chart::steps_ui(ui, &mut f.steps, f.rate, None);
             if f.steps.iter().any(Step::needs_rate) {
                 let mut auto = f.rate.is_none();
                 if kit::check_row(ui, &mut auto, "Abtastrate aus der X-Achse des Diagramms").changed() {
@@ -1733,10 +1903,10 @@ impl App {
         if !ctx.text_edit_focused() {
             if let Some(i) = self.pos(self.active) {
                 if hit(Modifiers::COMMAND, Key::Z) {
-                    self.open[i].doc.undo();
+                    self.undo(i);
                 }
                 if hit(Modifiers::COMMAND, Key::Y) || hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) {
-                    self.open[i].doc.redo();
+                    self.redo(i);
                 }
             }
         }
@@ -1757,7 +1927,9 @@ impl App {
     fn welcome(&mut self, ui: &mut Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space(ui.available_height() * 0.25);
-            ui.label(RichText::new("CSV-Datei hierher ziehen").font(kit::bold(20.0)));
+            ui.label(RichText::new("Messdaten hierher ziehen").font(kit::bold(20.0)));
+            ui.add_space(6.0);
+            ui.label(RichText::new("CSV und Text, auch gepackt, Excel, Parquet, MATLAB, HDF5 und Binärdateien").weak());
             ui.add_space(6.0);
             if kit::primary(ui, "Datei öffnen", true) {
                 self.open_dialog();
@@ -1779,6 +1951,19 @@ impl App {
     /// Führt die Schritte für ein automatisches Bildschirmfoto aus.
     fn run_script(&mut self, ctx: &Context) {
         let Some(s) = &mut self.script else { return };
+        // Die Rückfragen selbst aufnehmen
+        if s.mode == "auswahl" && !self.choices.is_empty() || s.mode == "aufbau" && !self.builds.is_empty() {
+            s.frames += 1;
+            let at = s.frames;
+            if let (1, Some(b)) = (at, self.builds.first_mut()) {
+                b.demo();
+            }
+            if at == 60 {
+                self.request_image(ctx);
+            }
+            ctx.request_repaint();
+            return;
+        }
         let ready = !self.open.is_empty() && self.opening.is_empty() && self.open.iter().all(|o| o.doc.ready());
         if !ready {
             ctx.request_repaint();
@@ -2190,6 +2375,59 @@ mod abort_tests {
             }
             end
         })
+    }
+
+    fn vorlage(n: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/daten").join(n)
+    }
+
+    #[test]
+    fn andere_dateitypen_oeffnen_und_speichern() {
+        let t = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = App::with(Settings::default(), None);
+        // MATLAB fragt nach den Variablen.
+        let src = t.path().join("v7.mat");
+        std::fs::copy(vorlage("v7.mat"), &src).unwrap();
+        let before = std::fs::read(&src).unwrap();
+        app.open_path(&src);
+        run(&mut app, &ctx, false, |a| a.opening.is_empty() && !a.choices.is_empty());
+        let c = app.choices.remove(0);
+        for o in c.origins() {
+            app.open_origin(c.path.clone(), o);
+        }
+        run(&mut app, &ctx, false, |a| a.opening.is_empty() && a.open.iter().all(|o| o.doc.ready()));
+        assert_eq!((app.open.len(), app.open[0].doc.view.n_data_rows()), (1, 100));
+        // Dieselbe Auswahl öffnet keinen zweiten Reiter, die Datei selbst lässt sich nicht überschreiben.
+        app.open_origin(c.path.clone(), c.origins().remove(0));
+        assert!(app.opening.is_empty());
+        let o = SaveOpts::like(&app.open[0].doc.view);
+        app.start_save(0, src.clone(), o.clone(), true);
+        assert!(app.saving.is_none() && toast(&app).contains("ursprüngliche Datei"), "{}", toast(&app));
+
+        // Nach dem Speichern ist der Reiter eine gewöhnliche CSV mit demselben Inhalt.
+        app.open[0].doc.set_cells([(1, 0, "42".to_owned())]);
+        let (want, out) = (app.open[0].doc.view.cell(100, 1).to_string(), t.path().join(files::csv_name(&app.open[0].doc.name)));
+        app.start_save(0, out.clone(), o, true);
+        run(&mut app, &ctx, false, |a| a.saving.is_none() && a.open[0].doc.ready());
+        let d = &app.open[0].doc;
+        assert!(d.origin.is_none() && d.path == out && !d.dirty(), "{:?}", d.path);
+        assert_eq!((d.view.cell(1, 0).as_ref(), d.view.cell(100, 1).to_string()), ("42", want));
+        assert_eq!(std::fs::read(&src).unwrap(), before);
+
+        // Eine Binärdatei fragt nach dem Aufbau, danach öffnen sich gleiche Dateien von selbst.
+        let bin = t.path().join("a.bin");
+        std::fs::write(&bin, (0..100).flat_map(|i| (i as f64).to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        std::fs::copy(&bin, t.path().join("b.bin")).unwrap();
+        app.open_path(&bin);
+        run(&mut app, &ctx, false, |a| a.opening.is_empty() && !a.builds.is_empty());
+        let b = app.builds.remove(0);
+        app.settings.layouts.insert(files::extension(&b.path), b.layout.clone());
+        app.open_path(&t.path().join("b.bin"));
+        run(&mut app, &ctx, false, |a| a.opening.is_empty() && a.open.len() == 2 && a.open[1].doc.ready());
+        assert_eq!(app.open[1].doc.view.cell(100, 0), "99");
+        assert_eq!(files::csv_name("a.csv.gz"), "a.csv");
+        assert_eq!(files::csv_name("m.xlsx · Blatt 1/2"), "m.xlsx - Blatt 1_2.csv");
     }
 
     #[test]

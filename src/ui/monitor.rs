@@ -181,7 +181,7 @@ fn run(shared: &Weak<Shared>) {
             disk,
             file: data.as_deref().map(|d| match d {
                 Data::Owned(_) => 1.0,
-                Data::Map(m) => resident(m),
+                Data::Map(m) | Data::Temp(m, _) => resident(m),
             }),
         };
         *shared.sample.lock() = Some(sample);

@@ -1,12 +1,13 @@
 //! Fenster „Best-Fit“: legt Kurven mit sofortiger Vorschau aufeinander.
 
-use super::{Chart, Curve, Form, Series, fmt_num};
+use super::{Chart, Curve, Form, OwnY, Series, fmt_num};
 use crate::core::detect::Kind;
 use crate::core::doc::Document;
 use crate::core::job::{Job, Poll};
 use crate::fit::{self, Fit, Options};
 use crate::ui::{icons, kit};
 use eframe::egui::{self, RichText, Ui};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -19,9 +20,12 @@ struct Base {
 type Results = Vec<(u64, Result<Fit, String>)>;
 
 pub(super) struct BestFit {
-    reference: u64,
-    /// `None`: alle übrigen sichtbaren Kurven
-    moving: Option<u64>,
+    /// Kurve, die liegen bleibt; `None`: alle rücken an ihren gemeinsamen Verlauf
+    reference: Option<u64>,
+    /// Kurven, die angepasst werden
+    moving: HashSet<u64>,
+    /// Achsen vor dem Öffnen. Aufeinanderlegen geht nur auf gemeinsamen.
+    axes: (OwnY, bool),
     pub o: Options,
     /// Nur dieser X-Bereich zählt
     part: Option<(f64, f64)>,
@@ -49,15 +53,24 @@ impl Chart {
         !matches!(self.form, Form::Histogram | Form::Spectrum) && self.series.iter().filter(|s| self.visible(s)).count() > 1
     }
 
-    /// Öffnet das Fenster. Die gewählte Kurve wandert, die erste andere bleibt liegen.
+    /// Öffnet das Fenster. Die erste Kurve bleibt liegen, alle anderen wandern.
     pub fn open_fit(&mut self) {
         self.close_fit(false);
         let ids: Vec<u64> = self.series.iter().filter(|s| self.visible(s)).map(|s| s.id).collect();
-        let Some(&second) = ids.get(1) else { return };
-        let moving = ids[1..].iter().copied().find(|id| Some(*id) == self.selected).unwrap_or(second);
+        if ids.len() < 2 {
+            return;
+        }
+        // Vorgeschlagen werden die Kurven mit der Einheit der gewählten; Kraft auf Weg legt kaum jemand.
+        let unit = |id: &u64| self.series.iter().find(|s| s.id == *id).map(|s| s.unit.clone());
+        let mine = self.selected.filter(|s| ids.contains(s)).and_then(|s| unit(&s)).or_else(|| unit(&ids[0]));
+        let same: Vec<u64> = ids.iter().copied().filter(|i| unit(i) == mine).collect();
+        let ids = if same.len() > 1 { same } else { ids };
+        let axes = (self.axes.own_y, self.axes.own_x);
+        self.set_axes(OwnY::Shared, false);
         self.best = Some(BestFit {
-            reference: ids[0],
-            moving: Some(moving),
+            reference: Some(ids[0]),
+            moving: ids.into_iter().collect(),
+            axes,
             o: self.fit_opts,
             part: None,
             base: self.series.iter().map(|s| Base { id: s.id, place: s.place() }).collect(),
@@ -73,6 +86,7 @@ impl Chart {
         self.fit_opts = b.o;
         if !keep {
             self.restore(&b.base);
+            self.set_axes(b.axes.0, b.axes.1);
             self.fit = true;
         }
     }
@@ -89,20 +103,34 @@ impl Chart {
     fn refit(&mut self) {
         let Some(mut b) = self.best.take() else { return };
         let ready = |s: &&Series| self.visible(s) && s.plain.is_some() && !s.unsettled(self.form);
-        let reference = self.series.iter().find(|s| s.id == b.reference).filter(ready);
-        let wanted = |s: &&Series| s.id != b.reference && self.visible(s) && b.moving.is_none_or(|m| m == s.id);
+        let reference = self.series.iter().find(|s| Some(s.id) == b.reference);
+        let wanted = |s: &&Series| Some(s.id) != b.reference && self.visible(s) && b.moving.contains(&s.id);
         let moving: Vec<&Series> = self.series.iter().filter(wanted).collect();
-        if let (Some(r), true) = (reference, !moving.is_empty() && moving.iter().all(ready)) {
+        if !moving.iter().all(ready) || reference.is_some_and(|r| !ready(&r)) {
+            // Es fehlen noch Werte.
+        } else if moving.len() < if reference.is_some() { 1 } else { 2 } {
+            if !b.results.is_empty() || b.job.is_some() {
+                self.restore(&b.base);
+            }
+            (b.job, b.results) = (None, vec![]);
+            b.key.clear();
+        } else {
             let ptr = |c: &Option<Arc<Curve>>| c.as_ref().map_or(0, |c| Arc::as_ptr(c) as usize);
             let list: Vec<(u64, usize)> = moving.iter().map(|s| (s.id, ptr(&s.plain))).collect();
-            let key = format!("{} {:?} {list:?} {:?} {:?}", ptr(&r.curve), [r.dx, r.dy], b.o, b.part);
+            let lead = reference.map(|r| (r.id, ptr(&r.curve), [r.dx, r.dy]));
+            let key = format!("{lead:?} {list:?} {:?} {:?}", b.o, b.part);
             if key != b.key {
                 b.key = key;
-                let (a, o, off) = (r.curve.clone().unwrap(), b.o, [r.dx, r.dy]);
-                let part = b.part.map(|p| (p.0 - r.dx, p.1 - r.dx));
+                let (a, o, part) = (reference.map(|r| (r.curve.clone().unwrap(), [r.dx, r.dy])), b.o, b.part);
                 let start = |s: &Series| b.base.iter().find(|x| x.id == s.id).map_or([s.dx, s.dy], |x| [x.place[0], x.place[1]]);
                 let todo: Vec<_> = moving.iter().map(|s| (s.id, s.plain.clone().unwrap(), start(s))).collect();
                 b.job = Some(Job::spawn("Best-Fit", move |p| {
+                    let Some((a, off)) = a else {
+                        let curves: Vec<(&[f64], &[f64])> = todo.iter().map(|t| (&t.1.x[..], &t.1.y[..])).collect();
+                        let starts: Vec<[f64; 2]> = todo.iter().map(|t| t.2).collect();
+                        return todo.iter().map(|t| t.0).zip(fit::together(&curves, &starts, part, &o, p)).collect();
+                    };
+                    let part = part.map(|p| (p.0 - off[0], p.1 - off[0]));
                     p.total.store(todo.len() as u64, Relaxed);
                     let mut out = vec![];
                     for (id, c, at) in todo {
@@ -132,7 +160,7 @@ impl Chart {
             }
             Some(Poll::Failed) => {
                 b.job = None;
-                b.results = vec![(b.reference, Err("Best-Fit ist fehlgeschlagen.".into()))];
+                b.results = vec![(0, Err("Best-Fit ist fehlgeschlagen.".into()))];
             }
             _ => {}
         }
@@ -150,8 +178,8 @@ impl Chart {
     /// Fenster über dem Diagramm
     pub fn windows(&mut self, ctx: &egui::Context, docs: &[&Document]) {
         let Some(b) = &self.best else { return };
-        let gone = |id: u64| !self.series.iter().any(|s| s.id == id && self.visible(s));
-        if gone(b.reference) || b.moving.is_some_and(gone) || !self.fittable() {
+        let here = |id: u64| self.series.iter().any(|s| s.id == id && self.visible(s));
+        if b.reference.is_some_and(|r| !here(r)) || !self.fittable() || (self.axes.own_y, self.axes.own_x) != (OwnY::Shared, false) {
             self.close_fit(false);
             return;
         }
@@ -162,7 +190,7 @@ impl Chart {
         };
         let names: Vec<(u64, String)> = self.series.iter().filter(|s| self.visible(s)).map(|s| (s.id, label(s))).collect();
         let view = self.last_bounds;
-        let r = self.series.iter().find(|s| s.id == b.reference);
+        let r = self.series.iter().find(|s| b.reference.is_none_or(|r| r == s.id));
         let x_unit = if r.is_some_and(|s| !matches!(s.x_kind, Kind::Number | Kind::Text)) { "s" } else { "" };
         let y_unit = r.map_or(String::new(), |s| s.unit.clone());
         let Some(b) = &mut self.best else { return };
@@ -184,27 +212,37 @@ impl Chart {
 impl BestFit {
     fn ui(&mut self, ui: &mut Ui, names: &[(u64, String)], view: [f64; 4], x_unit: &str, y_unit: &str) {
         let name = |id: u64| names.iter().find(|n| n.0 == id).map_or("", |n| n.1.as_str());
-        kit::prop(ui, "Bezug", "Diese Kurve bleibt liegen.", |ui| {
-            kit::combo(ui, "fit_bezug", name(self.reference), |ui| {
+        const MIDDLE: &str = "Gemeinsamer Verlauf aller Kurven";
+        kit::prop(ui, "Bezug", "Worauf die angekreuzten Kurven gelegt werden", |ui| {
+            kit::combo(ui, "fit_bezug", self.reference.map_or(MIDDLE, name), |ui| {
+                let hint = "Keine Kurve bleibt liegen: Alle rücken aufeinander zu, bis sie sich im Mittel am besten decken.";
+                ui.selectable_value(&mut self.reference, None, MIDDLE).on_hover_text(hint);
+                ui.separator();
                 for (id, n) in names {
-                    if ui.selectable_label(self.reference == *id, n).clicked() && self.reference != *id {
-                        if self.moving == Some(*id) {
-                            self.moving = Some(self.reference);
-                        }
-                        self.reference = *id;
-                    }
+                    ui.selectable_value(&mut self.reference, Some(*id), n);
                 }
             });
         });
-        kit::prop(ui, "Angepasst wird", "Diese Kurve wird auf den Bezug gelegt.", |ui| {
-            kit::combo(ui, "fit_wandert", self.moving.map_or("Alle übrigen", name), |ui| {
-                for (id, n) in names.iter().filter(|n| n.0 != self.reference) {
-                    ui.selectable_value(&mut self.moving, Some(*id), n);
+        let free: Vec<&(u64, String)> = names.iter().filter(|n| Some(n.0) != self.reference).collect();
+        let on = free.iter().filter(|n| self.moving.contains(&n.0)).count();
+        kit::row(ui, |ui| {
+            ui.label(format!("Angepasst werden {on} von {} Kurven", free.len()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(on > 0, egui::Button::new("Keine")).clicked() {
+                    self.moving.clear();
                 }
-                if names.len() > 2 {
-                    ui.selectable_value(&mut self.moving, None, "Alle übrigen");
+                if ui.add_enabled(on < free.len(), egui::Button::new("Alle")).clicked() {
+                    self.moving.extend(names.iter().map(|n| n.0));
                 }
             });
+        });
+        egui::ScrollArea::vertical().id_salt("fit_kurven").max_height(130.0).show(ui, |ui| {
+            for (id, n) in free {
+                let mut v = self.moving.contains(id);
+                if kit::check_row(ui, &mut v, n).changed() {
+                    if v { self.moving.insert(*id) } else { self.moving.remove(id) };
+                }
+            }
         });
         ui.separator();
         let o = &mut self.o;
@@ -235,6 +273,10 @@ impl BestFit {
         ui.separator();
         if !(o.x || o.y || o.scale || o.tilt) {
             kit::note(ui, "Wähle aus, was angepasst werden darf.");
+        }
+        if on < if self.reference.is_some() { 1 } else { 2 } {
+            let least = if self.reference.is_some() { "eine Kurve" } else { "zwei Kurven" };
+            kit::note(ui, format!("Kreuze mindestens {least} an."));
         }
         let unit = |v: f64, u: &str| if u.is_empty() { fmt_num(v) } else { format!("{} {u}", fmt_num(v)) };
         ui.add_enabled_ui(self.job.is_none(), |ui| {
