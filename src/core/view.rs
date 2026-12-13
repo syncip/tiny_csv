@@ -8,7 +8,8 @@ use super::calc::{Calc, Target};
 use super::detect::{Enc, Format, Kind, decode_cp1252};
 use super::job::Progress;
 use super::timefmt::Pattern;
-use super::parse::{self, nth_field, parse_as, parse_num, parse_row_f32, split_offsets, time_kind, trim_field};
+use super::scan::{Patterns, in_field};
+use super::parse::{self, nth_field, parse_as, parse_num, parse_row_f32, parse_row_f64, split_offsets, time_kind, trim_field};
 use memchr::{memchr, memchr_iter, memchr2, memchr2_iter};
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
@@ -281,6 +282,13 @@ pub struct Edit {
 }
 
 pub type Edits = HashMap<RowSrc, BTreeMap<ColSrc, Edit>>;
+
+/// Lückenlose Spalten ab `first`; `single` sind Zeitspalten darunter, die einzeln zu lesen sind.
+struct Dense {
+    first: usize,
+    single: Vec<usize>,
+    rules: Option<Patterns>,
+}
 
 struct RowFields {
     start: usize,
@@ -833,52 +841,124 @@ impl View {
         let srcs: Vec<ColSrc> = cols.iter().map(|c| self.col_src(c.0)).collect();
         let pats: Vec<Option<&Pattern>> = srcs.iter().map(|c| self.types.get(c)?.pattern.as_deref()).collect();
         let k = cols.len().max(1);
-        let chunk = 4096usize;
+        let dense = self.dense(&srcs, &kinds);
+        let chunk = (1usize << 18).div_ceil(k).clamp(256, 4096);
         // Mehrere Durchläufe zählen als eine Rechnung.
         p.total.fetch_max(p.done.load(Relaxed) + n as u64, Relaxed);
-        // Zeilenweise verschachtelt, danach nach Spalten getrennt.
-        let mut flat = vec![f64::NAN; n * k];
-        flat.par_chunks_mut(chunk * k).enumerate().for_each(|(i, out)| {
+        // Jeder Block wird gleich nach Spalten getrennt, solange er noch im Prozessorcache liegt.
+        let blocks: Vec<Vec<f64>> = (0..n.div_ceil(chunk)).into_par_iter().map(|i| {
             if p.cancelled() {
-                return;
+                return vec![];
             }
+            let mut out = vec![f64::NAN; chunk.min(n - i * chunk) * k];
             let first = self.fmt.data_start + (i * chunk) as u64;
             let rows = (out.len() / k) as u64;
             self.for_rows(first..first + rows, |row, src, line| {
                 let o = (row - first) as usize * k;
-                self.values(src, line, &srcs, |j, plain| {
+                if let Some(d) = &dense {
+                    return self.dense_row(d, row, src, line, &kinds, &pats, &mut out[o..o + k]);
+                }
+                self.values(row, src, line, &srcs, |j, plain| {
                     out[o + j] = match plain {
                         Some(raw) => self.checked(src, srcs[j], kinds[j], self.read_value(raw, kinds[j], pats[j])),
                         None => self.value(row, src, line, srcs[j], kinds[j], pats[j]),
                     }
                 });
             });
+            if k > 1 {
+                let byrow = out.to_vec();
+                let n = rows as usize;
+                for (j, col) in out.chunks_exact_mut(n).enumerate() {
+                    col.iter_mut().zip(byrow[j..].iter().step_by(k)).for_each(|(a, b)| *a = *b);
+                }
+            }
             p.add(rows);
-        });
+            out
+        }).collect();
         if p.cancelled() {
             return None;
         }
-        if k == 1 {
-            return Some(if cols.is_empty() { vec![] } else { vec![flat] });
+        if cols.is_empty() {
+            return Some(vec![]);
         }
-        Some((0..k).into_par_iter().map(|j| flat.iter().skip(j).step_by(k).copied().collect()).collect())
+        let column = |j: usize| {
+            let mut v = Vec::with_capacity(n);
+            for block in &blocks {
+                let len = block.len() / k;
+                v.extend_from_slice(&block[j * len..(j + 1) * len]);
+            }
+            v
+        };
+        Some((0..k).into_par_iter().map(column).collect())
     }
 
     /// Gibt für jede Spalte das Feld der Zeile weiter, oder `None`, wenn es einzeln zu lesen ist.
     /// Viele Spalten teilen sich so eine einzige Zerlegung der Zeile.
     #[inline]
-    fn values(&self, src: RowSrc, line: &[u8], cols: &[ColSrc], mut f: impl FnMut(usize, Option<&[u8]>)) {
-        if cols.len() < 8 || !self.rules.is_empty() || (!self.edits.is_empty() && self.edits.contains_key(&src)) {
+    fn values(&self, row: u64, src: RowSrc, line: &[u8], cols: &[ColSrc], mut f: impl FnMut(usize, Option<&[u8]>)) {
+        if cols.len() < 8 {
             return (0..cols.len()).for_each(|j| f(j, None));
         }
+        let edited = if self.edits.is_empty() { None } else { self.edits.get(&src) };
         let offs = split_offsets(line, self.fmt.delim);
         for (j, c) in cols.iter().enumerate() {
             match *c {
+                ColSrc::Orig(_) if edited.is_some_and(|m| m.contains_key(c)) => f(j, None),
                 ColSrc::Orig(i) => {
                     let i = i as usize;
-                    f(j, Some(if i + 1 < offs.len() { &line[offs[i] as usize..offs[i + 1] as usize - 1] } else { b"" }));
+                    let raw = if i + 1 < offs.len() { &line[offs[i] as usize..offs[i + 1] as usize - 1] } else { b"" };
+                    if !self.rules.is_empty() && i + 1 < offs.len() && matches!(src, RowSrc::Orig(_)) && self.rule_hits(raw) {
+                        f(j, Some(self.run_rules(self.decode(raw), row, *c, 0).as_bytes()));
+                    } else {
+                        f(j, Some(raw));
+                    }
                 }
                 ColSrc::Virt(_) => f(j, None),
+            }
+        }
+    }
+
+    /// Viele aufeinanderfolgende Originalspalten, überwiegend Zahlen, lassen sich ohne Zerlegen der Zeile lesen.
+    fn dense(&self, srcs: &[ColSrc], kinds: &[Kind]) -> Option<Dense> {
+        let &[ColSrc::Orig(first), ..] = srcs else { return None };
+        let single: Vec<usize> = (0..kinds.len()).filter(|&j| kinds[j].is_time()).collect();
+        let straight = srcs.iter().enumerate().all(|(j, c)| *c == ColSrc::Orig(first + j as u32));
+        (srcs.len() >= 8 && straight && single.len() * 8 <= srcs.len()).then(|| Dense { first: first as usize, single, rules: self.rule_patterns() })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_row(&self, d: &Dense, row: u64, src: RowSrc, line: &[u8], kinds: &[Kind], pats: &[Option<&Pattern>], out: &mut [f64]) {
+        parse_row_f64(line, self.fmt.delim, self.fmt.decimal, d.first, out);
+        let single = |j: usize, out: &mut [f64]| out[j] = self.value(row, src, line, ColSrc::Orig((d.first + j) as u32), kinds[j], pats[j]);
+        if !self.invalid.of.is_empty() {
+            for (j, v) in out.iter_mut().enumerate() {
+                *v = self.checked(src, ColSrc::Orig((d.first + j) as u32), kinds[j], *v);
+            }
+        }
+        d.single.iter().for_each(|&j| single(j, out));
+        self.patch(d.rules.as_ref(), src, line, d.first..d.first + out.len(), |i| single(i - d.first, out));
+    }
+
+    /// Nennt die Spalten einer Zeile, die eine Ersetzung oder eine Eingabe verändert haben könnte.
+    fn patch(&self, rules: Option<&Patterns>, src: RowSrc, line: &[u8], cols: Range<usize>, mut f: impl FnMut(usize)) {
+        if !self.rules.is_empty() {
+            match rules {
+                Some(p) if !p.any(line) => {}
+                Some(p) => {
+                    let mut hit = vec![];
+                    p.fields(line, &split_offsets(line, self.fmt.delim), &mut hit);
+                    hit.into_iter().filter(|i| cols.contains(i)).for_each(&mut f);
+                }
+                None => cols.clone().for_each(&mut f),
+            }
+        }
+        if let Some(m) = if self.edits.is_empty() { None } else { self.edits.get(&src) } {
+            for c in m.keys() {
+                if let ColSrc::Orig(i) = *c {
+                    if cols.contains(&(i as usize)) {
+                        f(i as usize);
+                    }
+                }
             }
         }
     }
@@ -900,6 +980,7 @@ impl View {
         let block = (1u64 << 22).div_ceil(cols.len().max(1) as u64).clamp(1024, 65536);
         let blocks: Vec<u64> = (0..n.div_ceil(block)).collect();
         let mut out = vec![T::default(); cols.len()];
+        let dense = self.dense(&srcs, &kinds);
         for some in blocks.chunks(rayon::current_num_threads() * 4) {
             let parts: Vec<Vec<T>> = some
                 .par_iter()
@@ -909,8 +990,13 @@ impl View {
                         return acc;
                     }
                     let rows = b * block..((b + 1) * block).min(n);
+                    let mut vals = vec![f64::NAN; if dense.is_some() { cols.len() } else { 0 }];
                     self.for_rows(self.fmt.data_start + rows.start..self.fmt.data_start + rows.end, |row, src, line| {
-                        self.values(src, line, &srcs, |j, plain| {
+                        if let Some(d) = &dense {
+                            self.dense_row(d, row, src, line, &kinds, &pats, &mut vals);
+                            return acc.iter_mut().zip(&vals).for_each(|(a, v)| add(a, *v));
+                        }
+                        self.values(row, src, line, &srcs, |j, plain| {
                             let v = match plain {
                                 Some(raw) => self.checked(src, srcs[j], kinds[j], self.read_value(raw, kinds[j], pats[j])),
                                 None => self.value(row, src, line, srcs[j], kinds[j], pats[j]),
@@ -959,8 +1045,9 @@ impl View {
                 self.read_value(t.as_bytes(), kind, pat)
             }
             ColSrc::Orig(i) => {
-                let raw = nth_field(line, self.fmt.delim, i as usize).unwrap_or(b"");
-                let v = if self.rules.is_empty() {
+                // Fehlende Felder sind keine Zellen; auf sie wirkt keine Ersetzung.
+                let Some(raw) = nth_field(line, self.fmt.delim, i as usize).filter(|_| matches!(src, RowSrc::Orig(_))) else { return self.checked(src, c, kind, f64::NAN) };
+                let v = if self.rules.is_empty() || !self.rule_hits(raw) {
                     self.read_value(raw, kind, pat)
                 } else {
                     self.read_value(self.run_rules(self.decode(raw), row, c, 0).as_bytes(), kind, pat)
@@ -999,7 +1086,7 @@ impl View {
 
     /// Eine Datenzeile als f32 für Heatmap und 3D.
     pub fn row_f32(&self, row: u64, src: RowSrc, line: &[u8], cols: Range<usize>, out: &mut [f32]) {
-        let contiguous = self.cols.is_none() && self.rules.is_empty();
+        let contiguous = self.cols.is_none();
         if contiguous {
             parse_row_f32(line, self.fmt.delim, self.fmt.decimal, cols.start, out);
             if !self.invalid.of.is_empty() {
@@ -1011,28 +1098,27 @@ impl View {
                     }
                 }
             }
-            if let Some(m) = self.edits.get(&src) {
-                for (c, _) in m {
-                    if let ColSrc::Orig(i) = *c {
-                        if cols.contains(&(i as usize)) {
-                            out[i as usize - cols.start] = self.value(row, src, line, *c, Kind::Number, None) as f32;
-                        }
-                    }
-                }
+            if !self.rules.is_empty() || !self.edits.is_empty() {
+                let rules = if self.rules.is_empty() { None } else { self.rule_patterns() };
+                let start = cols.start;
+                self.patch(rules.as_ref(), src, line, cols, |i| {
+                    out[i - start] = self.value(row, src, line, ColSrc::Orig(i as u32), Kind::Number, None) as f32;
+                });
             }
             return;
         }
         let offs = split_offsets(line, self.fmt.delim);
         for (o, col) in out.iter_mut().zip(cols) {
             let c = self.col_src(col);
-            let plain = self.rules.is_empty() && !self.edits.get(&src).is_some_and(|m| m.contains_key(&c));
+            let plain = self.edits.is_empty() || !self.edits.get(&src).is_some_and(|m| m.contains_key(&c));
             *o = match c {
                 ColSrc::Orig(i) if plain => {
                     let i = i as usize;
-                    let v = if i + 1 < offs.len() {
-                        self.to_value(&line[offs[i] as usize..offs[i + 1] as usize - 1], Kind::Number)
+                    let raw = if i + 1 < offs.len() { &line[offs[i] as usize..offs[i + 1] as usize - 1] } else { b"" };
+                    let v = if !self.rules.is_empty() && i + 1 < offs.len() && matches!(src, RowSrc::Orig(_)) && self.rule_hits(raw) {
+                        self.to_value(self.run_rules(self.decode(raw), row, c, 0).as_bytes(), Kind::Number)
                     } else {
-                        f64::NAN
+                        self.to_value(raw, Kind::Number)
                     };
                     self.checked(src, c, Kind::Number, v) as f32
                 }
@@ -1051,42 +1137,106 @@ impl View {
         let n = self.n_rows();
         let low = needle.to_ascii_lowercase();
         let hit = |t: &str| if case { t.contains(needle) } else { t.to_ascii_lowercase().contains(&low) };
-        let mut raw = vec![];
-        super::detect::encode(needle, self.fmt.enc, &mut raw);
-        // Vorfilter auf Rohbytes, sofern der sichtbare Text den Bytes entspricht.
-        let prefilter = self.rules.is_empty() && self.virt.is_empty() && !needle.contains('"');
-        let maybe = |line: &[u8]| {
-            !prefilter
-                || if case {
-                    memchr::memmem::find(line, &raw).is_some()
-                } else {
-                    line.windows(raw.len().max(1)).any(|w| w.eq_ignore_ascii_case(&raw))
-                }
-        };
+        // Der sichtbare Text enthält den Suchtext nur, wenn er schon in der Datei steht oder eine Ersetzung
+        // die Zelle verändert hat. Dann steht dort wenigstens deren Suchtext.
+        let odd = self.odd_rules();
+        let texts = std::iter::once(needle).chain(self.rules.iter().map(|r| r.find.as_str()).filter(|_| !odd));
+        let pats = Patterns::new(texts, self.fmt.enc);
+        let cols = self.n_cols();
+        let place: Option<HashMap<u32, usize>> = self.cols.as_ref().map(|l| {
+            l.iter().enumerate().filter_map(|(k, c)| if let ColSrc::Orig(i) = c { Some((*i, k)) } else { None }).collect()
+        });
+        let virt: Vec<usize> = (0..cols).filter(|&c| matches!(self.col_src(c), ColSrc::Virt(_))).collect();
         p.total.store(n - from.0.min(n), Relaxed);
         let block = 1024u64;
         let mut start = from.0;
         while start < n && !p.cancelled() {
             let blocks: Vec<u64> =
-                (0..rayon::current_num_threads() as u64 * 2).map(|i| start + i * block).filter(|&b| b < n).collect();
+                (0..rayon::current_num_threads() as u64 * 4).map(|i| start + i * block).filter(|&b| b < n).collect();
             let found = blocks.par_iter().find_map_first(|&b| {
                 let mut res = None;
-                self.for_rows(b..(b + block).min(n), |row, src, line| {
-                    if res.is_some() || !(maybe(line) || self.edits.contains_key(&src)) {
-                        return;
+                let mut fields = vec![];
+                for (log, piece) in self.pieces(b..(b + block).min(n)) {
+                    let full = odd || piece.new;
+                    if !full && virt.is_empty() {
+                        // Ohne Vorkommen in den Bytes entfällt schon das Zerlegen in Zeilen.
+                        let bytes = &self.data[self.orig_start(piece.start)..self.orig_start(piece.start + piece.len)];
+                        if !pats.any(bytes) && (self.edits.is_empty() || (0..piece.len).all(|i| !self.edits.contains_key(&RowSrc::Orig(piece.start + i)))) {
+                            continue;
+                        }
                     }
-                    let c0 = if row == from.0 { from.1 } else { 0 };
-                    res = (c0..self.n_cols()).find(|&c| hit(&self.cell(row, c))).map(|c| (row, c));
-                });
+                    self.for_rows(log..log + piece.len, |row, src, line| {
+                        if res.is_some() || p.cancelled() {
+                            return;
+                        }
+                        let c0 = if row == from.0 { from.1 } else { 0 };
+                        if full || self.edits.contains_key(&src) {
+                            let offs = split_offsets(line, self.fmt.delim);
+                            res = (c0..cols).find(|&c| hit(&self.cell_in(row, src, self.cell_col(row, c), line, &offs))).map(|c| (row, c));
+                            return;
+                        }
+                        let meta = row < self.fmt.table_top();
+                        let own = if meta { &[][..] } else { &virt[..] };
+                        let any = pats.any(line);
+                        if !any && own.is_empty() {
+                            return;
+                        }
+                        let offs = if any { split_offsets(line, self.fmt.delim) } else { vec![0] };
+                        fields.clear();
+                        if any {
+                            pats.fields(line, &offs, &mut fields);
+                        }
+                        let seen = fields.iter().filter_map(|&i| if meta { Some(i) } else { place.as_ref().map_or(Some(i), |m| m.get(&(i as u32)).copied()) });
+                        let test = |c: &usize| *c >= c0 && *c < cols && hit(&self.cell_in(row, src, self.cell_col(row, *c), line, &offs));
+                        res = seen.chain(own.iter().copied()).filter(test).min().map(|c| (row, c));
+                    });
+                    if res.is_some() {
+                        break;
+                    }
+                }
+                p.add((b + block).min(n) - b);
                 res
             });
             if found.is_some() {
                 return found;
             }
             start += blocks.len() as u64 * block;
-            p.add(blocks.len() as u64 * block);
         }
         None
+    }
+
+    /// Zelltext aus einer schon zerlegten Zeile
+    fn cell_in(&self, row: u64, src: RowSrc, c: ColSrc, line: &[u8], offs: &[u32]) -> String {
+        match c {
+            ColSrc::Orig(i) if !self.edits.get(&src).is_some_and(|m| m.contains_key(&c)) => {
+                let i = i as usize;
+                let raw = if i + 1 < offs.len() { &line[offs[i] as usize..offs[i + 1] as usize - 1] } else { &b""[..] };
+                // Fehlende Felder sind keine Zellen; auf sie wirkt keine Regel.
+                if i + 1 < offs.len() && matches!(src, RowSrc::Orig(_)) { self.run_rules(self.decode(raw), row, c, 0) } else { String::new() }
+            }
+            _ => self.cell_src(row, src, c),
+        }
+    }
+
+    /// Gibt es Regeln, deren Treffer sich nicht an den Rohbytes erkennen lassen?
+    fn odd_rules(&self) -> bool {
+        self.rules.iter().any(|r| r.find.is_empty() && r.whole_cell)
+    }
+
+    /// Suchtexte der Regeln, oder `None`, wenn jede Zelle einzeln zu prüfen ist
+    pub(super) fn rule_patterns(&self) -> Option<Patterns> {
+        (!self.odd_rules()).then(|| Patterns::new(self.rules.iter().map(|r| r.find.as_str()), self.fmt.enc))
+    }
+
+    /// Könnte eine Ersetzung dieses Feld verändern?
+    #[inline]
+    pub(super) fn rule_hits(&self, raw: &[u8]) -> bool {
+        self.rules.iter().any(|r| {
+            if r.find.is_empty() {
+                return r.whole_cell && (raw.is_empty() || raw == b"\"\"");
+            }
+            !r.find.is_ascii() || r.find.contains('"') || in_field(raw, r.find.as_bytes())
+        })
     }
 
     /// Feldanfänge einer Originalzeile für das Speichern.

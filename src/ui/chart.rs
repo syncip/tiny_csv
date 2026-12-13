@@ -7,10 +7,14 @@ use crate::core::doc::Document;
 use crate::core::job::{Job, Poll};
 use crate::core::view::{Axis, ColSrc};
 use crate::dsp::{self, Step, ZeroRef};
-use eframe::egui::{self, Color32, DragValue, Id, Key, Pos2, Rect, RichText, Ui, vec2};
+use eframe::egui::{self, Color32, DragValue, Id, Key, Rect, RichText, Ui, vec2};
 use egui_plot::{Bar, BarChart, CoordinatesFormatter, Corner, GridMark, Legend, Line, Plot, PlotBounds, PlotPoints, Points};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+mod bestfit;
+mod snap;
+pub use snap::SnapOpts;
 
 type Col = Arc<Vec<f64>>;
 
@@ -115,7 +119,8 @@ fn extremes(y: &[f64], off: usize) -> Option<(usize, usize)> {
 }
 
 type GeoKey = (usize, [u64; 4], [u64; 2], u32, u32, Form);
-type Processed = (Arc<Curve>, Option<String>);
+/// Kurve nach der Vorverarbeitung, dieselbe mit Faktor und Neigung, und ein Fehler
+type Processed = (Arc<Curve>, Arc<Curve>, Option<String>);
 
 pub struct Series {
     id: u64,
@@ -135,14 +140,21 @@ pub struct Series {
     auto_rate: Option<f64>,
     pub dx: f64,
     pub dy: f64,
+    /// Aus dem Best-Fit: Faktor auf die Werte und Neigung je X-Einheit ab dem ersten X
+    pub factor: f64,
+    pub tilt: f64,
     raw: Option<(Col, Col)>,
     raw_rev: u64,
     curve: Option<Arc<Curve>>,
+    /// Wie `curve`, aber ohne Faktor und Neigung
+    plain: Option<Arc<Curve>>,
     pub error: Option<String>,
     job: Option<Job<Processed>>,
     spec: Option<Option<Arc<Curve>>>,
     spec_job: Option<Job<Option<Curve>>>,
     stale: bool,
+    /// Nur Faktor oder Neigung haben sich geändert.
+    bent: bool,
     geo: Option<(GeoKey, Arc<Vec<Vec<[f64; 2]>>>)>,
 }
 
@@ -179,8 +191,13 @@ pub struct Chart {
     moving: bool,
     lock: Lock,
     grabbed: Option<u64>,
-    /// Beim Verschieben an ähnlichen markanten Punkten einrasten
-    snap: bool,
+    pub snap: SnapOpts,
+    /// Gegriffener Messpunkt ohne Verschiebung
+    pin: Option<[f64; 2]>,
+    best: Option<bestfit::BestFit>,
+    pub(super) fit_opts: crate::fit::Options,
+    /// Nach einem Abbruch startet nichts von selbst neu.
+    paused: bool,
     /// Verschiebung laut Maus, ohne Einrasten
     free: [f64; 2],
     stack: Option<Stack>,
@@ -195,7 +212,7 @@ pub struct Chart {
     box_zoom: bool,
     zoom: f32,
     fit_y: bool,
-    #[cfg(test)]
+    /// Sichtbarer Bereich des ersten Diagramms
     last_bounds: [f64; 4],
     pub default_x: HashMap<u64, Axis>,
     loads: Vec<Load>,
@@ -216,7 +233,11 @@ impl Default for Chart {
             moving: false,
             lock: Lock::Free,
             grabbed: None,
-            snap: true,
+            snap: SnapOpts::default(),
+            pin: None,
+            best: None,
+            fit_opts: Default::default(),
+            paused: false,
             free: [0.0; 2],
             stack: None,
             markers: false,
@@ -228,7 +249,6 @@ impl Default for Chart {
             box_zoom: false,
             zoom: 1.0,
             fit_y: false,
-            #[cfg(test)]
             last_bounds: [0.0; 4],
             default_x: HashMap::new(),
             loads: vec![],
@@ -421,17 +441,22 @@ impl Chart {
             auto_rate: None,
             dx: 0.0,
             dy: 0.0,
+            factor: 1.0,
+            tilt: 0.0,
             raw: None,
             raw_rev: 0,
             curve: None,
+            plain: None,
             error: None,
             job: None,
             spec: None,
             spec_job: None,
             stale: false,
+            bent: false,
             geo: None,
         };
         s.update_x(doc);
+        self.paused = false;
         self.next_id += 1;
         self.series.push(s);
         self.fit = true;
@@ -439,6 +464,7 @@ impl Chart {
 
     /// Vorverarbeitung auf die gleiche Spalte der anderen angehakten Dateien übertragen.
     fn propagate(&mut self, i: usize) {
+        self.paused = false;
         let s = &self.series[i];
         let (id, key, steps, rate) = (s.id, s.key.clone(), s.steps.clone(), s.rate);
         let targets = self.targets(s.doc);
@@ -587,6 +613,7 @@ impl Chart {
     }
 
     fn put_x(&mut self, doc: &Document, x: Axis) {
+        self.paused = false;
         self.default_x.insert(doc.id, x);
         for s in self.series.iter_mut().filter(|s| s.doc == doc.id) {
             s.x = x;
@@ -649,6 +676,10 @@ impl Chart {
 
     /// Voreinstellungen für automatische Bildschirmfotos.
     pub fn demo(&mut self, mode: &str) {
+        if mode == "bestfit" {
+            self.fit_opts.scale = true;
+            self.open_fit();
+        }
         self.stack = (mode == "getrennt").then_some(Stack::Unit);
         if mode == "dunkel" {
             for s in &mut self.series {
@@ -675,12 +706,33 @@ impl Chart {
         self.series[i].curve.as_ref()?.bounds.map(|b| b[3])
     }
 
+    /// Bricht alles ab, was gerade läuft. Weiter geht es erst auf Wunsch.
+    pub fn cancel(&mut self) -> Option<&'static str> {
+        if self.cancel_fit() {
+            return Some("Best-Fit abgebrochen.");
+        }
+        if !self.busy() {
+            return None;
+        }
+        let what = if self.loads.is_empty() { "Berechnung abgebrochen." } else { "Laden abgebrochen." };
+        self.loads.clear();
+        for s in &mut self.series {
+            s.stale |= s.job.take().is_some();
+            s.spec_job = None;
+        }
+        self.paused = true;
+        Some(what)
+    }
+
     pub fn busy(&self) -> bool {
-        !self.loads.is_empty() || self.series.iter().any(|s| s.job.is_some() || s.spec_job.is_some())
+        self.fit_busy().is_some() || !self.loads.is_empty() || self.series.iter().any(|s| s.job.is_some() || s.spec_job.is_some())
     }
 
     /// Was gerade geladen oder gerechnet wird.
     pub fn work(&self) -> Option<kit::Busy> {
+        if let Some(b) = self.fit_busy() {
+            return Some(b);
+        }
         if let Some(l) = self.loads.iter().min_by(|a, b| a.job.progress.fraction().total_cmp(&b.job.progress.fraction())) {
             let mut b = kit::Busy::of(&l.job, "Spalten werden geladen");
             b.detail = match self.loads.len() {
@@ -730,6 +782,10 @@ impl Chart {
             }
         }
         self.series.retain(|s| docs.iter().find(|d| d.id == s.doc).is_some_and(|d| (0..d.view.n_cols()).any(|c| d.view.col_src(c) == s.col)));
+        self.series.iter_mut().for_each(Series::collect);
+        if self.paused {
+            return;
+        }
         for d in docs.iter().filter(|d| d.ready()) {
             if self.loads.iter().any(|l| l.doc == d.id) {
                 continue;
@@ -762,7 +818,7 @@ impl Chart {
             });
         }
         for s in &mut self.series {
-            s.update(self.form == Form::Spectrum);
+            s.start(self.form == Form::Spectrum);
         }
     }
 
@@ -864,15 +920,20 @@ impl Chart {
                     self.moving = !self.moving;
                 }
                 kit::column(ui, |ui| {
-                    for (l, icon, n) in [(Lock::X, icons::MOVE_X, "Nur X"), (Lock::Y, icons::FIT_Y, "Nur Y")] {
-                        if kit::small(ui, icon, n, self.lock == l).on_hover_text("Verschieben auf eine Richtung beschränken").clicked() {
-                            self.lock = if self.lock == l { Lock::Free } else { l };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (l, icon, n) in [(Lock::X, icons::MOVE_X, "Nur X"), (Lock::Y, icons::FIT_Y, "Nur Y")] {
+                            if kit::small(ui, icon, n, self.lock == l).on_hover_text("Verschieben auf eine Richtung beschränken").clicked() {
+                                self.lock = if self.lock == l { Lock::Free } else { l };
+                            }
                         }
-                    }
-                    let hint = "Rastet ein, wenn Spitzen, Täler oder Knicke zweier Kurven nah beieinanderliegen und ähnlich aussehen. \
-                                Mit gedrückter Alt-Taste ziehst du kurz ohne Einrasten.";
-                    if kit::small(ui, icons::SNAP, "Einrasten", self.snap).on_hover_text(hint).clicked() {
-                        self.snap = !self.snap;
+                    });
+                    let hint = "Woran Kurven beim Verschieben einrasten: Messpunkte, Anfang und Ende, Spitzen und Knicke";
+                    let b = kit::small(ui, icons::SNAP, "Einrasten ⏷", self.snap.on).on_hover_text(hint);
+                    kit::panel(&b, "einrasten", |ui| self.snap.ui(ui));
+                    let can = self.fittable();
+                    if bestfit::button(ui, self.best.is_some(), can) {
+                        if self.best.is_some() { self.close_fit(false) } else { self.open_fit() }
                     }
                 });
             });
@@ -894,7 +955,7 @@ impl Chart {
     }
 
     /// Wie viele Messpunkte im Ausschnitt liegen und wie sie gezeichnet sind.
-    pub fn strip(&self, ui: &mut Ui) {
+    pub fn strip(&mut self, ui: &mut Ui) {
         let [all, seen, drawn] = self.counts;
         let n = super::app::thousands;
         kit::row(ui, |ui| {
@@ -903,6 +964,13 @@ impl Chart {
                 return;
             }
             let loading = self.series.iter().any(|s| self.visible(s) && s.unsettled(self.form));
+            if self.paused && loading {
+                kit::warn(ui, "Abgebrochen. Das Diagramm ist nicht vollständig.");
+                if ui.button("Fortsetzen").clicked() {
+                    self.paused = false;
+                }
+                return;
+            }
             let green = Color32::from_rgb(0x2e, 0x9e, 0x5b);
             let blue = kit::of(ui).accent;
             let (color, text) = match self.form {
@@ -957,7 +1025,7 @@ impl Chart {
                         if kit::icon(ui, eye, false).on_hover_text("Kurve ein- oder ausblenden").clicked() {
                             s.visible = !s.visible;
                         }
-                        let busy = s.job.is_some() || s.curve.is_none();
+                        let busy = s.job.is_some() || (s.curve.is_none() && !self.paused);
                         if kit::entry(ui, label, self.selected == Some(s.id), if busy { 50.0 } else { 28.0 }).clicked() {
                             self.selected = Some(s.id);
                         }
@@ -1045,8 +1113,8 @@ impl Chart {
                 }
                 let s = &self.series[i];
                 if let Some(c) = &s.curve {
-                    let can = (!s.steps.is_empty() || s.dy != 0.0) && s.error.is_none();
-                    let hint = "Schreibt das Ergebnis samt Verschiebung in Y in die Tabelle. Die Verschiebung in X bleibt eine reine Anzeigeoption.";
+                    let can = (!s.steps.is_empty() || s.place()[1..] != [0.0, 1.0, 0.0]) && s.error.is_none();
+                    let hint = "Schreibt das Ergebnis samt Verschiebung in Y, Faktor und Neigung in die Tabelle. Die Verschiebung in X bleibt eine reine Anzeigeoption.";
                     if kit::buttons(ui, &[("Als neue Spalte übernehmen", hint, can)]).is_some() {
                         req = Some(Request::AddColumn {
                             doc: s.doc,
@@ -1077,24 +1145,24 @@ impl Chart {
                         }
                     });
                 }
-                if !others.is_empty() {
-                    let mut target = None;
-                    let b = kit::wide(ui, egui::Button::new("Ausrichten an ⏷"));
-                    kit::menu(&b, |ui| {
-                        for (id, name) in &others {
-                            ui.menu_button(name, |ui| {
-                                for (n, x, y) in [("in X und Y", true, true), ("nur in X", true, false), ("nur in Y", false, true)] {
-                                    if ui.button(n).clicked() {
-                                        target = Some((*id, x, y));
-                                    }
-                                }
-                            });
+                let more = [
+                    ("Faktor", "Streckt die Werte, bevor sie verschoben werden", 1.0, 2, 0.001),
+                    ("Neigung", "Zuschlag je X-Einheit, gerechnet ab dem ersten X", 0.0, 3, wy / wx.max(1e-300) / 1000.0),
+                ];
+                for (n, hint, none, k, step) in more {
+                    let mut p = s.place();
+                    kit::prop_w(ui, 60.0, n, hint, |ui| {
+                        let room = vec2(ui.available_width() - 28.0, kit::ROW - 2.0);
+                        ui.add_sized(room, super::num(&mut p[k]).speed(step.max(1e-12)).max_decimals(9));
+                        if kit::icon(ui, icons::RESET, false).on_hover_text("Zurücksetzen").clicked() {
+                            p[k] = none;
                         }
                     });
-                    b.on_hover_text("Findet die Verschiebung, bei der sich die Kurvenformen am besten decken.");
-                    if let Some((id, x, y)) = target {
-                        self.align(i, id, x, y);
-                    }
+                    s.set_place(p);
+                }
+                let can = self.fittable();
+                if kit::buttons(ui, &[("Best-Fit …", "Findet die Lage, in der sich zwei Kurven am besten decken.", can)]).is_some() {
+                    self.open_fit();
                 }
             });
             let s = &self.series[i];
@@ -1133,30 +1201,6 @@ impl Chart {
             self.propagate(i);
         }
         req
-    }
-
-    fn align(&mut self, i: usize, reference: u64, in_x: bool, in_y: bool) {
-        let Some(r) = self.series.iter().find(|s| s.id == reference) else { return };
-        let (Some(a), Some(b)) = (r.curve.clone(), self.series[i].curve.clone()) else { return };
-        let (rx, ry) = (r.dx, r.dy);
-        let s = &mut self.series[i];
-        s.error = None;
-        if in_x {
-            match dsp::align_x(&a.x, &a.y, &b.x, &b.y) {
-                Some(dx) => s.dx = dx + rx,
-                None => {
-                    s.error = Some("Ausrichten braucht bei beiden Kurven steigende X-Werte.".into());
-                    return;
-                }
-            }
-        }
-        if in_y {
-            match dsp::align_y(&a.x, &a.y, &b.x, &b.y, s.dx - rx) {
-                Some(dy) => s.dy = dy + ry,
-                None => s.error = Some("Die Kurven überlappen sich in X nicht.".into()),
-            }
-        }
-        self.fit = true;
     }
 
     // ---- Diagramm --------------------------------------------------------------------
@@ -1365,7 +1409,6 @@ impl Chart {
             }
         });
         self.counts = std::array::from_fn(|i| self.counts[i] + counts[i]);
-        #[cfg(test)]
         if k == 0 {
             let b = out.transform.bounds();
             self.last_bounds = [b.min()[0], b.max()[0], b.min()[1], b.max()[1]];
@@ -1383,13 +1426,15 @@ impl Chart {
             let t = &out.transform;
             if r.drag_started_by(egui::PointerButton::Primary) {
                 let at = ui.input(|i| i.pointer.press_origin());
-                self.grabbed = at.and_then(|p| self.nearest(group, t, p));
+                (self.grabbed, self.pin) = at.and_then(|p| self.nearest(group, t, p)).unzip();
                 if self.grabbed.is_some() {
                     self.selected = self.grabbed;
                 }
             }
             if r.dragged_by(egui::PointerButton::Primary) {
-                let d = r.drag_delta();
+                // Die ersten Bildpunkte verbraucht die Erkennung des Ziehens; ohne sie hinge die Kurve dem Zeiger nach.
+                let whole = || ui.input(|i| Some(i.pointer.latest_pos()? - i.pointer.press_origin()?));
+                let d = if r.drag_started() { whole().unwrap_or(r.drag_delta()) } else { r.drag_delta() };
                 let v = t.dvalue_dpos();
                 if let Some(i) = self.series.iter().position(|s| Some(s.id) == self.grabbed) {
                     let old = [self.series[i].dx, self.series[i].dy];
@@ -1403,16 +1448,16 @@ impl Chart {
                         self.free[1] += d.y as f64 * v[1];
                     }
                     let free = [self.free[0] - old[0], self.free[1] - old[1]];
-                    let hit = if self.snap && !ui.input(|i| i.modifiers.alt) { self.snap(group, i, t, free) } else { None };
+                    let hit = if self.snap.on && !ui.input(|i| i.modifiers.alt) { self.snap(group, i, t, free, self.pin) } else { None };
                     let mut to = self.free;
-                    if let Some((by, at)) = hit {
+                    if let Some(h) = hit {
                         if self.lock != Lock::Y {
-                            to[0] += by[0];
+                            to[0] += h.by[0];
                         }
                         if self.lock != Lock::X {
-                            to[1] += by[1];
+                            to[1] += h.by[1];
                         }
-                        let p = t.position_from_point(&egui_plot::PlotPoint::new(at[0], at[1]));
+                        let p = t.position_from_point(&egui_plot::PlotPoint::new(h.at[0], h.at[1]));
                         let c = ui.visuals().strong_text_color();
                         ui.painter().with_clip_rect(*t.frame()).circle_stroke(p, 8.0, egui::Stroke::new(2.0, c));
                     }
@@ -1433,60 +1478,6 @@ impl Chart {
         if out.response.drag_stopped() {
             self.grabbed = None;
         }
-    }
-
-    /// Sucht zur frei gezogenen Kurve `i` den nächsten ähnlichen markanten Punkt einer anderen Kurve.
-    /// `by`: Abstand der freien Lage von der gezeichneten. Liefert Korrektur und Einrastpunkt.
-    fn snap(&self, group: &[usize], i: usize, t: &egui_plot::PlotTransform, by: [f64; 2]) -> Option<([f64; 2], [f64; 2])> {
-        const REACH: f32 = 14.0;
-        let geo = |i: usize| self.series[i].geo.as_ref().filter(|_| self.form == Form::Line).map(|g| features(&g.1, t));
-        let mine = geo(i)?;
-        let mut best: Option<(f32, [f64; 2], [f64; 2])> = None;
-        for other in group.iter().filter(|o| **o != i).filter_map(|&o| geo(o)) {
-            for (a, b) in mine.iter().flat_map(|a| other.iter().map(move |b| (a, b))) {
-                // Ähnlich heißt: Die Kurve kommt und geht in fast derselben Richtung.
-                let like = a.dir[0].dot(b.dir[0]).min(a.dir[1].dot(b.dir[1]));
-                if like < 0.85 {
-                    continue;
-                }
-                let gap = [b.at[0] - a.at[0] - by[0], b.at[1] - a.at[1] - by[1]];
-                let px = t.dpos_dvalue();
-                let d = vec2((gap[0] * px[0]) as f32, (gap[1] * px[1]) as f32);
-                let far = match self.lock {
-                    Lock::Free => d.length(),
-                    Lock::X if d.y.abs() < 120.0 => d.x.abs(),
-                    Lock::Y if d.x.abs() < 120.0 => d.y.abs(),
-                    _ => continue,
-                };
-                let score = far + 10.0 * (1.0 - like);
-                if far < REACH && best.is_none_or(|b| score < b.0) {
-                    best = Some((score, gap, b.at));
-                }
-            }
-        }
-        best.map(|b| (b.1, b.2))
-    }
-
-    /// Kurve, deren gezeichnete Linie dem Zeiger am nächsten liegt.
-    fn nearest(&self, group: &[usize], t: &egui_plot::PlotTransform, p: Pos2) -> Option<u64> {
-        let dist = |s: &Series| -> f32 {
-            let Some((_, geo)) = &s.geo else { return f32::INFINITY };
-            let at = |q: &[f64; 2]| t.position_from_point(&egui_plot::PlotPoint::new(q[0], q[1]));
-            let mut best = f32::INFINITY;
-            for part in geo.iter() {
-                for w in part.windows(2) {
-                    let (a, b) = (at(&w[0]), at(&w[1]));
-                    let ab = b - a;
-                    let f = if ab.length_sq() > 0.0 { ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
-                    best = best.min((a + ab * f - p).length());
-                }
-                if let [q] = &part[..] {
-                    best = best.min((at(q) - p).length());
-                }
-            }
-            best
-        };
-        group.iter().map(|&i| &self.series[i]).map(|s| (dist(s), s.id)).filter(|d| d.0.is_finite()).min_by(|a, b| a.0.total_cmp(&b.0)).map(|d| d.1)
     }
 }
 
@@ -1511,7 +1502,7 @@ impl Series {
     }
 
     fn unsettled(&self, form: Form) -> bool {
-        self.raw.is_none() || self.stale || self.job.is_some() || self.curve.is_none() || (form == Form::Spectrum && self.spec.is_none())
+        self.raw.is_none() || self.stale || self.bent || self.job.is_some() || self.curve.is_none() || (form == Form::Spectrum && self.spec.is_none())
     }
 
     /// Kleinster und größter Wert im sichtbaren X-Bereich.
@@ -1534,12 +1525,13 @@ impl Series {
         }
     }
 
-    fn update(&mut self, spectrum: bool) {
+    /// Nimmt fertige Ergebnisse entgegen.
+    fn collect(&mut self) {
         if let Some(j) = &self.job {
             match j.poll() {
                 Poll::Pending => {}
-                Poll::Ready((c, e)) => {
-                    self.curve = Some(c);
+                Poll::Ready((plain, c, e)) => {
+                    (self.plain, self.curve) = (Some(plain), Some(c));
                     (self.spec, self.spec_job) = (None, None);
                     self.error = e;
                     self.job = None;
@@ -1555,25 +1547,47 @@ impl Series {
             Some(Poll::Failed) => (self.spec, self.spec_job) = (Some(None), None),
             _ => {}
         }
-        if let (true, None, None, Some(c)) = (spectrum && !self.stale && self.job.is_none(), &self.spec, &self.spec_job, &self.curve) {
+    }
+
+    /// Startet, was noch zu rechnen ist.
+    fn start(&mut self, spectrum: bool) {
+        if let (true, None, None, Some(c)) = (spectrum && !self.stale && !self.bent && self.job.is_none(), &self.spec, &self.spec_job, &self.curve) {
             let (c, rate) = (c.clone(), self.rate.or(self.auto_rate).unwrap_or(f64::NAN));
             self.spec_job = Some(Job::spawn("Spektrum", move |_| dsp::spectrum(&c.y, rate).map(|(f, a)| Curve::new(Arc::new(f), Arc::new(a)))));
         }
+        let (factor, tilt) = (self.factor, self.tilt);
+        let bend = move |c: Arc<Curve>| {
+            if factor == 1.0 && tilt == 0.0 {
+                return c;
+            }
+            let x0 = crate::fit::origin(&c.x);
+            let y = c.x.iter().zip(&c.y[..]).map(|(x, y)| factor * y + if tilt == 0.0 { 0.0 } else { tilt * (x - x0) }).collect();
+            Arc::new(Curve::new(c.x.clone(), Arc::new(y)))
+        };
         if self.stale {
             if let Some((x, y)) = self.raw.clone() {
-                self.stale = false;
+                (self.stale, self.bent) = (false, false);
                 let steps = self.steps.clone();
                 let rate = self.rate.or(self.auto_rate).unwrap_or(f64::NAN);
                 self.job = Some(Job::spawn("Kurve berechnen", move |p| {
-                    if steps.is_empty() {
-                        return (Arc::new(Curve::new(x, y)), None);
+                    let mut v = y.clone();
+                    let mut error = None;
+                    if !steps.is_empty() {
+                        let mut own = (*y).clone();
+                        match dsp::apply_in(&x, &mut own, &steps, rate, p) {
+                            Ok(()) => v = Arc::new(own),
+                            Err(e) => error = Some(e),
+                        }
                     }
-                    let mut v = (*y).clone();
-                    match dsp::apply_in(&x, &mut v, &steps, rate, p) {
-                        Ok(()) => (Arc::new(Curve::new(x, Arc::new(v))), None),
-                        Err(e) => (Arc::new(Curve::new(x, y)), Some(e)),
-                    }
+                    let plain = Arc::new(Curve::new(x, v));
+                    (plain.clone(), bend(plain), error)
                 }));
+            }
+        } else if self.bent && self.job.is_none() {
+            if let Some(plain) = self.plain.clone() {
+                self.bent = false;
+                let error = self.error.clone();
+                self.job = Some(Job::spawn("Kurve berechnen", move |_| (plain.clone(), bend(plain), error)));
             }
         }
     }
@@ -1607,60 +1621,6 @@ struct View {
     fit: bool,
     fit_y: bool,
     zoom: f32,
-}
-
-/// Markanter Punkt einer gezeichneten Linie: Spitze, Tal oder Knick.
-struct Feature {
-    at: [f64; 2],
-    /// Richtung davor und danach am Bildschirm
-    dir: [egui::Vec2; 2],
-}
-
-/// Vereinfacht die Linie auf wenige Strecken (Douglas-Peucker) und nimmt deren deutliche Ecken.
-/// Rauschen unter der Toleranz fällt dabei weg.
-fn features(parts: &[Vec<[f64; 2]>], t: &egui_plot::PlotTransform) -> Vec<Feature> {
-    const TOLERANCE: f32 = 5.0;
-    let mut out = vec![];
-    for part in parts {
-        let p: Vec<Pos2> = part.iter().map(|q| t.position_from_point(&egui_plot::PlotPoint::new(q[0], q[1]))).collect();
-        if p.len() < 3 {
-            continue;
-        }
-        let mut keep = vec![0, p.len() - 1];
-        let mut todo = vec![(0, p.len() - 1)];
-        while let Some((a, b)) = todo.pop() {
-            let ab = p[b] - p[a];
-            let off = |i: usize| {
-                let v = p[i] - p[a];
-                let f = if ab.length_sq() > 0.0 { (v.dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
-                (v - ab * f).length()
-            };
-            let far = (a + 1..b).map(|i| (off(i), i)).max_by(|x, y| x.0.total_cmp(&y.0));
-            if let Some((_, i)) = far.filter(|f| f.0 > TOLERANCE) {
-                keep.push(i);
-                todo.extend([(a, i), (i, b)]);
-            }
-        }
-        keep.sort();
-        for w in keep.windows(3) {
-            let (a, mut i, b) = (w[0], w[1], w[2]);
-            let (before, after) = (p[i] - p[a], p[b] - p[i]);
-            if before.length() < 8.0 || after.length() < 8.0 {
-                continue;
-            }
-            let dir = [before.normalized(), after.normalized()];
-            if dir[0].dot(dir[1]) > 0.9 {
-                continue;
-            }
-            // Bei runden Spitzen und Tälern zählt der wahre Scheitel.
-            if before.y * after.y < 0.0 {
-                let up = before.y < 0.0;
-                i = (a..=b).min_by(|&x, &y| if up { p[x].y.total_cmp(&p[y].y) } else { p[y].y.total_cmp(&p[x].y) }).unwrap();
-            }
-            out.push(Feature { at: part[i], dir });
-        }
-    }
-    out
 }
 
 /// Reduziert eine Kurve auf das, was am Bildschirm unterscheidbar ist. Extremwerte bleiben erhalten.

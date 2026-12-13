@@ -385,6 +385,18 @@ pub fn nth_field(line: &[u8], delim: u8, n: usize) -> Option<&[u8]> {
 /// Parst eine ganze Zeile numerisch nach `out`; fehlende und ungültige Werte werden `NaN`.
 /// `first` ist das erste Feld, das nach `out[0]` geschrieben wird.
 pub fn parse_row_f32(line: &[u8], delim: u8, dec: u8, first: usize, out: &mut [f32]) {
+    parse_row(line, delim, dec, first, out, f32::NAN, 18, |v| v as f32)
+}
+
+/// Wie `parse_row_f32` in voller Genauigkeit
+pub fn parse_row_f64(line: &[u8], delim: u8, dec: u8, first: usize, out: &mut [f64]) {
+    parse_row(line, delim, dec, first, out, f64::NAN, 15, |v| v)
+}
+
+/// Bis `digits` Ziffern gilt der schnelle Weg als genau genug.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn parse_row<T: Copy>(line: &[u8], delim: u8, dec: u8, first: usize, out: &mut [T], nan: T, digits: usize, to: impl Fn(f64) -> T) {
     let mut filled = 0;
     let begin = if first == 0 {
         Some(line)
@@ -394,7 +406,7 @@ pub fn parse_row_f32(line: &[u8], delim: u8, dec: u8, first: usize, out: &mut [f
     } else {
         for_fields(line, delim, |i, f| {
             if i >= first && i - first < out.len() {
-                out[i - first] = parse_num(f, dec).map_or(f32::NAN, |v| v as f32);
+                out[i - first] = parse_num(f, dec).map_or(nan, &to);
                 filled = i - first + 1;
             }
             i + 1 < first + out.len()
@@ -403,8 +415,8 @@ pub fn parse_row_f32(line: &[u8], delim: u8, dec: u8, first: usize, out: &mut [f
     };
     if let Some(mut s) = begin {
         while filled < out.len() {
-            let (v, used) = parse_prefix(s, delim, dec);
-            out[filled] = v;
+            let (v, used) = parse_prefix(s, delim, dec, digits);
+            out[filled] = to(v);
             filled += 1;
             if used >= s.len() {
                 break;
@@ -412,12 +424,12 @@ pub fn parse_row_f32(line: &[u8], delim: u8, dec: u8, first: usize, out: &mut [f
             s = &s[used + 1..];
         }
     }
-    out[filled..].fill(f32::NAN);
+    out[filled..].fill(nan);
 }
 
 /// Zahl am Anfang von `s` bis zum Trennzeichen. Rückgabe: Wert und Position des Trenners.
 #[inline(always)]
-fn parse_prefix(s: &[u8], delim: u8, dec: u8) -> (f32, usize) {
+fn parse_prefix(s: &[u8], delim: u8, dec: u8, most: usize) -> (f64, usize) {
     let mut i = 0;
     let neg = s.first() == Some(&b'-');
     if neg {
@@ -441,12 +453,12 @@ fn parse_prefix(s: &[u8], delim: u8, dec: u8) -> (f32, usize) {
         digits += frac;
     }
     let at_end = i >= s.len() || s[i] == delim;
-    if at_end && digits > 0 && digits <= 18 {
-        let v = (mant as f64 / POW10[frac.min(22)]) as f32;
+    if at_end && digits > 0 && digits <= most {
+        let v = mant as f64 / POW10[frac.min(22)];
         return (if neg { -v } else { v }, i);
     }
     let end = field_end(s, 0, delim);
-    (parse_num(&s[..end], dec).map_or(f32::NAN, |v| v as f32), end)
+    (parse_num(&s[..end], dec).unwrap_or(f64::NAN), end)
 }
 
 #[cfg(test)]

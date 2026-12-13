@@ -421,6 +421,117 @@ fn einrasten_an_knicken() {
     assert!(moved.iter().any(|x| (x + 20.0).abs() > 0.3 && x.abs() > 0.3), "{moved:?}");
 }
 
+/// Zwei Punktreihen in einem Diagramm, die zweite mit eigenem Versatz
+fn punkte(f: impl Fn(f64) -> (f64, f64)) -> String {
+    (0..30).fold("X;Rot;Blau\n".into(), |s, i| {
+        let (a, b) = f(i as f64);
+        s + &format!("{i};{a:.4};{b:.4}\n").replace('.', ",")
+    })
+}
+
+/// Bildschirmort eines Punkts im Testdiagramm
+fn ort(v: [f64; 4], x: f64, y: f64) -> Pos2 {
+    pos2(68.0 + ((x - v[0]) / (v[1] - v[0])) as f32 * 932.0, ((v[3] - y) / (v[3] - v[2])) as f32 * 666.2)
+}
+
+#[test]
+fn einrasten_an_punkten_und_enden() {
+    use super::chart::Form;
+    // Streuende Werte ohne ähnliche Formen: Nur Punkte und Enden können einrasten.
+    let wild = |i: f64| ((i * 12.9898).sin() * 43758.5453).rem_euclid(1.0) * 10.0;
+    let (_t, d) = doc(&punkte(|i| (wild(i), 30.0 + wild(i + 100.0))));
+    let mut c = Chart::default();
+    let mut b = Bench::new();
+    c.form = Form::Scatter;
+    c.update(&[&d]);
+    c.toggle(&[&d], d.id, 1);
+    c.toggle(&[&d], d.id, 2);
+    settle(&mut b, &mut c, &d);
+    let v = c.shown_bounds();
+    let (blau, rot) = (|i: f64| 30.0 + wild(i + 100.0), wild);
+    // Siebter blauer Punkt auf den zwölften roten, sechs Bildpunkte daneben losgelassen
+    let (from, to) = (ort(v, 7.0, blau(7.0)), ort(v, 12.0, rot(12.0)));
+    b.drag(from, to + vec2(5.0, -4.0), Modifiers::SHIFT, &mut |ui| c.show(ui, &[&d], false));
+    let s = &c.series[1];
+    assert!((s.dx - 5.0).abs() < 1e-3 && (s.dy - (rot(12.0) - blau(7.0))).abs() < 1e-3, "{} {}", s.dx, s.dy);
+
+    // Ohne Messpunkte als Ziel bleiben die Enden: erster auf ersten Punkt.
+    c.series[1].dx = 0.0;
+    c.series[1].dy = 0.0;
+    c.snap.points = false;
+    settle(&mut b, &mut c, &d);
+    let v = c.shown_bounds();
+    let by = ort(v, 0.0, rot(0.0)) - ort(v, 0.0, blau(0.0));
+    let from = ort(v, 7.0, blau(7.0));
+    b.drag(from, from + by + vec2(-6.0, 5.0), Modifiers::SHIFT, &mut |ui| c.show(ui, &[&d], false));
+    let s = &c.series[1];
+    assert!(s.dx.abs() < 1e-3 && (s.dy - (rot(0.0) - blau(0.0))).abs() < 1e-3, "{} {}", s.dx, s.dy);
+
+    // Eine kleinere Fangweite lässt die Kurve dort liegen, wo die Maus sie ablegt.
+    c.snap.reach = 4.0;
+    let from = ort(v, 7.0, blau(7.0) + s.dy);
+    b.drag(from, from + vec2(-6.0, 5.0), Modifiers::SHIFT, &mut |ui| c.show(ui, &[&d], false));
+    assert!(c.series[1].dx.abs() > 1e-3);
+}
+
+#[test]
+fn best_fit_mit_vorschau() {
+    let form = |x: f64| (x * 0.4).sin() * 3.0 + (-(x - 14.0).powi(2) / 4.0).exp() * 5.0;
+    let (_t, d) = doc(&punkte(|i| (form(i), form(i + 2.5) / 2.0 + 20.0)));
+    let mut c = Chart::default();
+    let mut b = Bench::new();
+    c.update(&[&d]);
+    c.toggle(&[&d], d.id, 1);
+    assert!(!c.fittable());
+    c.toggle(&[&d], d.id, 2);
+    settle(&mut b, &mut c, &d);
+    c.fit_opts.scale = true;
+    let wait = |b: &mut Bench, c: &mut Chart| {
+        for _ in 0..40 {
+            c.update(&[&d]);
+            b.frame(vec![], Modifiers::NONE, &mut |ui| {
+                c.show(ui, &[&d], false);
+                c.windows(ui.ctx(), &[&d]);
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!c.busy());
+    };
+    for keep in [false, true] {
+        c.open_fit();
+        wait(&mut b, &mut c);
+        let s = &c.series[1];
+        assert!((s.dx - 2.5).abs() < 0.1 && (s.factor - 2.0).abs() < 0.1, "{} {}", s.dx, s.factor);
+        // Die gezeichnete Kurve trägt den Faktor, die rohen Werte bleiben.
+        let span = |i: usize| c.series[i].limits().map(|b| b[3] - b[2]).unwrap();
+        assert!((span(1) / span(0) - 1.0).abs() < 0.1, "{} {}", span(1), span(0));
+        c.close_fit(keep);
+        wait(&mut b, &mut c);
+        let s = &c.series[1];
+        assert_eq!((s.dx != 0.0, s.factor != 1.0), (keep, keep));
+    }
+}
+
+#[test]
+fn abgebrochenes_laden_wartet_auf_fortsetzen() {
+    let (_t, d) = doc(&kurve());
+    let mut c = Chart::default();
+    let mut b = Bench::new();
+    c.update(&[&d]);
+    c.toggle(&[&d], d.id, 1);
+    c.update(&[&d]);
+    assert!(c.busy() && c.cancel().is_some());
+    for _ in 0..5 {
+        c.update(&[&d]);
+    }
+    assert!(!c.busy() && c.max_y(0).is_none());
+    assert!(c.cancel().is_none());
+    // Eine andere X-Achse rechnet wieder.
+    c.set_x(&[&d], d.id, Axis::Row);
+    settle(&mut b, &mut c, &d);
+    assert_eq!(c.max_y(0), Some(1998.0));
+}
+
 #[test]
 fn ausfuellkaestchen_ziehen_und_doppelklicken() {
     let (_t, mut d) = doc(&kurve());

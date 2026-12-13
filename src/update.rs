@@ -133,6 +133,15 @@ impl Updater {
         restart
     }
 
+    /// Bricht Suche oder Herunterladen ab.
+    pub fn cancel(&mut self) -> bool {
+        let on = self.busy();
+        if on {
+            self.state = State::Idle;
+        }
+        on
+    }
+
     pub fn apply(&mut self) {
         if let State::Ready(u) = &self.state {
             let res = manager().and_then(|m| m.apply_updates_and_restart(&u.TargetFullRelease).map_err(|e| e.to_string()));

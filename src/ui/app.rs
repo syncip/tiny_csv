@@ -1,8 +1,9 @@
 //! Anwendungsrahmen: Dateien, Werkzeugleisten, Dialoge, Hintergrundaufgaben.
 
-use super::chart::{Chart, Request};
+use super::chart::{Chart, Request, SnapOpts};
 use super::gpu::Renderer;
 use super::import::{self, Import, Profile, ReadAs};
+use super::monitor::Monitor;
 use super::surface::Surface;
 use super::table::{self, Action, TableState};
 use super::{icons, kit};
@@ -38,11 +39,13 @@ struct Settings {
     at_end: bool,
     /// Gemerkte Einleseeinstellungen je Aufbau
     profiles: HashMap<String, Profile>,
+    /// Woran Kurven beim Verschieben einrasten
+    snap: SnapOpts,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { recent: vec![], auto_update: true, at_end: false, profiles: HashMap::new() }
+        Self { recent: vec![], auto_update: true, at_end: false, profiles: HashMap::new(), snap: SnapOpts::default() }
     }
 }
 
@@ -58,11 +61,23 @@ struct Open {
     units: Option<Vec<(String, String)>>,
     invalid: Option<Vec<(Invalid, Vec<String>)>>,
     calc: Option<(u64, Job<Option<Results>>)>,
+    /// Stand, dessen Formeln auf Wunsch nicht gerechnet werden
+    calc_off: Option<u64>,
 }
 
 impl Open {
     fn new(doc: Document) -> Self {
-        Self { doc, table: TableState::default(), surface: None, signature: None, types: None, units: None, invalid: None, calc: None }
+        Self {
+            doc,
+            table: TableState::default(),
+            surface: None,
+            signature: None,
+            types: None,
+            units: None,
+            invalid: None,
+            calc: None,
+            calc_off: None,
+        }
     }
 }
 
@@ -192,6 +207,7 @@ pub struct App {
     gpu: Option<(u64, Renderer)>,
     settings: Settings,
     updater: Updater,
+    monitor: Monitor,
     col_filter: String,
 
     opening: Vec<Job<(PathBuf, Result<Document, String>)>>,
@@ -300,6 +316,17 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>, script: Option<Script>) -> Self {
         kit::style(&cc.egui_ctx);
         let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "einstellungen")).unwrap_or_default();
+        let mut app = Self::with(settings, script);
+        if app.settings.auto_update && app.script.is_none() {
+            app.updater.check();
+        }
+        for f in files {
+            app.open_path(&f);
+        }
+        app
+    }
+
+    fn with(settings: Settings, script: Option<Script>) -> Self {
         let mut sys = sysinfo::System::new().ok();
         let total = sys.as_mut().map_or(16_000_000_000, |s| {
             s.refresh_memory();
@@ -307,11 +334,14 @@ impl App {
         });
         // Übersicht braucht 12 Byte je Zelle: höchstens rund 1,5 % des Arbeitsspeichers.
         let budget = (total / 1000) as usize;
-        let mut app = Self {
+        let mut chart = Chart::default();
+        chart.snap = settings.snap.clone();
+        Self {
             open: vec![],
             active: 0,
             mode: Mode::Table,
-            chart: Chart::default(),
+            chart,
+            monitor: Monitor::default(),
             split: false,
             gpu: None,
             updater: Updater::default(),
@@ -334,14 +364,7 @@ impl App {
             shots: mpsc::channel(),
             budget: budget.clamp(8_000_000, 64_000_000),
             script,
-        };
-        if app.settings.auto_update && app.script.is_none() {
-            app.updater.check();
         }
-        for f in files {
-            app.open_path(&f);
-        }
-        app
     }
 
     fn say(&mut self, s: impl Into<String>) {
@@ -404,6 +427,7 @@ impl App {
             return;
         }
         if d.calc_pending() {
+            self.open[i].calc_off = None;
             self.fail("Die Formeln werden noch gerechnet. Bitte gleich noch einmal speichern.");
             return;
         }
@@ -580,7 +604,7 @@ impl App {
                     _ => o.calc = None,
                 }
             }
-            if o.doc.calc_pending() && o.calc.is_none() {
+            if o.doc.calc_pending() && o.calc.is_none() && o.calc_off != Some(o.doc.revision) {
                 let v = o.doc.view.clone();
                 o.calc = Some((o.doc.revision, Job::spawn("Formeln", move |p| heavy(|| calc::run(v, p)))));
             }
@@ -609,6 +633,7 @@ impl App {
     fn saved(&mut self, s: SaveDone) {
         let name = s.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         match s.result {
+            Err(e) if e == "Abgebrochen" => self.say("Speichern abgebrochen. Die vorhandene Datei ist unverändert."),
             Err(e) => self.fail(format!("Speichern fehlgeschlagen: {e}. Das Original ist unverändert.")),
             Ok(left) => {
                 self.leftovers.extend(left);
@@ -949,6 +974,51 @@ impl App {
         });
     }
 
+    /// Bricht die Arbeit ab, die `work` anzeigt. Liefert, ob es etwas abzubrechen gab.
+    fn abort(&mut self) -> bool {
+        let i = self.pos(self.active);
+        if let Some(j) = &self.saving {
+            // Die Meldung kommt, sobald das Schreiben wirklich steht.
+            j.progress.cancel();
+            return true;
+        }
+        let mut what = None;
+        if !self.computing.is_empty() {
+            self.computing.clear();
+            what = Some("Berechnung abgebrochen.");
+        } else if self.find.job.take().is_some() {
+            self.find.wrapped = false;
+            what = Some("Suche abgebrochen.");
+        } else if !self.opening.is_empty() {
+            self.opening.clear();
+            what = Some("Öffnen abgebrochen.");
+        } else if let Some(i) = i.filter(|i| !self.open[*i].doc.ready()) {
+            self.close(self.open[i].doc.id);
+            what = Some("Einlesen abgebrochen. Die Datei ist wieder geschlossen.");
+        }
+        if what.is_none() {
+            what = match self.mode {
+                Mode::Table => None,
+                Mode::Chart => self.chart.cancel(),
+                Mode::Heatmap | Mode::Solid => i.and_then(|i| self.open[i].surface.as_mut()).and_then(|s| {
+                    let gpu = self.gpu.as_mut().filter(|g| g.0 == self.active).map(|g| &mut g.1);
+                    s.cancel(self.mode == Mode::Solid, gpu)
+                }),
+            };
+        }
+        if let (None, Some(i)) = (what, i) {
+            if self.open[i].calc.take().is_some() {
+                self.open[i].calc_off = Some(self.open[i].doc.revision);
+                what = Some("Formeln abgebrochen. Sie rechnen nach der nächsten Änderung weiter oder über „Formeln rechnen“ unten.");
+            }
+        }
+        if what.is_none() && self.about && self.updater.cancel() {
+            what = Some("Update abgebrochen.");
+        }
+        what.into_iter().for_each(|t| self.say(t));
+        what.is_some()
+    }
+
     /// Die wichtigste laufende Arbeit, für die Meldung über der Ansicht
     fn work(&self) -> Option<kit::Busy> {
         let o = self.pos(self.active).map(|i| &self.open[i]);
@@ -975,7 +1045,8 @@ impl App {
     }
 
     fn status(&mut self, ui: &mut Ui) {
-        let mut import = false;
+        let (mut import, mut abort, mut calc) = (false, false, false);
+        let work = self.work();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             if let Some(i) = self.pos(self.active) {
@@ -999,16 +1070,25 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(t) = self.monitor.text(ui.available_width() - if work.is_some() { 260.0 } else { 0.0 }) {
+                    let r = kit::cell(ui, &t, true).on_hover_text("Auslastung im Einzelnen zeigen");
+                    let size = self.pos(self.active).map(|i| self.open[i].doc.size);
+                    let busy = work.as_ref().map(|b| b.title.as_str());
+                    kit::panel(&r, "auslastung", |ui| self.monitor.ui(ui, size, busy));
+                }
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.add_space(4.0);
+                if work.is_some() || !self.opening.is_empty() {
+                    abort = ui.small_button("Abbrechen").on_hover_text("Esc").clicked();
+                }
+                if self.pos(self.active).is_some_and(|i| self.open[i].calc_off == Some(self.open[i].doc.revision)) {
+                    calc = ui.small_button("Formeln rechnen").on_hover_text("Die Berechnung wurde abgebrochen.").clicked();
+                }
                 let bar = |ui: &mut Ui, name: &str, f: f32| {
                     ui.add(egui::ProgressBar::new(f).desired_width(110.0).desired_height(14.0).corner_radius(2).show_percentage());
                     ui.label(RichText::new(name).size(12.0));
                 };
                 if let Some(j) = &self.saving {
-                    if ui.small_button("Abbrechen").clicked() {
-                        j.progress.cancel();
-                    }
                     bar(ui, "Speichern", j.progress.fraction());
                 }
                 if let Some(c) = self.computing.first() {
@@ -1032,6 +1112,12 @@ impl App {
         });
         if import {
             self.open_import(None);
+        }
+        if abort {
+            self.abort();
+        }
+        if let (true, Some(i)) = (calc, self.pos(self.active)) {
+            self.open[i].calc_off = None;
         }
     }
 
@@ -1654,6 +1740,14 @@ impl App {
                 }
             }
         }
+        // Eingaben, Menüs und Rückfragen haben selbst Verwendung für Escape.
+        let taken = self.confirm.is_some()
+            || self.bar.editing
+            || egui::Popup::is_any_open(ctx)
+            || self.pos(self.active).is_some_and(|i| self.open[i].table.editing());
+        if !taken && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.abort();
+        }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
         for p in dropped {
             self.open_path(&p);
@@ -1752,15 +1846,30 @@ impl App {
                 if matches!(mode.as_str(), "getrennt" | "spalten") {
                     self.chart.toggle(&docs, self.active, first + 1);
                 }
+                if matches!(mode.as_str(), "bestfit" | "einrasten") {
+                    self.chart.toggle(&docs, self.active, first + 1);
+                }
                 self.chart.demo(&mode);
                 self.chart.form = match mode.as_str() {
-                    "punkte" => super::chart::Form::Scatter,
+                    "punkte" | "einrasten" => super::chart::Form::Scatter,
                     "balken" => super::chart::Form::Bar,
                     "histogramm" => super::chart::Form::Histogram,
                     "spektrum" => super::chart::Form::Spectrum,
                     _ => super::chart::Form::Line,
                 };
             }
+        }
+        if frames == 30 && matches!(mode.as_str(), "einrasten" | "auslastung") {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(mode.as_str()), true));
+        }
+        if frames == 30 && mode == "beschaeftigt" {
+            let job = Job::spawn("Suchen", |p| {
+                p.total.store(100, std::sync::atomic::Ordering::Relaxed);
+                p.add(37);
+                std::thread::sleep(Duration::from_secs(60));
+                None
+            });
+            self.find.job = Some((self.active, job));
         }
         if frames == 2 && mode == "zeitformat" {
             self.open_import(Some(0));
@@ -1792,7 +1901,7 @@ impl App {
             }
         }
         let busy = self.chart.busy() || self.open.iter().any(|o| o.surface.as_ref().is_some_and(|s| s.progress().is_some()));
-        if frames >= 90 && !busy && frames % 60 == 30 {
+        if frames >= 90 && (!busy || mode == "beschaeftigt") && frames % 60 == 30 {
             self.request_image(ctx);
         }
     }
@@ -1867,6 +1976,11 @@ impl eframe::App for App {
         self.poll(&ctx);
         self.shortcuts(&ctx);
         self.run_script(&ctx);
+        let data = self.pos(self.active).map(|i| self.open[i].doc.view.data.clone());
+        self.monitor.watch(data.as_ref(), frame.info().cpu_usage);
+        if ctx.input(|i| i.focused) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit && self.open.iter().any(|o| o.doc.dirty()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Confirm::Quit);
@@ -1968,6 +2082,10 @@ impl eframe::App for App {
             }
         });
         self.dialogs(&ctx);
+        if self.mode == Mode::Chart {
+            let Self { chart, open, .. } = self;
+            chart.windows(&ctx, &open.iter().map(|o| &o.doc).collect::<Vec<_>>());
+        }
         if matches!(self.mode, Mode::Heatmap | Mode::Solid) {
             if let Some(o) = self.pos(self.active).map(|i| &mut self.open[i]) {
                 if let Some(s) = &mut o.surface {
@@ -2007,6 +2125,7 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.script.is_none() {
+            self.settings.snap = self.chart.snap.clone();
             eframe::set_value(storage, "einstellungen", &self.settings);
         }
     }
@@ -2031,5 +2150,108 @@ mod tests {
         d.add_formula_col(at, "Summe", "", "[A] + [C]").unwrap();
         d.recalc();
         assert_eq!((d.view.n_cols(), d.view.col_name(3).as_str(), d.view.cell(2, 3).as_str()), (4, "Summe", "10"));
+    }
+}
+
+#[cfg(test)]
+mod abort_tests {
+    use super::*;
+
+    /// Wertet so viele Bilder aus, bis `done` gilt.
+    fn run(app: &mut App, ctx: &Context, escape: bool, done: impl Fn(&App) -> bool) {
+        for k in 0..2000 {
+            let mut input = egui::RawInput { focused: true, time: Some(ctx.input(|i| i.time) + 0.05), ..Default::default() };
+            if escape && k == 0 {
+                let e = |pressed| egui::Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+                input.events = vec![e(true), e(false)];
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                app.poll(ui.ctx());
+                app.shortcuts(ui.ctx());
+            });
+            out.textures_delta.clear();
+            if done(app) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("wird nicht fertig");
+    }
+
+    fn toast(app: &App) -> &str {
+        app.toast.as_ref().map_or("", |t| t.0.as_str())
+    }
+
+    /// Eine Aufgabe, die erst endet, wenn sie abgebrochen wird.
+    fn endless<T: Send + 'static>(end: T) -> Job<T> {
+        Job::spawn("Test", move |p| {
+            while !p.cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            end
+        })
+    }
+
+    #[test]
+    fn escape_bricht_ab() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("t.csv");
+        let text = (0..3000).fold("A;B\n".to_owned(), |s, i| s + &format!("{i};{}\n", i * 2));
+        std::fs::write(&path, &text).unwrap();
+        let ctx = Context::default();
+        let mut app = App::with(Settings::default(), None);
+        app.open_path(&path);
+        run(&mut app, &ctx, false, |a| a.open.first().is_some_and(|o| o.doc.ready()));
+        let id = app.active;
+
+        // Ohne laufende Arbeit geschieht nichts.
+        run(&mut app, &ctx, true, |_| true);
+        assert_eq!((toast(&app), app.open.len()), ("", 1));
+
+        app.find.job = Some((id, endless(None)));
+        assert!(app.work().is_some());
+        run(&mut app, &ctx, true, |_| true);
+        assert!(app.work().is_none() && toast(&app).contains("Suche abgebrochen"), "{}", toast(&app));
+
+        // Während einer Eingabe gehört Escape dem Eingabefeld.
+        app.find.job = Some((id, endless(None)));
+        app.bar.editing = true;
+        run(&mut app, &ctx, true, |_| true);
+        assert!(app.find.job.is_some());
+        app.bar.editing = false;
+
+        // Die vorderste Arbeit endet zuerst, die übrige läuft weiter.
+        let job = endless(None);
+        app.computing.push(Computing { doc: id, rev: 0, at: 0, replace: false, name: "N".into(), unit: String::new(), job });
+        run(&mut app, &ctx, true, |_| true);
+        assert!(app.computing.is_empty() && app.find.job.is_some());
+        run(&mut app, &ctx, true, |_| true);
+        assert!(app.find.job.is_none());
+
+        // Formeln ruhen nach dem Abbruch bis zur nächsten Änderung.
+        app.open[0].doc.add_formula_col(2, "C", "", "[A] + [B]").unwrap();
+        app.open[0].calc = Some((app.open[0].doc.revision, endless(None)));
+        run(&mut app, &ctx, true, |_| true);
+        for _ in 0..5 {
+            run(&mut app, &ctx, false, |_| true);
+        }
+        assert!(app.open[0].calc.is_none() && app.open[0].doc.calc_pending());
+        app.open[0].doc.set_cells([(1, 0, "5".to_owned())]);
+        run(&mut app, &ctx, false, |a| !a.open[0].doc.calc_pending());
+        assert_eq!(app.open[0].doc.view.cell(1, 2), "5");
+
+        // Abgebrochenes Speichern lässt die Datei stehen.
+        let (v, out) = (app.open[0].doc.view.clone(), path.clone());
+        app.saving = Some(Job::spawn("Speichern", move |p| {
+            while !p.cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let result = save::save(&v, &out, &SaveOpts::like(&v), p).map_err(|e| e.to_string());
+            SaveDone { doc: id, path: out, reopen: true, rev: 0, order: vec![], result }
+        }));
+        run(&mut app, &ctx, true, |a| a.saving.is_none());
+        assert!(toast(&app).starts_with("Speichern abgebrochen"), "{}", toast(&app));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 1, "Nebendatei blieb liegen");
     }
 }

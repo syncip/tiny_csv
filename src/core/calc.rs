@@ -783,8 +783,14 @@ fn aggregates(v: &View, list: &[(usize, &'static str, usize)], out: &mut HashMap
     };
     let (quick, full) = (cols(false), cols(true));
     let n = v.n_data_rows().max(1);
-    // Je Durchlauf höchstens rund 1 GB an Werten
-    let batch = (120_000_000 / n).max(1) as usize;
+    // Je Durchlauf 1 bis 4 GB an Werten; sie liegen kurz doppelt im Speicher.
+    let free = if full.is_empty() { 0 } else {
+        sysinfo::System::new().map_or(0, |mut s| {
+            s.refresh_memory();
+            s.available_memory()
+        })
+    };
+    let batch = ((free / 6).clamp(1 << 30, 4 << 30) / 8 / n).max(1) as usize;
     let passes = !quick.is_empty() as u64 + full.len().div_ceil(batch) as u64;
     p.total.fetch_max(p.done.load(Relaxed) + passes * n, Relaxed);
     if !quick.is_empty() {

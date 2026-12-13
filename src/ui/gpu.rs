@@ -407,6 +407,11 @@ impl Renderer {
         self.next = Some(Job::spawn("Netz aufbauen", move |_| Mesh::new(&d, &q, &layout, &uniform, old, &r)));
     }
 
+    /// Verwirft ein Netz, das gerade gebaut wird.
+    pub fn cancel(&mut self) -> bool {
+        self.next.take().is_some()
+    }
+
     /// Übernimmt ein fertiges Netz. Liefert, ob noch eines gebaut wird.
     pub fn poll(&mut self) -> bool {
         match self.next.as_ref().map(Job::poll) {

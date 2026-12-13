@@ -144,6 +144,9 @@ pub fn apply_in(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64, p: &Prog
         return Ok(());
     }
     for s in steps {
+        if p.cancelled() {
+            return Err("Abgebrochen".into());
+        }
         match *s {
             Step::Zero(r) => {
                 let pick = |sel: &dyn Fn(usize) -> bool| {
@@ -599,16 +602,6 @@ pub fn align_x(ax: &[f64], ay: &[f64], bx: &[f64], by: &[f64]) -> Option<f64> {
     Some(ax[0] - bx[0] + (best as f64 + sub) * dt)
 }
 
-/// Verschiebung in Y: mittlere Differenz im gemeinsamen X-Bereich.
-pub fn align_y(ax: &[f64], ay: &[f64], bx: &[f64], by: &[f64], dx: f64) -> Option<f64> {
-    if !ax.windows(2).all(|w| w[0] <= w[1]) {
-        return None;
-    }
-    let stride = (bx.len() / 20_000).max(1);
-    let d: Vec<f64> = (0..bx.len()).step_by(stride).map(|i| interp(ax, ay, bx[i] + dx) - by[i]).filter(|d| d.is_finite()).collect();
-    (!d.is_empty()).then(|| d.iter().sum::<f64>() / d.len() as f64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,7 +731,5 @@ mod tests {
         let by: Vec<f64> = bx.iter().map(|&t| f(t - 48.765) + 3.0).collect();
         let dx = align_x(&ax, &ay, &bx, &by).unwrap();
         assert!((dx + 48.765).abs() < 0.01, "{dx}");
-        let dy = align_y(&ax, &ay, &bx, &by, dx).unwrap();
-        assert!((dy + 3.0).abs() < 0.01, "{dy}");
     }
 }

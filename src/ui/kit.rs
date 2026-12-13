@@ -249,6 +249,19 @@ pub fn menu<R>(button: &Response, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
         .map(|r| r.inner)
 }
 
+/// Einstellungen unter einem Befehl des Menübands; bleibt offen, bis daneben geklickt wird.
+/// `key` öffnet das Feld für automatische Bildschirmfotos.
+pub fn panel(button: &Response, key: &str, add: impl FnOnce(&mut Ui)) {
+    if button.ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(key))).is_some() {
+        egui::Popup::open_id(&button.ctx, egui::Popup::default_response_id(button));
+    }
+    egui::Popup::menu(button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        // Menüs zeichnen Haken und Schaltflächen ohne Rahmen; hier sind es Einstellungen.
+        ui.reset_style();
+        add(ui);
+    });
+}
+
 /// Schaltfläche, die nur aus einem Symbol besteht
 pub fn icon(ui: &mut Ui, icon: Icon, on: bool) -> Response {
     let (ink, accent) = inks(ui);
@@ -658,7 +671,7 @@ pub fn busy(ui: &Ui, area: Rect, b: &Busy) {
     }
     let text = b.text();
     let w = 360.0f32.min(area.width() - 20.0);
-    let size = vec2(w, if text.is_empty() { 50.0 } else { 70.0 });
+    let size = vec2(w, 70.0);
     let rect = Rect::from_min_size(pos2(area.center().x - w / 2.0, area.min.y + 14.0), size);
     let (v, p) = (ui.visuals(), ui.painter());
     p.add(v.popup_shadow.as_shape(rect, 4.0));
@@ -671,9 +684,10 @@ pub fn busy(ui: &Ui, area: Rect, b: &Busy) {
         p.text(pos2(rect.max.x - 12.0, top), Align2::RIGHT_CENTER, format!("{:.0} %", (f * 100.0).floor()), bold(13.0), v.text_color());
     }
     gauge(ui, Rect::from_min_size(pos2(rect.min.x + 12.0, rect.min.y + 34.0), vec2(w - 24.0, 5.0)), b.part);
+    let font = FontId::proportional(12.0);
+    p.text(pos2(rect.max.x - 12.0, rect.max.y - 15.0), Align2::RIGHT_CENTER, "Esc bricht ab", font.clone(), v.weak_text_color());
     if !text.is_empty() {
-        let font = FontId::proportional(12.0);
-        let text = clip(ui, &text, w - 24.0, font.clone(), false);
+        let text = clip(ui, &text, w - 110.0, font.clone(), false);
         p.text(pos2(rect.min.x + 12.0, rect.max.y - 15.0), Align2::LEFT_CENTER, text, font, v.weak_text_color());
     }
 }

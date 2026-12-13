@@ -3,6 +3,7 @@
 use super::detect::{Enc, encode};
 use super::job::Progress;
 use super::parse::parse_num;
+use super::scan::Patterns;
 use super::view::{ColSrc, RowSrc, View};
 use rayon::prelude::*;
 use std::fs;
@@ -47,6 +48,8 @@ struct Writer<'a> {
     same_dialect: bool,
     /// Zeilen ohne Einzeländerung dürfen unverändert kopiert werden.
     verbatim: bool,
+    /// Suchtexte der Ersetzungen; `None` heißt, dass jede Zelle einzeln zu prüfen ist.
+    rules: Option<Patterns>,
 }
 
 impl Writer<'_> {
@@ -76,14 +79,14 @@ impl Writer<'_> {
         let has_edit = |c: &ColSrc| edited.is_some_and(|m| m.contains_key(c));
         let eol: &[u8] = if v.fmt.crlf { b"\r\n" } else { b"\n" };
         let table = row >= v.fmt.table_top();
-        if edited.is_none() && is_orig && (self.verbatim || (!table && self.same_dialect)) {
+        let rules = !v.rules.is_empty() && row >= v.fmt.data_start;
+        if edited.is_none() && is_orig && (!table && self.same_dialect || self.verbatim && (!rules || self.rules.as_ref().is_some_and(|r| !r.any(line)))) {
             out.extend_from_slice(line);
             out.extend_from_slice(eol);
             return;
         }
         let raw = v.raw_fields(line);
         let field = |i: u32| raw.get(i as usize).copied().unwrap_or(b"");
-        let rules = !v.rules.is_empty() && row >= v.fmt.data_start;
         let mut cols: Vec<ColSrc> = match &v.cols {
             Some(l) if table => {
                 let extra = (v.cols_base..raw.len()).map(|i| ColSrc::Orig(i as u32));
@@ -115,7 +118,8 @@ impl Writer<'_> {
             if k > 0 {
                 out.push(self.o.delim);
             }
-            let touched = rules || has_edit(&c);
+            // Was eine Regel nicht verändern kann, bleibt Byte für Byte, wie es ist.
+            let touched = has_edit(&c) || rules && if let ColSrc::Orig(i) = c { v.rule_hits(field(i)) } else { true };
             let s = match c {
                 ColSrc::Orig(i) if !touched && self.same_dialect => {
                     out.extend_from_slice(field(i));
@@ -137,8 +141,8 @@ impl Writer<'_> {
 
 pub fn write(v: &View, o: &SaveOpts, w: &mut impl Write, p: &Progress) -> io::Result<()> {
     let same_dialect = o.delim == v.fmt.delim && o.decimal == v.fmt.decimal && o.enc == v.fmt.enc;
-    let verbatim = same_dialect && v.cols.is_none() && v.rules.is_empty() && o.cols.is_none();
-    let wr = Writer { v, o, same_dialect, verbatim };
+    let verbatim = same_dialect && v.cols.is_none() && o.cols.is_none();
+    let wr = Writer { v, o, same_dialect, verbatim, rules: v.rule_patterns() };
     if o.bom && o.enc == Enc::Utf8 {
         w.write_all(&[0xEF, 0xBB, 0xBF])?;
     }

@@ -63,6 +63,10 @@ pub struct TableState {
 }
 
 impl TableState {
+    pub fn editing(&self) -> bool {
+        self.edit.is_some()
+    }
+
     /// Öffnet den Zelleneditor mit Formel oder Inhalt.
     fn start_edit(&mut self, doc: &Document, cell: Cell) {
         let text = doc.cell_formula(cell.0, cell.1).map_or_else(|| doc.view.cell(cell.0, cell.1), |f| f.0);

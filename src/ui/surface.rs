@@ -48,6 +48,8 @@ struct Feed {
     /// Kleinster und größter Wert des Rasters
     range: Option<(f32, f32)>,
     version: u64,
+    /// Abgebrochen; erst eine andere Ansicht oder „Fortsetzen“ rechnet weiter.
+    halted: bool,
 }
 
 /// Ein Raster mit seinem Wertebereich; beides entsteht im Hintergrund.
@@ -65,6 +67,7 @@ impl Feed {
     fn request(&mut self, ctx: &egui::Context, want: Want, o: &Arc<Overview>, v: &View, complete: bool) {
         if self.want.as_ref() != Some(&want) {
             self.want = Some(want);
+            self.halted = false;
             self.since = Some(Instant::now());
             self.fine = None;
             self.fine_done = false;
@@ -136,6 +139,14 @@ impl Feed {
 
     fn busy(&self) -> bool {
         self.coarse.is_some() || self.fine.is_some()
+    }
+
+    fn cancel(&mut self) -> bool {
+        let on = self.busy();
+        if on {
+            (self.coarse, self.fine, self.fine_done, self.halted) = (None, None, true, true);
+        }
+        on
     }
 }
 
@@ -221,6 +232,8 @@ pub struct Surface {
     axis_error: Option<String>,
     overview: Option<Arc<Overview>>,
     complete: bool,
+    /// Einlesen abgebrochen; es beginnt erst auf Wunsch oder mit neuen Einstellungen wieder.
+    halted: bool,
     preview_job: Option<Job<Built>>,
     build_job: Option<Job<Built>>,
     /// Datenzeilen der Übersicht, auch solche ohne gültigen Achsenwert
@@ -352,6 +365,7 @@ impl Surface {
             axis_error: None,
             overview: None,
             complete: false,
+            halted: false,
             preview_job: None,
             build_job: None,
             file_rows: 0,
@@ -476,7 +490,7 @@ impl Surface {
         if self.built.as_ref() != Some(&key) {
             let keep = self.built.as_ref().is_some_and(|b| b.0 == key.0 && b.2 == key.2 && b.1.same_layout(&key.1)) && self.layout.is_some();
             self.built = Some(key);
-            self.complete = false;
+            (self.complete, self.halted) = (false, false);
             (self.preview_job, self.build_job) = (None, None);
             if keep {
                 self.start_build(doc, budget);
@@ -563,6 +577,53 @@ impl Surface {
             b.detail = format!("{} von {} Profilen", super::app::thousands(done.min(total)), super::app::thousands(total));
         }
         Some(b)
+    }
+
+    /// Bricht ab, was `work` gerade anzeigt.
+    pub fn cancel(&mut self, three_d: bool, gpu: Option<&mut super::gpu::Renderer>) -> Option<&'static str> {
+        if self.seek.take().is_some() {
+            return Some("Suche abgebrochen.");
+        }
+        if self.layout_job.is_some() || self.build_job.is_some() {
+            (self.layout_job, self.preview_job, self.build_job) = (None, None, None);
+            self.halted = true;
+            return Some("Einlesen abgebrochen.");
+        }
+        let feed = if three_d { &mut self.solid } else { &mut self.heat };
+        if feed.cancel() {
+            return Some("Berechnung abgebrochen.");
+        }
+        if let Some((key, _)) = self.plane_job.take() {
+            self.plane_for = Some(key);
+            feed.halted = true;
+            return Some("Berechnung abgebrochen.");
+        }
+        if three_d && gpu.is_some_and(|g| g.cancel()) {
+            feed.halted = true;
+            return Some("Aufbau des 3D-Netzes abgebrochen.");
+        }
+        self.cut_job.take()?;
+        self.cursor = None;
+        Some("Schnitte abgebrochen.")
+    }
+
+    fn resume(&mut self) {
+        if self.halted {
+            self.built = None;
+        }
+        self.plane_for = None;
+        self.mesh_version = u64::MAX;
+        for f in [&mut self.heat, &mut self.solid] {
+            (f.want, f.halted) = (None, false);
+        }
+    }
+
+    /// Hinweis nach einem Abbruch, mit der Möglichkeit weiterzumachen
+    fn halted_ui(&mut self, ui: &mut Ui) {
+        kit::warn(ui, "Abgebrochen. Das Bild ist nicht vollständig.");
+        if ui.button("Fortsetzen").clicked() {
+            self.resume();
+        }
     }
 
     /// Was für die gezeigte Ansicht gerade gerechnet wird.
@@ -750,6 +811,10 @@ impl Surface {
     pub fn strip(&mut self, ui: &mut Ui, three_d: bool) {
         let c = self.cover(three_d);
         kit::row(ui, |ui| {
+            if self.halted || (if three_d { &self.solid } else { &self.heat }).halted {
+                self.halted_ui(ui);
+                return;
+            }
             let Some(c) = c else {
                 ui.label("Profile werden gelesen …");
                 return;
@@ -823,7 +888,7 @@ impl Surface {
             lost: self.file_rows.saturating_sub(rows.all),
             rows,
             cols,
-            loading: !self.complete || feed.busy(),
+            loading: (!self.complete && !self.halted) || feed.busy(),
             word: if cloud { "Zeilen" } else { "Profile" },
             line: if three_d { "Netzzeile" } else { "Bildzeile" },
             range: feed.range,

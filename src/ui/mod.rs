@@ -6,6 +6,7 @@ mod gpu;
 mod icons;
 mod import;
 mod kit;
+mod monitor;
 mod surface;
 mod table;
 #[cfg(test)]

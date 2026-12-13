@@ -7,5 +7,6 @@ pub mod job;
 pub mod layout;
 pub mod parse;
 pub mod save;
+pub mod scan;
 pub mod timefmt;
 pub mod view;

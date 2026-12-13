@@ -18,6 +18,7 @@ On company computers a policy may block the program. The user interface is in Ge
 ![The same data in 3D](docs/3d.png)
 ![Outlier removal with a preview of the affected points](docs/ausreisser.png)
 ![Two test runs with the same header, selected together](docs/diagramm.png)
+![Best fit of one curve onto another, with a live preview](docs/bestfit.png)
 ![Table with a calculated column and summary rows](docs/tabelle.png)
 ![Column names are suggested while typing a formula, which can be added to several files](docs/formel.png)
 ![Import settings with preview and a custom time format](docs/einlesen.png)
@@ -60,8 +61,10 @@ Column selection, X axis and preprocessing then apply to all ticked files. Colum
 **Free choice of axes.** In every chart an axis can be the row number, any column, or two columns for date and time
 that are combined into one timestamp.
 
-**Aligning curves.** Drag curves in X and Y with the mouse, with optional snapping at similar peaks, valleys and corners of
-nearby curves. Offsets can also be typed in or determined automatically.
+**Aligning curves.** Drag curves in X and Y with the mouse. They snap at the measuring point you grab, at the first and last point,
+and at similar peaks, valleys and corners; what counts and from what distance is set under "Einrasten". "Best-Fit" lays one or all
+curves onto a reference: shift in X and Y, optional scaling and drift removal, robust against outliers, for the whole curve or
+just the visible part. The preview is live and shows the remaining deviation. Offsets can also be typed in.
 
 **Preprocessing.** Zero offset, moving average, median, exponential smoothing, Savitzky-Golay, outlier removal, low-pass,
 high-pass, band-pass and band-stop without phase shift, RMS, scaling, normalising, detrending, derivative, integral.
@@ -79,7 +82,8 @@ still missing, and how many share one point of the image. "Alle Profile laden"
 uses the finest 3D mesh and shows the largest deviation instead of the mean (minimum, maximum and mean can be chosen as well), so that a single spike among a million profiles stays visible.
 
 **Always responsive.** Long calculations run in the background. A message on the view names the current step and shows progress and, where
-possible, the remaining time.
+possible, the remaining time. Esc cancels it. The status bar shows the load of the PC and the program, memory, and how much of the file
+is in RAM; a click names the likely reason if something is slow.
 
 **Outliers and smoothing in heatmap and 3D.** Outlier removal offers Hampel (moving median), MAD, standard deviation,
 interquartile range and jump height, with threshold, direction, smallest deviation and the kind of replacement. A preview shows
@@ -89,7 +93,7 @@ high-pass and band-pass can be combined, each with its own size in X and Y.
 
 ## Performance
 
-Measured on the development machine with version 0.4 (saving: version 0.1) and 2050 × 1,000,000 values (14.3 GB). The file was already
+Measured on the development machine with version 0.4.4 (saving and outlier removal: earlier versions) and 2050 × 1,000,000 values (14.3 GB). The file was already
 in the Windows file cache; when a file is opened for the first time, the drive is the limit.
 
 | | Time |
@@ -97,6 +101,8 @@ in the Windows file cache; when a file is opened for the first time, the drive i
 | First rows visible | 41 ms |
 | All rows indexed | 1.2 s |
 | Reading one column (1 million values) | 0.21 s |
+| Searching the whole file / after a replacement in all cells | 0.2 s / 0.9 s |
+| Sum / median of every column | 1.8 s / 10 s |
 | Heatmap: first preview / all 2 billion values | 12 ms / 2.0 s |
 | Heatmap with outliers removed (Hampel) from all 2 billion values | 9.2 s |
 | Saving after changing single cells and rows | 8 s |

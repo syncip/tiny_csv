@@ -680,3 +680,95 @@ fn ungueltige_werte_und_formeln() {
     d.recalc();
     assert_eq!((d.view.cell(at, 1), d.view.cell(2, 1)), ("51".into(), "-999".into()));
 }
+
+/// Die schnellen Wege über Rohbytes müssen dasselbe liefern wie das Lesen Zelle für Zelle.
+#[test]
+fn schnelle_wege_stimmen_mit_den_zellen_ueberein() {
+    let mut s = String::from("Info;-999;x\n\n");
+    s += &(0..12).map(|c| format!("Sp{c}")).collect::<Vec<_>>().join(";");
+    for r in 0..300u64 {
+        s += "\n";
+        let width = if r % 41 == 7 { 5 } else { 12 };
+        let cell = |c: u64| match (r * 7919 + c * 104_729) % 37 {
+            0 => "-999".to_owned(),
+            1 => "-999,50".to_owned(),
+            2 => "\"1;5\"".to_owned(),
+            3 => "\"a\"\"b\"".to_owned(),
+            4 => String::new(),
+            5 => "Fehler".to_owned(),
+            6 => "1,23456789012345678".to_owned(),
+            7 => "2,5e3".to_owned(),
+            k => format!("{},{}", (r + c * k) % 900, k),
+        };
+        s += &(0..width).map(cell).collect::<Vec<_>>().join(";");
+    }
+    let rules: [&[Rule]; 6] = [
+        &[],
+        &[Rule { match_case: false, ..rule("-999", "0", false) }],
+        &[rule("-999", "7", true), rule("7", "fehler 8", true)],
+        &[rule("", "3,5", true)],
+        &[rule("a\"b", "4", false), Rule { match_case: false, ..rule("fehler", "-1", true) }],
+        &[Rule { col: Some(ColSrc::Orig(3)), ..rule("5", "6", false) }],
+    ];
+    let p = Progress::default();
+    for (k, rules) in rules.iter().enumerate() {
+        for step in 0..4 {
+            let (_t, _p, mut d) = open(s.as_bytes());
+            rules.iter().for_each(|r| d.add_rule(r.clone()));
+            if step > 0 {
+                d.set_cells([(20, 4, "-999".into()), (21, 2, "77,5".into())]);
+            }
+            if step > 1 {
+                d.put_column(2, false, "neu", "", Some(&(0..300).map(|i| i as f64).collect::<Vec<_>>()));
+                d.delete_cols(5..6);
+                d.insert_rows(30, 2);
+            }
+            if step > 2 {
+                d.set_invalid([(Invalid { min: Some(-500.0), ..Default::default() }, vec![ColSrc::Orig(0), ColSrc::Orig(7)])]);
+            }
+            let v = &d.view;
+            let (n, w, at) = (v.n_rows(), v.n_cols(), v.fmt.data_start);
+            let what = format!("Regel {k}, Schritt {step}");
+            // Werte
+            let want = |c: usize| -> Vec<f64> { v.extract(&[c], &p).unwrap().remove(0) };
+            let cols: Vec<usize> = (0..w).collect();
+            let all = v.extract(&cols, &p).unwrap();
+            let bits = |v: &[f64]| v.iter().map(|x| if x.is_nan() { u64::MAX } else { x.to_bits() }).collect::<Vec<_>>();
+            for c in 0..w {
+                assert_eq!(bits(&all[c]), bits(&want(c)), "{what}, Spalte {c}");
+                if step < 3 {
+                    for (i, x) in all[c].iter().enumerate() {
+                        assert_eq!(v.cell_number(at + i as u64, c), Some(*x).filter(|x| x.is_finite()), "{what}, Zelle {i}/{c}");
+                    }
+                }
+            }
+            let sums = v.fold(&cols, &p, |a: &mut Vec<f64>, x| a.push(x), |a, b| a.extend(b)).unwrap();
+            assert!(sums.iter().zip(&all).all(|(a, b)| bits(a) == bits(b)), "{what}");
+            let mut line = vec![0f32; w - 1];
+            v.for_rows(at..n, |row, src, l| {
+                v.row_f32(row, src, l, 1..w, &mut line);
+                for (c, x) in line.iter().enumerate() {
+                    let y = all[c + 1][(row - at) as usize] as f32;
+                    assert!(*x == y || x.is_nan() && y.is_nan(), "{what}, Zeile {row}, Spalte {}: {x} statt {y}", c + 1);
+                }
+            });
+            // Suche
+            for needle in ["-999", "fehler", "FEHLER 8", "0", "77,5", "a\"b", "1;5", "3,5", "gibt es nicht", "neu"] {
+                for case in [false, true] {
+                    for from in [(0, 0), (20, 3), (150, 5)] {
+                        let hit = |t: String| if case { t.contains(needle) } else { t.to_lowercase().contains(&needle.to_lowercase()) };
+                        let want = (from.0..n).flat_map(|r| (if r == from.0 { from.1 } else { 0 }..w).map(move |c| (r, c))).find(|&(r, c)| hit(v.cell(r, c)));
+                        assert_eq!(v.find(needle, case, from, &p), want, "{what}, „{needle}“ ab {from:?}");
+                    }
+                }
+            }
+            // Speichern: neu geöffnet steht in jeder Zelle derselbe Text
+            let (_t2, _p2, d2) = open(same(v).as_bytes());
+            for r in 0..n {
+                for c in 0..w {
+                    assert_eq!(d2.view.cell(r, c), v.cell(r, c), "{what}, gespeichert {r}/{c}");
+                }
+            }
+        }
+    }
+}

@@ -32,6 +32,7 @@ pub const FIT_Y: Icon = "M 5 3.5 L 19 3.5 M 5 20.5 L 19 20.5 A M 12 7 L 12 17 M 
 pub const MOVE: Icon = "A M 12 3 L 12 21 M 3 12 L 21 12 M 9 6 L 12 3 L 15 6 M 9 18 L 12 21 L 15 18 M 6 9 L 3 12 L 6 15 M 18 9 L 21 12 L 18 15";
 pub const MOVE_X: Icon = "M 4 3.5 L 4 20.5 M 20 3.5 L 20 20.5 A M 7 12 L 17 12 M 10 9 L 7 12 L 10 15 M 14 9 L 17 12 L 14 15";
 pub const SNAP: Icon = "M 3 17 L 8 17 L 12 9 L 16 17 L 21 17 A C 12 9 4.5";
+pub const BEST_FIT: Icon = "M 3 14 L 8 13 L 12 5 L 16 13 L 21 14 A M 3 18.5 L 8 17.5 L 12 9.5 L 16 17.5 L 21 18.5";
 pub const OUTLIER: Icon = "M 3 17 L 7 15 L 11 17 M 15 16 L 18 17 L 21 15 A M 11 17 L 13 5 L 15 16 C 13 5 2.2";
 pub const MEAN: Icon = "M 3 15 L 6 8 L 9 16 L 12 8 L 15 16 L 18 8 L 21 15 A M 3 12 L 21 12";
 pub const LOW: Icon = "M 3 5 L 8 8 L 12 18 L 16 8 L 21 5 A F C 12 18 2.2";
