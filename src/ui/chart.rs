@@ -1840,6 +1840,7 @@ pub fn steps_ui(ui: &mut Ui, steps: &mut Vec<Step>, rate: Option<f64>) -> bool {
                     }
                 }
                 Step::MovingAvg(n) | Step::Median(n) | Step::Rms(n) => num(ui, "Fenster", n, 1, 1_000_001),
+                Step::Connect(n) => num(ui, "Höchstens", n, 1, 1_000_001),
                 Step::SavGol { window, order } => {
                     num(ui, "Fenster", window, 3, 9999);
                     num(ui, "Ordnung", order, 1, 6);

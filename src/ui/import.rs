@@ -5,7 +5,7 @@ use crate::core::detect::{DELIMS, Format, Kind};
 use crate::core::doc::Document;
 use crate::core::parse::civil_from_days;
 use crate::core::timefmt::Pattern;
-use crate::core::view::{ColType, View};
+use crate::core::view::{ColSrc, ColType, Invalid, View};
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -20,6 +20,8 @@ pub struct Profile {
     types: Vec<(String, Kind, Option<String>)>,
     #[serde(default)]
     units: Vec<(String, String)>,
+    #[serde(default)]
+    invalid: Vec<(Invalid, Vec<String>)>,
 }
 
 /// Was auf eine oder mehrere Dateien angewendet wird.
@@ -31,6 +33,8 @@ pub struct ReadAs {
     pub types: Vec<(String, ColType)>,
     /// Spaltenname und Einheit
     pub units: Vec<(String, String)>,
+    /// Regeln für ungültige Werte und die Namen ihrer Spalten
+    pub invalid: Vec<(Invalid, Vec<String>)>,
 }
 
 impl ReadAs {
@@ -54,7 +58,7 @@ impl ReadAs {
 
     pub fn profile(&self, detected: &Format) -> Profile {
         let types = self.types.iter().map(|(n, t)| (n.clone(), t.kind, t.pattern.as_ref().map(|p| p.text.clone()))).collect();
-        Profile { base: detected.clone(), fmt: self.fmt.clone(), types, units: self.units.clone() }
+        Profile { base: detected.clone(), fmt: self.fmt.clone(), types, units: self.units.clone(), invalid: self.invalid.clone() }
     }
 }
 
@@ -64,7 +68,8 @@ impl Profile {
             let pattern = p.as_ref().and_then(|p| Pattern::new(p).ok()).map(Arc::new);
             (n.clone(), ColType { kind: *k, pattern })
         });
-        ReadAs { targets: vec![doc], base: self.base.clone(), fmt: self.fmt.clone(), types: types.collect(), units: self.units.clone() }
+        let (units, invalid) = (self.units.clone(), self.invalid.clone());
+        ReadAs { targets: vec![doc], base: self.base.clone(), fmt: self.fmt.clone(), types: types.collect(), units, invalid }
     }
 }
 
@@ -96,6 +101,41 @@ struct UnitEdit {
     unit: String,
 }
 
+/// Eine Regel für ungültige Werte, wie sie in den Feldern steht
+#[derive(Clone, Default)]
+struct InvalidEdit {
+    /// Spalten wie in Excel; leer heißt alle
+    range: String,
+    codes: String,
+    min: String,
+    max: String,
+    replace: bool,
+    fill: String,
+}
+
+impl InvalidEdit {
+    fn new(range: String, r: &Invalid) -> Self {
+        let show = |v: f64| super::fmt_num(v, 0..=9);
+        let opt = |v: Option<f64>| v.map_or_else(String::new, show);
+        let codes: Vec<String> = r.codes.iter().map(|c| show(*c)).collect();
+        Self { range, codes: codes.join("; "), min: opt(r.min), max: opt(r.max), replace: r.fill.is_some(), fill: opt(r.fill) }
+    }
+
+    /// Spalten und Regel, begrenzt auf die vorhandenen Spalten
+    fn read(&self, n: usize) -> Result<(std::ops::Range<usize>, Invalid), String> {
+        let cols = if self.range.trim().is_empty() { 0..n } else { Import::cols(&self.range, n)? };
+        let num = |t: &str| super::parse_num(t).ok_or_else(|| format!("„{}“ ist keine Zahl.", t.trim()));
+        let opt = |t: &str| if t.trim().is_empty() { Ok(None) } else { num(t).map(Some) };
+        let codes = self.codes.split(';').filter(|t| !t.trim().is_empty()).map(num).collect::<Result<_, _>>()?;
+        let (min, max) = (opt(&self.min)?, opt(&self.max)?);
+        if min.zip(max).is_some_and(|(a, b)| a > b) {
+            return Err("Die untere Grenze liegt über der oberen.".into());
+        }
+        let fill = if self.replace { Some(num(&self.fill).map_err(|_| "Bitte den Ersatzwert angeben.")?) } else { None };
+        Ok((cols, Invalid { codes, min, max, fill }))
+    }
+}
+
 /// Spaltenbereich wie in Excel: `E`, `E:Z` oder `E2:Z20`
 pub fn col_text(c: &std::ops::Range<usize>) -> String {
     if c.len() == 1 { letters(c.start) } else { format!("{}:{}", letters(c.start), letters(c.end - 1)) }
@@ -116,6 +156,9 @@ pub struct Import {
     probe: Option<View>,
     scroll: bool,
     units: Vec<UnitEdit>,
+    invalid: Vec<InvalidEdit>,
+    /// Die Suche nach Ersatzwerten blieb ohne Treffer
+    none_found: bool,
     /// „Abbrechen“ wurde gedrückt
     pub cancel: bool,
 }
@@ -199,6 +242,20 @@ impl Import {
                 start = c;
             }
         }
+        // Jede Regel steht einmal je zusammenhängendem Bereich; gilt sie überall, bleibt der Bereich leer.
+        let mut invalid = vec![];
+        let orig = (0..d.view.n_cols()).filter(|&c| matches!(d.view.col_src(c), ColSrc::Orig(_))).count();
+        for (r, list) in d.view.invalid.list() {
+            if list.len() >= orig {
+                invalid.push(InvalidEdit::new(String::new(), &r));
+                continue;
+            }
+            let mut cols: Vec<usize> = list.into_iter().filter_map(|c| d.view.col_pos(c)).collect();
+            cols.sort_unstable();
+            for run in cols.chunk_by(|a, b| a + 1 == *b) {
+                invalid.push(InvalidEdit::new(col_text(&(run[0]..run[run.len() - 1] + 1)), &r));
+            }
+        }
         let fmt = d.view.fmt.clone();
         Self {
             doc: d.id,
@@ -212,6 +269,8 @@ impl Import {
             probe: None,
             scroll: column.is_some(),
             units,
+            invalid,
+            none_found: false,
             cancel: false,
         }
     }
@@ -224,6 +283,21 @@ impl Import {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn add_invalid(&mut self, r: Invalid) {
+        self.invalid.push(InvalidEdit::new(String::new(), &r));
+    }
+    #[cfg(test)]
+    pub fn set_invalid(&mut self, range: &str, codes: &str, max: &str, fill: &str) {
+        let t = |s: &str| s.to_owned();
+        let e = InvalidEdit { range: t(range), codes: t(codes), max: t(max), replace: !fill.is_empty(), fill: t(fill), ..Default::default() };
+        self.invalid.push(e);
+    }
+    #[cfg(test)]
+    pub fn invalid_list(&self) -> Vec<[String; 4]> {
+        self.invalid.iter().map(|e| [&e.range, &e.codes, &e.max, &e.fill].map(Clone::clone)).collect()
+    }
+
     #[cfg(test)]
     pub fn set_unit(&mut self, range: &str, unit: &str) {
         self.units.push(UnitEdit { range: range.into(), unit: unit.into() });
@@ -233,9 +307,13 @@ impl Import {
         self.units.iter().map(|u| (u.range.clone(), u.unit.clone())).collect()
     }
 
-    /// Spalten einer Einheit, begrenzt auf die vorhandenen
     fn unit_cols(e: &UnitEdit, n: usize) -> Result<std::ops::Range<usize>, String> {
-        let (cols, ..) = parse_range(&e.range).ok_or("Bitte wie E, E:Z oder E2:Z20 angeben.")?;
+        Self::cols(&e.range, n)
+    }
+
+    /// Spalten eines Bereichs, begrenzt auf die vorhandenen
+    fn cols(range: &str, n: usize) -> Result<std::ops::Range<usize>, String> {
+        let (cols, ..) = parse_range(range).ok_or("Bitte wie E, E:Z oder E2:Z20 angeben.")?;
         if cols.start >= n {
             return Err(format!("Spalte {} gibt es nicht.", letters(cols.start)));
         }
@@ -277,6 +355,103 @@ impl Import {
         }
         let text = "Eine Einheit gilt immer für ganze Spalten, auch bei Angaben wie A1:Z20. Überschneiden sich Angaben, zählt die untere. \
                     Ohne Angabe gilt die Einheitenzeile der Datei. Die Datei selbst wird nicht verändert.";
+        kit::note(ui, text);
+    }
+
+    /// Sucht an mehreren Stellen der Datei nach weit abseits liegenden, exakt wiederholten Werten.
+    fn find_codes(v: &View) -> Vec<f64> {
+        const ROWS: u64 = 500;
+        let mut v = v.clone();
+        v.invalid = Arc::default();
+        let (first, n) = (v.fmt.data_start, v.n_rows());
+        let last = n.saturating_sub(ROWS).max(first);
+        let mut starts: Vec<u64> = (0..8).map(|i| first + (last - first) * i / 7).collect();
+        starts.dedup();
+        let cols = v.n_cols();
+        let step = cols.div_ceil(200).max(1);
+        let mut codes: Vec<f64> = vec![];
+        for c in (0..cols).step_by(step).filter(|&c| v.kind(c) == Kind::Number) {
+            let vals: Vec<f32> = starts.iter().flat_map(|&s| v.cell_values(s.min(n)..(s + ROWS).min(n), c..c + 1)).map(|x| x as f32).collect();
+            if let Some((code, _)) = crate::core::grid::find_dropouts(&vals) {
+                let code = code as f64;
+                if !codes.contains(&code) {
+                    codes.push(code);
+                }
+            }
+        }
+        codes.truncate(5);
+        codes
+    }
+
+    /// Trägt gefundene Ersatzwerte in die Regel für alle Spalten ein.
+    pub fn suggest(&mut self, v: &View) {
+        let codes = Self::find_codes(v);
+        self.none_found = codes.is_empty();
+        if !codes.is_empty() {
+            let found = InvalidEdit::new(String::new(), &Invalid { codes, ..Default::default() });
+            match self.invalid.iter_mut().find(|e| e.range.trim().is_empty()) {
+                Some(e) => e.codes = found.codes,
+                None => self.invalid.insert(0, found),
+            }
+        }
+    }
+
+    fn invalid_ui(&mut self, ui: &mut Ui, v: &View) {
+        use super::kit;
+        let n = v.n_cols();
+        kit::row(ui, |ui| {
+            ui.label(RichText::new("Ungültige Werte").font(kit::bold(13.0)));
+            if ui.button("Regel hinzufügen").on_hover_text("Legt fest, welche Zahlen nicht als Messwert zählen").clicked() {
+                self.invalid.push(InvalidEdit::default());
+                self.none_found = false;
+            }
+            let hint = "Sucht in Stichproben nach Werten wie −999, die weit abseits liegen und sich exakt wiederholen";
+            if ui.button("Ersatzwerte suchen").on_hover_text(hint).clicked() {
+                self.suggest(v);
+            }
+            if self.none_found {
+                ui.label(RichText::new("Nichts Auffälliges gefunden.").weak());
+            }
+        });
+        let mut gone = None;
+        for (i, e) in self.invalid.iter_mut().enumerate() {
+            let state = e.read(n);
+            kit::row(ui, |ui| {
+                let field = |ui: &mut Ui, t: &mut String, w: f32, hint: &str| {
+                    ui.add(egui::TextEdit::singleline(t).desired_width(w).hint_text(hint));
+                };
+                ui.label("Spalten");
+                field(ui, &mut e.range, 64.0, "alle");
+                ui.label("ungültig:");
+                field(ui, &mut e.codes, 110.0, "z. B. -999; 9999");
+                ui.label("unter");
+                field(ui, &mut e.min, 64.0, "offen");
+                ui.label("über");
+                field(ui, &mut e.max, 64.0, "offen");
+                ui.label("→");
+                ui.allocate_ui(vec2(108.0, kit::ROW), |ui| {
+                    kit::combo(ui, ("ersatz", i), if e.replace { "Fester Wert" } else { "Lücke" }, |ui| {
+                        ui.selectable_value(&mut e.replace, false, "Lücke");
+                        ui.selectable_value(&mut e.replace, true, "Fester Wert");
+                    });
+                });
+                if e.replace {
+                    field(ui, &mut e.fill, 56.0, "z. B. 0");
+                }
+                if ui.button("✕").on_hover_text("Diese Regel entfernen").clicked() {
+                    gone = Some(i);
+                }
+            });
+            if let Err(t) = state {
+                ui.colored_label(ui.visuals().error_fg_color, t);
+            }
+        }
+        if let Some(i) = gone {
+            self.invalid.remove(i);
+        }
+        let text = "Leere Felder und Text sind immer ungültig. Regeln gelten überall außer für Datum und Uhrzeit; bei mehreren zählt die untere. \
+                    Grenzen besser nur für Messspalten angeben (z. B. E:Z), denn „alle“ trifft auch Achsen wie Zeit oder Weg. \
+                    Ein fester Wert zählt in Kennwerten mit. Die Datei bleibt unverändert, ungültige Zahlen stehen in der Tabelle grau.";
         kit::note(ui, text);
     }
 
@@ -329,6 +504,8 @@ impl Import {
         egui::ScrollArea::vertical().id_salt("mitte").max_height(h).auto_shrink([false, true]).show(ui, |ui| {
             self.columns(ui, &v);
             ui.separator();
+            self.invalid_ui(ui, &v);
+            ui.separator();
             self.units_ui(ui, &v);
             ui.separator();
             super::pick_files(ui, "Gilt für", files, self.doc, &mut self.files);
@@ -336,7 +513,8 @@ impl Import {
         ui.separator();
         let n = v.n_cols();
         let bad = self.types.values().any(|e| Self::col_type(e).is_err())
-            || self.units.iter().any(|u| !u.range.trim().is_empty() && Self::unit_cols(u, n).is_err());
+            || self.units.iter().any(|u| !u.range.trim().is_empty() && Self::unit_cols(u, n).is_err())
+            || self.invalid.iter().any(|e| e.read(n).is_err());
         let mut go = false;
         super::kit::row(ui, |ui| {
             ui.checkbox(&mut self.remember, "Für Dateien mit diesem Aufbau merken und beim Öffnen anwenden");
@@ -365,7 +543,9 @@ impl Import {
             }
         }
         let units = units.into_iter().map(|(c, u)| (names.keys[c].clone(), u)).collect();
-        ReadAs { targets: vec![self.doc], base: self.base.clone(), fmt: self.fmt.clone(), types, units }
+        let rule = |e: &InvalidEdit| e.read(names.keys.len()).ok().map(|(c, r)| (r, names.keys[c].to_vec()));
+        let invalid = self.invalid.iter().filter_map(rule).filter(|r| !r.0.is_empty()).collect();
+        ReadAs { targets: vec![self.doc], base: self.base.clone(), fmt: self.fmt.clone(), types, units, invalid }
     }
 
     fn general(&mut self, ui: &mut Ui, d: &Document) {

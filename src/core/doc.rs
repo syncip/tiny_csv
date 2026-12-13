@@ -3,7 +3,7 @@
 use super::calc::{self, Calc, Names, Outcome, Results, Target, Tok};
 use super::detect::{self, Enc, Format};
 use super::job::{Job, Progress};
-use super::view::{ColSrc, ColType, Data, Edit, Edits, Piece, RowMap, RowSrc, Rule, View, VirtCol, quotes_balanced};
+use super::view::{ColSrc, ColType, Data, Edit, Edits, Invalid, InvalidMap, Piece, RowMap, RowSrc, Rule, View, VirtCol, quotes_balanced};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
@@ -206,6 +206,20 @@ impl Document {
     /// Legt die Einheiten von Spalten neu fest. Sie gelten nur für die Anzeige, die Datei bleibt unverändert.
     pub fn set_units(&mut self, units: impl IntoIterator<Item = (ColSrc, String)>) {
         self.view.units = Arc::new(units.into_iter().collect());
+    }
+
+    /// Legt fest, welche Zahlen als ungültig gelten. Die Datei bleibt unverändert, alle Rechnungen folgen.
+    pub fn set_invalid(&mut self, list: impl IntoIterator<Item = (Invalid, Vec<ColSrc>)>) {
+        let map = InvalidMap::new(list);
+        if map == *self.view.invalid {
+            return;
+        }
+        self.view.invalid = Arc::new(map);
+        let clean = !self.dirty();
+        self.set_revision(next_revision());
+        if clean {
+            self.saved_revision = self.revision;
+        }
     }
 
     fn set_revision(&mut self, r: u64) {

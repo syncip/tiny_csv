@@ -11,7 +11,7 @@ use crate::core::detect::Enc;
 use crate::core::doc::Document;
 use crate::core::job::{Job, Poll, heavy};
 use crate::core::save::{self, SaveOpts};
-use crate::core::view::{Axis, ColSrc, ColType, Data, Rule};
+use crate::core::view::{Axis, ColSrc, ColType, Data, Invalid, Rule};
 use crate::dsp::{self, Step};
 use crate::update::Updater;
 use eframe::egui::{self, Align, Color32, Context, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui};
@@ -56,12 +56,13 @@ struct Open {
     types: Option<Vec<(String, ColType)>>,
     /// Ebenso die Einheiten
     units: Option<Vec<(String, String)>>,
+    invalid: Option<Vec<(Invalid, Vec<String>)>>,
     calc: Option<(u64, Job<Option<Results>>)>,
 }
 
 impl Open {
     fn new(doc: Document) -> Self {
-        Self { doc, table: TableState::default(), surface: None, signature: None, types: None, units: None, calc: None }
+        Self { doc, table: TableState::default(), surface: None, signature: None, types: None, units: None, invalid: None, calc: None }
     }
 }
 
@@ -535,6 +536,7 @@ impl App {
                     o.doc.set_format(r.format_for(&o.doc.view.fmt));
                     o.types = Some(r.types);
                     o.units = Some(r.units);
+                    o.invalid = Some(r.invalid);
                 }
                 o.signature = Some(sig);
                 if !o.doc.ready() {
@@ -555,6 +557,17 @@ impl App {
                 let (names, d) = (Names::new(&o.doc.view), &mut o.doc);
                 let list: Vec<_> = list.into_iter().filter_map(|(n, u)| Some((d.view.col_src(names.find(&n)?), u))).collect();
                 d.set_units(list);
+            }
+            if let Some(list) = o.invalid.take() {
+                let (names, d) = (Names::new(&o.doc.view), &mut o.doc);
+                let cols = |l: Vec<String>| l.iter().filter_map(|n| Some(d.view.col_src(names.find(n)?))).collect();
+                let list: Vec<_> = list.into_iter().map(|(r, l)| (r, cols(l))).collect();
+                let old = d.view.invalid.clone();
+                d.set_invalid(list);
+                // Ohne die Ausreißer passt der Maßstab meist nicht mehr.
+                if !Arc::ptr_eq(&old, &d.view.invalid) {
+                    self.chart.reparsed(&o.doc);
+                }
             }
             // Formeln folgen jeder Änderung.
             if let Some((rev, j)) = &o.calc {
@@ -618,12 +631,14 @@ impl App {
                 let fmt = self.open[i].doc.view.fmt.clone();
                 let types = self.open[i].doc.view.types.clone();
                 let units = self.open[i].doc.view.units.clone();
+                let invalid = self.open[i].doc.view.invalid.list();
                 match Document::open(&s.path) {
                     Ok(mut d) => {
                         d.set_format(fmt);
                         let pos = |c: &ColSrc| s.order.iter().position(|o| o == c).map(|i| ColSrc::Orig(i as u32));
                         d.set_types(types.iter().filter_map(|(c, k)| Some((pos(c)?, Some(k.clone())))));
                         d.set_units(units.iter().filter_map(|(c, u)| Some((pos(c)?, u.clone()))));
+                        d.set_invalid(invalid.into_iter().map(|(r, l)| (r, l.iter().filter_map(&pos).collect())));
                         self.chart.rebind(s.doc, &d, &s.order);
                         if self.active == s.doc {
                             self.active = d.id;
@@ -1045,11 +1060,7 @@ impl App {
             }
         }
         let v = &o.doc.view;
-        let vals: Vec<f64> = r
-            .flat_map(|r| c.clone().map(move |c| (r, c)))
-            .filter_map(|(r, c)| crate::core::parse::parse_num(v.cell(r, c).as_bytes(), v.fmt.decimal))
-            .filter(|v| v.is_finite())
-            .collect();
+        let vals: Vec<f64> = r.flat_map(|r| c.clone().map(move |c| (r, c))).filter_map(|(r, c)| v.cell_number(r, c)).collect();
         let t = if vals.is_empty() {
             head
         } else {
@@ -1533,7 +1544,8 @@ impl App {
         for o in self.open.iter_mut().filter(|o| read.targets.contains(&o.doc.id)) {
             let f = read.format_for(&o.doc.view.fmt);
             o.units = Some(read.units.clone());
-            // Wer nur Einheiten ändert, behält Ansicht und Einstellungen.
+            o.invalid = Some(read.invalid.clone());
+            // Wer nur Einheiten oder ungültige Werte ändert, behält Ansicht und Einstellungen.
             let names = Names::new(&o.doc.view);
             let types = read.types.iter().filter_map(|(n, t)| Some((o.doc.view.col_src(names.find(n)?), t.clone()))).collect::<HashMap<_, _>>();
             if f == o.doc.view.fmt && types == *o.doc.view.types {
@@ -1685,7 +1697,7 @@ impl App {
             self.mode = match mode.as_str() {
                 "tabelle" => Mode::Table,
                 "heatmap" | "heatmap-zeit" | "ausreisser" | "glatt" => Mode::Heatmap,
-                "3d" | "3d-zeit" | "3d-alle" => Mode::Solid,
+                "3d" | "3d-zeit" | "3d-alle" | "3d-ungueltig" => Mode::Solid,
                 _ => Mode::Chart,
             };
             match mode.as_str() {
@@ -1714,6 +1726,7 @@ impl App {
                     self.open_import(None);
                     if let Some(m) = &mut self.import {
                         m.add_unit(4..24);
+                        m.add_invalid(Invalid { codes: vec![-999.0], max: Some(2.0), ..Default::default() });
                     }
                 }
                 "ausfuellen" => {
@@ -1760,6 +1773,17 @@ impl App {
             super::complete::focus_end(ctx, FormulaDialog::field(), &f.text);
         }
         self.open.iter_mut().filter_map(|o| o.surface.as_mut()).for_each(|s| s.demo(&mode, frames));
+        // Erst nach dem ersten Bild, damit auch der Wechsel zu sehen ist
+        if mode.ends_with("ungueltig") && frames == 60 {
+            let d = &self.open[0].doc;
+            let mut m = Import::new(d, None, &[d.id], false);
+            m.suggest(&d.view);
+            let read = m.read_as(d);
+            self.apply_read(&read);
+            if mode == "tabelle-ungueltig" {
+                self.mode = Mode::Table;
+            }
+        }
         if mode.ends_with("-zeit") && frames == 30 {
             for o in &mut self.open {
                 if let (Some(s), Some(t)) = (&mut o.surface, o.doc.view.date_clock()) {

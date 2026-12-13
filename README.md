@@ -36,6 +36,10 @@ custom delimiter, or build your own date and time format from parts (`JJJJ_MM_TT
 with the result shown next to a value from the file. The settings can be applied to any of the open files and remembered
 for future files. Units can be assigned to whole column ranges such as `E:Z`.
 
+**Invalid values.** Empty fields and text count as missing. Under "Einlesen" you can also declare substitute values such as
+`-999` (or let the program look for them) and a valid range per column range, and either leave a gap or use a fixed value.
+The rule applies to charts, heatmap, 3D, statistics, filters and formulas alike, and the file itself stays untouched.
+
 **Table.** Edit cells and headers, insert or delete rows and columns, find and replace, undo. This also works for files
 larger than memory. Unchanged rows are saved byte for byte.
 

@@ -4,7 +4,7 @@
 //! Ebenen darüber: Zeilen- und Spaltenzuordnung, berechnete Spalten, Ersetzungsregeln
 //! und einzelne Zelländerungen.
 
-use super::calc::Calc;
+use super::calc::{Calc, Target};
 use super::detect::{Enc, Format, Kind, decode_cp1252};
 use super::job::Progress;
 use super::timefmt::Pattern;
@@ -300,6 +300,77 @@ impl From<Kind> for ColType {
     }
 }
 
+/// Welche Zahlen einer Spalte als ungültig gelten und was an ihre Stelle tritt.
+#[derive(Clone, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Invalid {
+    /// Ersatzwerte für Aussetzer, z. B. −999
+    pub codes: Vec<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    /// Fester Wert für alles, was ungültig oder nicht lesbar ist; sonst bleibt eine Lücke
+    pub fill: Option<f64>,
+}
+
+impl Invalid {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    #[inline]
+    pub fn rejects(&self, v: f64) -> bool {
+        self.min.is_some_and(|m| v < m)
+            || self.max.is_some_and(|m| v > m)
+            || self.codes.iter().any(|c| (v - c).abs() <= c.abs() * 1e-12)
+    }
+
+    /// Wie `rejects` in der Genauigkeit von Heatmap und 3D.
+    #[inline]
+    fn rejects_f32(&self, v: f32) -> bool {
+        self.min.is_some_and(|m| v < m as f32)
+            || self.max.is_some_and(|m| v > m as f32)
+            || self.codes.iter().any(|&c| (v - c as f32).abs() <= (c as f32).abs() * 2.4e-7)
+    }
+}
+
+/// Regeln für ungültige Werte und ihre Zuordnung zu den Spalten der Datei.
+#[derive(Default, PartialEq, Debug)]
+pub struct InvalidMap {
+    rules: Vec<Invalid>,
+    /// Je Originalspalte die Nummer der Regel ab 1, sonst 0
+    of: Vec<u16>,
+}
+
+impl InvalidMap {
+    /// Spätere Regeln gehen vor. Berechnete Spalten bleiben außen vor, ihre Quellen sind schon bereinigt.
+    pub fn new(list: impl IntoIterator<Item = (Invalid, Vec<ColSrc>)>) -> Self {
+        let mut m = Self::default();
+        for (rule, cols) in list.into_iter().filter(|r| !r.0.is_empty()).take(u16::MAX as usize) {
+            m.rules.push(rule);
+            for c in cols {
+                let ColSrc::Orig(i) = c else { continue };
+                let i = i as usize;
+                if m.of.len() <= i {
+                    m.of.resize(i + 1, 0);
+                }
+                m.of[i] = m.rules.len() as u16;
+            }
+        }
+        m
+    }
+
+    /// Regeln mit den Spalten, für die sie gelten
+    pub fn list(&self) -> Vec<(Invalid, Vec<ColSrc>)> {
+        let cols = |k: usize| (0..self.of.len()).filter(|&i| self.of[i] as usize == k + 1).map(|i| ColSrc::Orig(i as u32)).collect();
+        self.rules.iter().enumerate().map(|(k, r)| (r.clone(), cols(k))).collect()
+    }
+
+    #[inline]
+    pub fn get(&self, c: ColSrc) -> Option<&Invalid> {
+        let ColSrc::Orig(i) = c else { return None };
+        self.rules.get((*self.of.get(i as usize)? as usize).wrapping_sub(1))
+    }
+}
+
 /// Herkunft einer Diagrammachse.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Axis {
@@ -347,6 +418,8 @@ pub struct View {
     pub types: Arc<HashMap<ColSrc, ColType>>,
     /// Vom Benutzer festgelegte Einheiten; sie gehen der Einheitenzeile vor
     pub units: Arc<HashMap<ColSrc, String>>,
+    /// Welche Zahlen als ungültig gelten; die Datei selbst bleibt unverändert
+    pub invalid: Arc<InvalidMap>,
     /// Formeln; ihre Ergebnisse stehen in `virt` und `edits`
     pub calcs: Arc<Vec<Calc>>,
     /// Zeilen ab hier zählen nicht mit (Ausschnitt für die Heatmap).
@@ -369,6 +442,7 @@ impl View {
             edits: Arc::default(),
             types: Arc::default(),
             units: Arc::default(),
+            invalid: Arc::default(),
             calcs: Arc::default(),
             end: None,
             cache: Arc::default(),
@@ -659,6 +733,41 @@ impl View {
         parse_as(raw, kind, self.fmt.decimal).unwrap_or(f64::NAN)
     }
 
+    /// Wendet die Regel für ungültige Werte auf eine gelesene Zahl an.
+    /// Eingefügte Zeilen, etwa für Kennwerte, werden nicht aufgefüllt.
+    #[inline]
+    fn checked(&self, src: RowSrc, c: ColSrc, kind: Kind, v: f64) -> f64 {
+        match self.invalid.get(c) {
+            Some(r) if !kind.is_time() => {
+                let v = if r.rejects(v) { f64::NAN } else { v };
+                if v.is_nan() && matches!(src, RowSrc::Orig(_)) { r.fill.unwrap_or(v) } else { v }
+            }
+            _ => v,
+        }
+    }
+
+    /// Zahl einer Datenzelle, wie sie in Rechnungen eingeht.
+    pub fn cell_number(&self, row: u64, col: usize) -> Option<f64> {
+        let v = parse_num(self.cell(row, col).as_bytes(), self.fmt.decimal).unwrap_or(f64::NAN);
+        let (src, c) = (self.row_src(row)?, self.cell_col(row, col));
+        let v = if row < self.fmt.data_start || self.is_result(src, c) { v } else { self.checked(src, c, self.kind(col), v) };
+        v.is_finite().then_some(v)
+    }
+
+    /// Steht in der Zelle eine Zahl, die als ungültig festgelegt ist?
+    pub fn is_invalid(&self, row: u64, col: usize, text: &str, kind: Kind) -> bool {
+        let Some(src) = self.row_src(row).filter(|_| row >= self.fmt.data_start && !kind.is_time()) else { return false };
+        let c = self.cell_col(row, col);
+        self.invalid.get(c).is_some_and(|r| {
+            parse_num(text.as_bytes(), self.fmt.decimal).is_some_and(|v| r.rejects(v)) && !self.is_result(src, c)
+        })
+    }
+
+    /// Ergebnis einer Zellformel
+    fn is_result(&self, src: RowSrc, c: ColSrc) -> bool {
+        self.calcs.iter().any(|k| k.target == Target::Cell(src, c))
+    }
+
     // ---- Achsen ----------------------------------------------------------------------
 
     pub fn col_pos(&self, c: ColSrc) -> Option<usize> {
@@ -739,7 +848,7 @@ impl View {
                 let o = (row - first) as usize * k;
                 self.values(src, line, &srcs, |j, plain| {
                     out[o + j] = match plain {
-                        Some(raw) => self.read_value(raw, kinds[j], pats[j]),
+                        Some(raw) => self.checked(src, srcs[j], kinds[j], self.read_value(raw, kinds[j], pats[j])),
                         None => self.value(row, src, line, srcs[j], kinds[j], pats[j]),
                     }
                 });
@@ -803,7 +912,7 @@ impl View {
                     self.for_rows(self.fmt.data_start + rows.start..self.fmt.data_start + rows.end, |row, src, line| {
                         self.values(src, line, &srcs, |j, plain| {
                             let v = match plain {
-                                Some(raw) => self.read_value(raw, kinds[j], pats[j]),
+                                Some(raw) => self.checked(src, srcs[j], kinds[j], self.read_value(raw, kinds[j], pats[j])),
                                 None => self.value(row, src, line, srcs[j], kinds[j], pats[j]),
                             };
                             add(&mut acc[j], v);
@@ -839,7 +948,9 @@ impl View {
     #[inline]
     fn value(&self, row: u64, src: RowSrc, line: &[u8], c: ColSrc, kind: Kind, pat: Option<&Pattern>) -> f64 {
         if !self.edits.is_empty() && self.edits.get(&src).is_some_and(|m| m.contains_key(&c)) {
-            return self.read_value(self.cell_src(row, src, c).as_bytes(), kind, pat);
+            let v = self.read_value(self.cell_src(row, src, c).as_bytes(), kind, pat);
+            // Ergebnisse von Formeln gelten immer.
+            return if self.invalid.get(c).is_none() || self.is_result(src, c) { v } else { self.checked(src, c, kind, v) };
         }
         match c {
             ColSrc::Virt(v) if self.rules.is_empty() => self.virt[v as usize].value(src),
@@ -849,11 +960,12 @@ impl View {
             }
             ColSrc::Orig(i) => {
                 let raw = nth_field(line, self.fmt.delim, i as usize).unwrap_or(b"");
-                if self.rules.is_empty() {
+                let v = if self.rules.is_empty() {
                     self.read_value(raw, kind, pat)
                 } else {
                     self.read_value(self.run_rules(self.decode(raw), row, c, 0).as_bytes(), kind, pat)
-                }
+                };
+                self.checked(src, c, kind, v)
             }
         }
     }
@@ -890,12 +1002,20 @@ impl View {
         let contiguous = self.cols.is_none() && self.rules.is_empty();
         if contiguous {
             parse_row_f32(line, self.fmt.delim, self.fmt.decimal, cols.start, out);
+            if !self.invalid.of.is_empty() {
+                let fill = matches!(src, RowSrc::Orig(_));
+                for (i, x) in out.iter_mut().enumerate() {
+                    let Some(r) = self.invalid.get(ColSrc::Orig((cols.start + i) as u32)) else { continue };
+                    if x.is_nan() || r.rejects_f32(*x) {
+                        *x = r.fill.filter(|_| fill).map_or(f32::NAN, |v| v as f32);
+                    }
+                }
+            }
             if let Some(m) = self.edits.get(&src) {
                 for (c, _) in m {
                     if let ColSrc::Orig(i) = *c {
                         if cols.contains(&(i as usize)) {
-                            out[i as usize - cols.start] =
-                                self.to_value(self.cell_src(row, src, *c).as_bytes(), Kind::Number) as f32;
+                            out[i as usize - cols.start] = self.value(row, src, line, *c, Kind::Number, None) as f32;
                         }
                     }
                 }
@@ -909,11 +1029,12 @@ impl View {
             *o = match c {
                 ColSrc::Orig(i) if plain => {
                     let i = i as usize;
-                    if i + 1 < offs.len() {
-                        self.to_value(&line[offs[i] as usize..offs[i + 1] as usize - 1], Kind::Number) as f32
+                    let v = if i + 1 < offs.len() {
+                        self.to_value(&line[offs[i] as usize..offs[i + 1] as usize - 1], Kind::Number)
                     } else {
-                        f32::NAN
-                    }
+                        f64::NAN
+                    };
+                    self.checked(src, c, Kind::Number, v) as f32
                 }
                 _ => self.value(row, src, line, c, Kind::Number, None) as f32,
             };

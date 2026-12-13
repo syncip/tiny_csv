@@ -358,7 +358,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, st: &mut TableState) -> Vec<Action>
                     k += 1;
                 }
             }
-            let g = galley(&s, if meta && !formula { weak } else { text }, w);
+            let g = galley(&s, if meta && !formula || doc.view.is_invalid(r, c, &s, kind) { weak } else { text }, w);
             let right = formula || !meta && kind != Kind::Text && r >= fmt.data_start;
             let x = if right { rect.max.x - 6.0 - g.size().x } else { rect.min.x + 6.0 };
             let clip = Rect::from_min_max(rect.min, pos2(rect.min.x + w, rect.max.y)).intersect(body);

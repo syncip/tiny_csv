@@ -9,7 +9,7 @@ use tiny_csv::core::doc::Document;
 use tiny_csv::core::grid::{self, Agg, GridSpec, Rect};
 use tiny_csv::core::job::Progress;
 use tiny_csv::core::save::{SaveOpts, save, write};
-use tiny_csv::core::view::{Rule, View};
+use tiny_csv::core::view::{ColSrc, Invalid, Rule, RowSrc, View};
 
 fn open(bytes: &[u8]) -> (tempfile::TempDir, PathBuf, Document) {
     let dir = tempfile::tempdir().unwrap();
@@ -589,4 +589,94 @@ fn funktionen_fuer_messreihen() {
         let r = tiny_csv::core::calc::column_values(&d.view, &f, &Progress::default()).unwrap();
         assert!(r.is_ok(), "{f}: {r:?}");
     }
+}
+
+/// Alle Spalten als f32, wie Heatmap und 3D sie lesen
+fn zeilen(v: &View) -> Vec<Vec<f32>> {
+    let mut all = vec![];
+    v.for_rows(v.fmt.data_start..v.n_rows(), |row, src: RowSrc, line| {
+        let mut out = vec![0.0; v.n_cols()];
+        v.row_f32(row, src, line, 0..v.n_cols(), &mut out);
+        all.push(out);
+    });
+    all
+}
+
+#[test]
+fn ungueltige_werte_wirken_ueberall_gleich() {
+    // Zehn Spalten, damit auch der Weg für viele Spalten geprüft wird.
+    let mut s = (0..10).map(|c| format!("P{c}")).collect::<Vec<_>>().join(";") + "\n";
+    for r in 0..300 {
+        let cell = |c: usize| match (r * 7 + c * 3) % 23 {
+            0 => "-999".to_owned(),
+            1 => "-999,00".to_owned(),
+            2 => "NaN".to_owned(),
+            3 => String::new(),
+            4 => "Fehler".to_owned(),
+            5 => "9999,9".to_owned(),
+            k => format!("{},{}", k, r % 10),
+        };
+        s += &((0..10).map(cell).collect::<Vec<_>>().join(";") + "\n");
+    }
+    let (_t, _p, mut d) = open(s.as_bytes());
+    let before = same(&d.view);
+    let cols = |r: std::ops::Range<u32>| r.map(ColSrc::Orig).collect::<Vec<_>>();
+    d.set_invalid([
+        (Invalid { codes: vec![-999.0], max: Some(22.05), ..Default::default() }, cols(0..10)),
+        (Invalid { codes: vec![-999.0, 9999.9], fill: Some(0.5), ..Default::default() }, cols(6..8)),
+    ]);
+    assert!(!d.dirty() && same(&d.view) == before);
+    d.set_cells([(5, 1, "-999".into()), (6, 7, "x".into()), (7, 2, "3".into())]);
+
+    let check = |d: &Document| {
+        let (v, p) = (&d.view, Progress::default());
+        let n = v.n_rows();
+        let all: Vec<usize> = (0..v.n_cols()).collect();
+        let many = v.extract(&all, &p).unwrap();
+        let cells = v.cell_values(v.fmt.data_start..n, 0..v.n_cols());
+        let rows = zeilen(v);
+        let count = v.fold(&all, &p, |a: &mut (u64, f64), x| if x.is_finite() { *a = (a.0 + 1, a.1 + x) }, |a, b| *a = (a.0 + b.0, a.1 + b.1)).unwrap();
+        for &c in &all {
+            let one = &v.extract(&[c], &p).unwrap()[0];
+            let ok: Vec<f64> = one.iter().copied().filter(|x| x.is_finite()).collect();
+            assert_eq!(count[c].0, ok.len() as u64);
+            assert!((count[c].1 - ok.iter().sum::<f64>()).abs() < 1e-6);
+            for r in 0..one.len() {
+                let eq = |a: f64, b: f64| a == b || a.is_nan() && b.is_nan();
+                assert!(eq(one[r], many[c][r]) && eq(one[r], cells[r * all.len() + c]), "Zeile {r}, Spalte {c}");
+                let z = rows[r][c] as f64;
+                assert!(z.is_nan() && one[r].is_nan() || (z - one[r]).abs() < 1e-5, "Zeile {r}, Spalte {c}: {z} statt {}", one[r]);
+                assert!(!(one[r] < -900.0) && !(one[r] > 9000.0));
+            }
+        }
+        let i = |row: usize| row - v.fmt.data_start as usize;
+        (many[1][i(5)], many[7][i(6)], many[2][i(7)])
+    };
+    let t = check(&d);
+    assert!(t.0.is_nan());
+    assert_eq!((t.1, t.2), (0.5, 3.0));
+    // Auch mit verschobenen Spalten und Ersetzungsregeln.
+    d.put_column(0, false, "Neu", "", None);
+    check(&d);
+    d.add_rule(rule("Fehler", "-999", true));
+    check(&d);
+}
+
+#[test]
+fn ungueltige_werte_und_formeln() {
+    let (_t, _p, mut d) = open(b"a;b\n1;-999\n2;4\n3;;\n4;6\n");
+    d.set_invalid([(Invalid { codes: vec![-999.0], max: Some(9.0), ..Default::default() }, vec![ColSrc::Orig(1)])]);
+    let at = d.add_summary("SUMME", "Summe", &[1]).unwrap();
+    d.recalc();
+    assert_eq!(d.view.cell(at, 1), "10");
+    // Das Ergebnis einer Formel liegt über der Grenze und bleibt trotzdem gültig.
+    d.set_formula(4, 1, "=A4*20").unwrap();
+    d.recalc();
+    assert_eq!((d.view.cell(4, 1), d.view.cell(at, 1)), ("40".into(), "50".into()));
+    assert!(d.view.is_invalid(2, 1, "-999", Kind::Number) && !d.view.is_invalid(4, 1, "40", Kind::Number));
+    assert_eq!((d.view.cell_number(2, 1), d.view.cell_number(3, 1), d.view.cell_number(4, 1)), (None, Some(4.0), Some(40.0)));
+    // Wer die Regel ändert, bekommt neue Ergebnisse; der Text in der Zelle bleibt.
+    d.set_invalid([(Invalid { codes: vec![-999.0], fill: Some(1.0), ..Default::default() }, vec![ColSrc::Orig(1)])]);
+    d.recalc();
+    assert_eq!((d.view.cell(at, 1), d.view.cell(2, 1)), ("51".into(), "-999".into()));
 }

@@ -64,10 +64,12 @@ pub enum Step {
     Detrend,
     Derivative,
     Integral,
+    /// Überbrückt Lücken geradlinig bis zu dieser Zahl fehlender Werte
+    Connect(usize),
 }
 
 impl Step {
-    pub const ALL: [(&'static str, Step); 17] = [
+    pub const ALL: [(&'static str, Step); 18] = [
         ("Gleitender Mittelwert", Step::MovingAvg(11)),
         ("Savitzky-Golay", Step::SavGol { window: 21, order: 3 }),
         ("Exponentielle Glättung", Step::Exponential(0.2)),
@@ -79,6 +81,7 @@ impl Step {
         ("Bandsperre", Step::Bandstop { lo: 45.0, hi: 55.0, order: 2 }),
         ("Nullabgleich", Step::Zero(ZeroRef::FirstN(100))),
         ("Trend entfernen", Step::Detrend),
+        ("Lücken verbinden", Step::Connect(10)),
         ("Skalieren", Step::Scale { factor: 1.0, offset: 0.0 }),
         ("Auf 0 bis 1 normieren", Step::Normalize),
         ("Betrag", Step::Abs),
@@ -87,7 +90,7 @@ impl Step {
         ("Integral", Step::Integral),
     ];
     /// Überschrift und Zahl der Einträge aus `ALL` im Menü
-    pub const GROUPS: [(&'static str, usize); 4] = [("Glätten", 5), ("Frequenzfilter", 4), ("Anpassen", 5), ("Umrechnen", 3)];
+    pub const GROUPS: [(&'static str, usize); 4] = [("Glätten", 5), ("Frequenzfilter", 4), ("Anpassen", 6), ("Umrechnen", 3)];
 
     /// Grenzfrequenzen passend zur Abtastrate, damit ein neuer Filter sofort wirkt.
     pub fn tuned(mut self, rate: Option<f64>) -> Self {
@@ -136,7 +139,7 @@ pub fn apply(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64) -> Result<(
 /// Wie `apply`, meldet aber jeden fertigen Schritt.
 pub fn apply_in(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64, p: &Progress) -> Result<(), String> {
     p.total.fetch_add(steps.len() as u64, Relaxed);
-    let gaps: Vec<bool> = y.iter().map(|v| !v.is_finite()).collect();
+    let mut gaps: Vec<bool> = y.iter().map(|v| !v.is_finite()).collect();
     if steps.is_empty() || !fill_gaps(y) {
         return Ok(());
     }
@@ -197,6 +200,17 @@ pub fn apply_in(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64, p: &Prog
             Step::Rms(n) => {
                 let sq: Vec<f64> = y.iter().map(|v| v * v).collect();
                 *y = moving_avg(&sq, n).into_iter().map(|v| v.max(0.0).sqrt()).collect();
+            }
+            // Überbrückt sind sie schon; hier bleiben sie nur stehen. Am Rand fehlt ein Nachbar.
+            Step::Connect(n) => {
+                let mut i = 0;
+                while i < gaps.len() {
+                    let end = i + gaps[i..].iter().take_while(|g| **g).count();
+                    if i > 0 && end < gaps.len() && end - i <= n {
+                        gaps[i..end].fill(false);
+                    }
+                    i = end + 1;
+                }
             }
             Step::Abs => y.iter_mut().for_each(|v| *v = v.abs()),
             Step::Normalize => {
@@ -649,6 +663,17 @@ mod tests {
         apply(&x[..100], &mut y, &[Step::Hampel { window: 11, sigma: 4.0 }], 1.0).unwrap();
         assert!(y.iter().zip(&clean).all(|(a, b)| (a - b).abs() < 0.2));
         assert_eq!(Step::GROUPS.iter().map(|g| g.1).sum::<usize>(), Step::ALL.len());
+    }
+
+    #[test]
+    fn luecken_verbinden() {
+        let n = f64::NAN;
+        let x: Vec<f64> = (0..10).map(|i| i as f64).collect();
+        let mut y = vec![n, 1.0, n, n, 4.0, n, n, n, 8.0, n];
+        apply(&x, &mut y, &[Step::Connect(2)], 1.0).unwrap();
+        assert_eq!(format!("{y:?}"), "[NaN, 1.0, 2.0, 3.0, 4.0, NaN, NaN, NaN, 8.0, NaN]");
+        apply(&x, &mut y, &[Step::Connect(3), Step::Scale { factor: 2.0, offset: 0.0 }], 1.0).unwrap();
+        assert_eq!(format!("{y:?}"), "[NaN, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, NaN]");
     }
 
     #[test]

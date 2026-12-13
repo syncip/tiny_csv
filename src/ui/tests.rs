@@ -237,7 +237,9 @@ fn zahlenfeld_nimmt_komma_und_punkt() {
 #[test]
 fn heatmap_mit_achsen_aus_spalten() {
     let head = (0..20).map(|i| format!("P{i}")).collect::<Vec<_>>().join(";");
-    let row = |y: usize| format!("12.12.2026;08:{:02}:{:02};fest;{},5;", y / 60, y % 60, y) + &(0..20).map(|x| (x + y).to_string()).collect::<Vec<_>>().join(";");
+    let row = |y: usize| {
+        format!("12.12.2026;08:{:02}:{:02};fest;{},5;", y / 60, y % 60, y) + &(0..20).map(|x| (x + y).to_string()).collect::<Vec<_>>().join(";")
+    };
     let text = format!("Datum;Uhrzeit;Art;Y;{head}\n") + &(0..200).map(|y| row(y) + "\n").collect::<String>();
     let (_t, d) = doc(&text);
     let mut b = Bench::new();
@@ -369,7 +371,13 @@ fn zoomen_mit_dem_mausrad() {
     settle(&mut b, &mut c, &d);
     let wheel = |b: &mut Bench, c: &mut Chart, m: Modifiers| {
         b.frame(vec![Event::PointerMoved(pos2(500.0, 350.0))], m, &mut |ui| c.show(ui, &[&d], false));
-        let e = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 120.0), modifiers: m, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown };
+        let e = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 120.0),
+            modifiers: m,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        };
         b.frame(vec![e], m, &mut |ui| c.show(ui, &[&d], false));
         for _ in 0..20 {
             b.frame(vec![], m, &mut |ui| c.show(ui, &[&d], false));
@@ -458,6 +466,27 @@ fn einheiten_fuer_spaltenbereiche() {
     assert_eq!(((0..4).map(|c| d.view.col_unit(c)).collect::<Vec<_>>(), d.dirty()), (vec!["".into(), "mm".into(), "kN".into(), "kN".into()], false));
     // Das Fenster zeigt die festgelegten Einheiten wieder, zusammengefasst.
     assert_eq!(Import::new(&d, None, &[d.id], false).unit_list(), [("B", "mm"), ("C:D", "kN")].map(|(a, b)| (a.to_owned(), b.to_owned())));
+}
+
+#[test]
+fn ungueltige_werte_im_einlesefenster() {
+    use super::import::{Import, Profile};
+    let (_t, mut d) = doc("Zeit;P1;P2;P3\n0;1;-999;3\n1;-999;50;4,5\n");
+    let mut m = Import::new(&d, None, &[d.id], false);
+    m.set_invalid("", "-999", "", "");
+    m.set_invalid("C:Z", "-999; 4,5", "40", "0");
+    let json = serde_json::to_string(&m.read_as(&d).profile(&d.detected)).unwrap();
+    let list = serde_json::from_str::<Profile>(&json).unwrap().read_as(d.id).invalid;
+    assert_eq!(list[1].1, ["P2", "P3"]);
+    let cols = [(0..4).map(|c| d.view.col_src(c)).collect::<Vec<_>>(), (2..4).map(|c| d.view.col_src(c)).collect()];
+    d.set_invalid(list.into_iter().zip(cols).map(|(a, b)| (a.0, b)));
+    assert!(!d.dirty());
+    let v = d.view.extract(&[1, 2, 3], &Default::default()).unwrap();
+    assert!(v[0][1].is_nan());
+    assert_eq!((v[0][0], &v[1], &v[2]), (1.0, &vec![0.0, 0.0], &vec![3.0, 0.0]));
+    // Das Fenster zeigt jede Regel mit den Spalten, für die sie noch gilt.
+    let t = |l: [&str; 4]| l.map(str::to_owned);
+    assert_eq!(Import::new(&d, None, &[d.id], false).invalid_list(), [t(["A:B", "-999", "", ""]), t(["C:D", "-999; 4,5", "40", "0"])]);
 }
 
 #[test]
