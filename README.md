@@ -68,12 +68,17 @@ X and Y can each be taken from a column; point lists (`X;Y;Z`) work as well. Zoo
 Dropouts such as −999 are detected and can be hidden. Plane levelling and profile sections are included.
 
 **Is anything hidden?** A bar below every plot states how many profiles or points are shown, how many lie outside the view, and how many are
-combined into one line of the image. It turns green as soon as each profile is drawn individually. "Alle Profile laden"
+combined into one line of the image. It turns green as soon as each profile is drawn individually. A table lists rows and columns: total, inside and outside the view,
+still missing, and how many share one point of the image. "Alle Profile laden"
 shows the largest deviation instead of the mean, so that a single spike among a million profiles stays visible.
+
+**Always responsive.** Long calculations run in the background. A message on the view names the current step and shows progress and, where
+possible, the remaining time.
 
 **Outliers and smoothing in heatmap and 3D.** Outlier removal offers Hampel (moving median), MAD, standard deviation,
 interquartile range and jump height, with threshold, direction, smallest deviation and the kind of replacement. A preview shows
-the affected points of a profile and can jump to the strongest deviation in the file. Mean, Gaussian, median, Savitzky-Golay, low-pass,
+the affected points of a profile and can jump to the strongest deviation in the file. Settings take effect with "Anwenden" and are
+undone with "Nicht anwenden". Mean, Gaussian, median, Savitzky-Golay, low-pass,
 high-pass and band-pass can be combined, each with its own size in X and Y.
 
 ## Performance

@@ -203,6 +203,8 @@ fn heatmap_laedt_details_beim_zoomen() {
         assert_eq!(s.shown_max(), Some(77.0), "Originalwert erscheint");
         let (total, read, out, per) = s.counts();
         assert!(total == read && total + out == 10_000 && per <= 1.01, "{total} {read} {out} {per}");
+        // Einstellungen im Fenster ändern nichts, bis sie angewendet sind.
+        assert!(s.spec.clean.is_none());
         // Derselbe Wert gilt als Ausreißer.
         s.set_clean(Default::default());
         for _ in 0..100 {
@@ -268,6 +270,22 @@ fn heatmap_mit_achsen_aus_spalten() {
     settle(&mut b, &mut s);
     assert!(s.error().unwrap().contains("Art"), "{:?}", s.error());
     assert_eq!(s.axis_texts()[0].0, "Datum + Uhrzeit");
+}
+
+#[test]
+fn profile_ohne_uhrzeit_werden_gemeldet() {
+    let row = |y: usize| format!("12.12.2026;08:{:02}:{:02};", y / 60, y % 60) + &(0..20).map(|x| (x + y).to_string()).collect::<Vec<_>>().join(";");
+    let head = (0..20).map(|i| format!("P{i}")).collect::<Vec<_>>().join(";");
+    // Ab Zeile 3600 ist die Minute 60 und damit ungültig.
+    let (_t, d) = doc(&(format!("Datum;Uhrzeit;{head}\n") + &(0..3700).map(|y| row(y) + "\n").collect::<String>()));
+    let mut b = Bench::new();
+    let mut s = Surface::new(&d);
+    (s.spec.x, s.spec.y) = (d.view.date_clock().unwrap(), Axis::Row);
+    for _ in 0..60 {
+        b.frame(vec![], Modifiers::NONE, &mut |ui| s.heatmap(ui, &d, 1_000_000));
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!((s.counts().0, s.lost()), (3600, 100));
 }
 
 #[test]

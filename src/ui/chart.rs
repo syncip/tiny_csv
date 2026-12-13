@@ -679,6 +679,28 @@ impl Chart {
         !self.loads.is_empty() || self.series.iter().any(|s| s.job.is_some() || s.spec_job.is_some())
     }
 
+    /// Was gerade geladen oder gerechnet wird.
+    pub fn work(&self) -> Option<kit::Busy> {
+        if let Some(l) = self.loads.iter().min_by(|a, b| a.job.progress.fraction().total_cmp(&b.job.progress.fraction())) {
+            let mut b = kit::Busy::of(&l.job, "Spalten werden geladen");
+            b.detail = match self.loads.len() {
+                1 => format!("{} Spalten", l.cols.iter().filter(|c| **c != Axis::Row).count()).replace("1 Spalten", "1 Spalte"),
+                n => format!("{n} Dateien"),
+            };
+            return Some(b);
+        }
+        if let Some(s) = self.series.iter().find(|s| s.job.is_some()) {
+            let title = if s.steps.is_empty() { "Kurve wird aufgebaut" } else { "Filter werden gerechnet" };
+            let mut b = kit::Busy::of(s.job.as_ref()?, title);
+            b.detail = s.name.clone();
+            return Some(b);
+        }
+        let s = self.series.iter().find(|s| s.spec_job.is_some())?;
+        let mut b = kit::Busy::of(s.spec_job.as_ref()?, "Spektrum wird gerechnet");
+        b.detail = s.name.clone();
+        Some(b)
+    }
+
     /// Lädt fehlende Spalten und startet die Verarbeitung.
     pub fn update(&mut self, docs: &[&Document]) {
         self.refresh(docs);
@@ -1536,12 +1558,12 @@ impl Series {
                 self.stale = false;
                 let steps = self.steps.clone();
                 let rate = self.rate.or(self.auto_rate).unwrap_or(f64::NAN);
-                self.job = Some(Job::spawn("Kurve berechnen", move |_| {
+                self.job = Some(Job::spawn("Kurve berechnen", move |p| {
                     if steps.is_empty() {
                         return (Arc::new(Curve::new(x, y)), None);
                     }
                     let mut v = (*y).clone();
-                    match dsp::apply(&x, &mut v, &steps, rate) {
+                    match dsp::apply_in(&x, &mut v, &steps, rate, p) {
                         Ok(()) => (Arc::new(Curve::new(x, Arc::new(v))), None),
                         Err(e) => (Arc::new(Curve::new(x, y)), Some(e)),
                     }

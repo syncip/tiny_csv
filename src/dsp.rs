@@ -3,9 +3,11 @@
 //! Alle Filter sind nullphasig (vorwärts und rückwärts), Kurven werden also nicht verschoben.
 //! Lücken (NaN) werden für die Rechnung linear überbrückt und danach wiederhergestellt.
 
+use crate::core::job::Progress;
 use rustfft::{FftPlanner, num_complex::Complex64};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::sync::atomic::Ordering::Relaxed;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ZeroRef {
@@ -22,20 +24,43 @@ pub enum Step {
     Zero(ZeroRef),
     MovingAvg(usize),
     Median(usize),
-    SavGol { window: usize, order: usize },
-    Lowpass { hz: f64, order: usize },
-    Highpass { hz: f64, order: usize },
-    Bandpass { lo: f64, hi: f64, order: usize },
+    SavGol {
+        window: usize,
+        order: usize,
+    },
+    Lowpass {
+        hz: f64,
+        order: usize,
+    },
+    Highpass {
+        hz: f64,
+        order: usize,
+    },
+    Bandpass {
+        lo: f64,
+        hi: f64,
+        order: usize,
+    },
     /// Sperrt einen Frequenzbereich, z. B. Netzbrummen
-    Bandstop { lo: f64, hi: f64, order: usize },
+    Bandstop {
+        lo: f64,
+        hi: f64,
+        order: usize,
+    },
     /// Gewicht des neuen Werts
     Exponential(f64),
     /// Ersetzt Werte, die um mehr als `sigma` Streuungen vom Median abweichen
-    Hampel { window: usize, sigma: f64 },
+    Hampel {
+        window: usize,
+        sigma: f64,
+    },
     Rms(usize),
     Abs,
     Normalize,
-    Scale { factor: f64, offset: f64 },
+    Scale {
+        factor: f64,
+        offset: f64,
+    },
     Detrend,
     Derivative,
     Integral,
@@ -94,8 +119,7 @@ impl Step {
 /// Abtastrate aus dem Median der X-Abstände.
 pub fn sample_rate(x: &[f64]) -> Option<f64> {
     let stride = (x.len() / 10_000).max(1);
-    let mut d: Vec<f64> =
-        x.windows(2).step_by(stride).map(|w| w[1] - w[0]).filter(|d| d.is_finite() && *d > 0.0).collect();
+    let mut d: Vec<f64> = x.windows(2).step_by(stride).map(|w| w[1] - w[0]).filter(|d| d.is_finite() && *d > 0.0).collect();
     if d.is_empty() {
         return None;
     }
@@ -106,6 +130,12 @@ pub fn sample_rate(x: &[f64]) -> Option<f64> {
 
 /// Wendet die Schritte der Reihe nach an. `rate` in Werten je X-Einheit.
 pub fn apply(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64) -> Result<(), String> {
+    apply_in(x, y, steps, rate, &Progress::default())
+}
+
+/// Wie `apply`, meldet aber jeden fertigen Schritt.
+pub fn apply_in(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64, p: &Progress) -> Result<(), String> {
+    p.total.fetch_add(steps.len() as u64, Relaxed);
     let gaps: Vec<bool> = y.iter().map(|v| !v.is_finite()).collect();
     if steps.is_empty() || !fill_gaps(y) {
         return Ok(());
@@ -114,11 +144,7 @@ pub fn apply(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64) -> Result<(
         match *s {
             Step::Zero(r) => {
                 let pick = |sel: &dyn Fn(usize) -> bool| {
-                    let (s, n) = y
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| !gaps[*i] && sel(*i))
-                        .fold((0.0, 0usize), |(s, n), (_, v)| (s + v, n + 1));
+                    let (s, n) = y.iter().enumerate().filter(|(i, _)| !gaps[*i] && sel(*i)).fold((0.0, 0usize), |(s, n), (_, v)| (s + v, n + 1));
                     if n > 0 { Ok(s / n as f64) } else { Err("Nullabgleich: keine Werte im Bereich".to_owned()) }
                 };
                 let z = match r {
@@ -199,6 +225,7 @@ pub fn apply(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64) -> Result<(
                 }
             }
         }
+        p.add(1);
     }
     for (v, g) in y.iter_mut().zip(&gaps) {
         if *g {
@@ -326,9 +353,7 @@ fn savgol_weights(window: usize, order: usize, at: f64) -> Vec<f64> {
     let half = (window / 2) as f64;
     let t = |i: usize| (i as f64 - half) / half;
     let m = order + 1;
-    let a = (0..m)
-        .map(|r| (0..m).map(|c| (0..window).map(|i| t(i).powi((r + c) as i32)).sum()).collect())
-        .collect();
+    let a = (0..m).map(|r| (0..m).map(|c| (0..window).map(|i| t(i).powi((r + c) as i32)).sum()).collect()).collect();
     let c = solve(a, (0..m).map(|k| at.powi(k as i32)).collect());
     (0..window).map(|i| (0..m).map(|k| c[k] * t(i).powi(k as i32)).sum()).collect()
 }
@@ -566,11 +591,7 @@ pub fn align_y(ax: &[f64], ay: &[f64], bx: &[f64], by: &[f64], dx: f64) -> Optio
         return None;
     }
     let stride = (bx.len() / 20_000).max(1);
-    let d: Vec<f64> = (0..bx.len())
-        .step_by(stride)
-        .map(|i| interp(ax, ay, bx[i] + dx) - by[i])
-        .filter(|d| d.is_finite())
-        .collect();
+    let d: Vec<f64> = (0..bx.len()).step_by(stride).map(|i| interp(ax, ay, bx[i] + dx) - by[i]).filter(|d| d.is_finite()).collect();
     (!d.is_empty()).then(|| d.iter().sum::<f64>() / d.len() as f64)
 }
 

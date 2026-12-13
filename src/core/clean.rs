@@ -339,7 +339,7 @@ impl Smooth {
         }
     }
 
-    fn apply(&self, r: &mut Raster) {
+    pub fn apply(&self, r: &mut Raster) {
         // Bildpunkte je Messpunkt
         let k = [r.w as f64 / (r.rect.x1 - r.rect.x0), r.h as f64 / (r.rect.y1 - r.rect.y0)];
         let px = |s: [f64; 2]| [s[0] * k[0], s[1] * k[1]];

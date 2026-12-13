@@ -5,7 +5,7 @@
 //! und Maximum zusammen. Reicht ihre Auflösung nicht, wird der sichtbare Ausschnitt
 //! direkt aus der Datei gelesen.
 
-use super::clean::{Clean, Smooth, Work, reach, smooth};
+use super::clean::{Clean, Smooth, Work, reach};
 use super::job::Progress;
 use super::layout::{Cloud, Form, Layout, Order};
 use super::view::{Axis, RowSrc, View};
@@ -202,7 +202,7 @@ impl Acc {
 }
 
 impl Rect {
-    fn swap(self) -> Self {
+    pub fn swap(self) -> Self {
         Self { x0: self.y0, x1: self.y1, y0: self.x0, y1: self.x1 }
     }
 }
@@ -615,6 +615,8 @@ impl Overview {
         };
         let (full, r) = (self.full(), s.rect);
         let pad = reach(&s.steps);
+        // Jeder Schritt zählt so viel wie das Lesen der Bildzeilen.
+        p.total.store((s.h * (1 + s.steps.len())) as u64, Relaxed);
         if pad == [0.0; 2] {
             let mut out = get(r, s.w, s.h)?;
             if s.plane != [0.0; 3] {
@@ -639,11 +641,19 @@ impl Overview {
             k *= 0.8;
             (e, w, h) = size(k);
         }
+        p.total.store(h as u64 * (1 + s.steps.len()) as u64, Relaxed);
         let mut wide = get(e, w as usize, h as usize)?;
         if s.plane != [0.0; 3] {
             wide.subtract(s.plane);
         }
-        smooth(&mut wide, &s.steps);
+        let filled = wide.w > 0 && wide.h > 0;
+        for (i, step) in s.steps.iter().enumerate().filter(|_| filled) {
+            if p.cancelled() {
+                return None;
+            }
+            p.done.store(h as u64 * (1 + i as u64), Relaxed);
+            step.apply(&mut wide);
+        }
         Some(wide.crop(r))
     }
 }
@@ -719,6 +729,7 @@ fn detail(v: &View, s: &GridSpec, order: Option<(&Order, f64)>, r: Rect, w: usiz
             for (o, a) in out.iter_mut().zip(acc.iter()) {
                 *o = a.get(agg);
             }
+            p.add(1);
         },
     );
     (!p.cancelled()).then_some(Raster { w, h, rect, vals })

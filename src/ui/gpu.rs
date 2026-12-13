@@ -1,10 +1,12 @@
 //! 3D-Oberfläche auf der Grafikkarte. Gezeichnet wird nur, wenn sich etwas ändert.
 
-use crate::core::grid::Raster;
+use crate::core::grid::{Raster, Rect};
+use crate::core::job::{Job, Poll};
 use eframe::egui::{Color32, TextureId};
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu::{self, util::DeviceExt};
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 pub type Mat4 = [[f32; 4]; 4]; // spaltenweise
 
@@ -162,11 +164,67 @@ fn level(z: f32) -> f32 { return (z - u.dims.z) / max(u.dims.w - u.dims.z, 1e-20
 "#;
 
 struct Mesh {
+    rect: Rect,
     bind: wgpu::BindGroup,
     index: wgpu::Buffer,
     count: u32,
     w: usize,
     h: usize,
+}
+
+/// Breite, Höhe, Eckenliste und deren Länge eines früheren Netzes
+type Old = Option<(usize, usize, wgpu::Buffer, u32)>;
+
+impl Mesh {
+    fn new(d: &wgpu::Device, q: &wgpu::Queue, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, old: Old, r: &Raster) -> Option<Self> {
+        if r.w < 2 || r.h < 2 {
+            return None;
+        }
+        let vals: Vec<f32> = r.vals.iter().map(|v| if v.is_finite() { *v } else { 1e30 }).collect();
+        let tex = d.create_texture_with_data(
+            q,
+            &wgpu::TextureDescriptor {
+                label: Some("hoehen"),
+                size: wgpu::Extent3d { width: r.w as u32, height: r.h as u32, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&vals),
+        );
+        let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tex.create_view(&Default::default())) },
+            ],
+        });
+        let (index, count) = match old {
+            Some((w, h, index, count)) if (w, h) == (r.w, r.h) => (index, count),
+            _ => {
+                let mut v: Vec<u32> = Vec::with_capacity((r.w - 1) * (r.h - 1) * 6);
+                for j in 0..r.h - 1 {
+                    for i in 0..r.w - 1 {
+                        let a = (j * r.w + i) as u32;
+                        let b = a + r.w as u32;
+                        v.extend([a, a + 1, b, b, a + 1, b + 1]);
+                    }
+                }
+                let buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("netz"),
+                    contents: bytemuck::cast_slice(&v),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                (buf, v.len() as u32)
+            }
+        };
+        Some(Self { rect: r.rect, bind, index, count, w: r.w, h: r.h })
+    }
 }
 
 struct Target {
@@ -182,6 +240,8 @@ pub struct Renderer {
     layout: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
     mesh: Option<Mesh>,
+    /// Baut das nächste Netz; große Netze brauchen dafür Sekunden.
+    next: Option<Job<Option<Mesh>>>,
     target: Option<Target>,
     id: Option<TextureId>,
     last: Option<Box<Uniform>>,
@@ -193,10 +253,8 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 impl Renderer {
     pub fn new(rs: &RenderState) -> Self {
         let d = &rs.device;
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("oberflaeche"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
+        let module =
+            d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("oberflaeche"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[
@@ -222,20 +280,11 @@ impl Renderer {
                 },
             ],
         });
-        let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
+        let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("oberflaeche"),
             layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH,
@@ -260,7 +309,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Self { rs: rs.clone(), pipeline, layout, uniform, mesh: None, target: None, id: None, last: None }
+        Self { rs: rs.clone(), pipeline, layout, uniform, mesh: None, next: None, target: None, id: None, last: None }
     }
 
     /// Größte Kantenlänge des Netzes, die Grafikspeichergrenzen einhält.
@@ -270,60 +319,28 @@ impl Renderer {
         by_buffer.min(l.max_texture_dimension_2d as usize)
     }
 
-    pub fn set_data(&mut self, r: &Raster) {
-        self.last = None;
-        if r.w < 2 || r.h < 2 {
-            self.mesh = None;
-            return;
+    /// Baut das Netz im Hintergrund. Bis es fertig ist, bleibt das bisherige stehen.
+    pub fn set_data(&mut self, r: Arc<Raster>) {
+        let (d, q) = (self.rs.device.clone(), self.rs.queue.clone());
+        let (layout, uniform) = (self.layout.clone(), self.uniform.clone());
+        let old = self.mesh.as_ref().map(|m| (m.w, m.h, m.index.clone(), m.count));
+        self.next = Some(Job::spawn("Netz aufbauen", move |_| Mesh::new(&d, &q, &layout, &uniform, old, &r)));
+    }
+
+    /// Übernimmt ein fertiges Netz. Liefert, ob noch eines gebaut wird.
+    pub fn poll(&mut self) -> bool {
+        match self.next.as_ref().map(Job::poll) {
+            Some(Poll::Pending) => return true,
+            Some(Poll::Ready(m)) => (self.mesh, self.next, self.last) = (m, None, None),
+            Some(Poll::Failed) => self.next = None,
+            None => {}
         }
-        let d = &self.rs.device;
-        let vals: Vec<f32> = r.vals.iter().map(|v| if v.is_finite() { *v } else { 1e30 }).collect();
-        let tex = d.create_texture_with_data(
-            &self.rs.queue,
-            &wgpu::TextureDescriptor {
-                label: Some("hoehen"),
-                size: wgpu::Extent3d { width: r.w as u32, height: r.h as u32, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            bytemuck::cast_slice(&vals),
-        );
-        let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&tex.create_view(&Default::default())),
-                },
-            ],
-        });
-        let (index, count) = match self.mesh.take() {
-            Some(m) if (m.w, m.h) == (r.w, r.h) => (m.index, m.count),
-            _ => {
-                let mut v: Vec<u32> = Vec::with_capacity((r.w - 1) * (r.h - 1) * 6);
-                for j in 0..r.h - 1 {
-                    for i in 0..r.w - 1 {
-                        let a = (j * r.w + i) as u32;
-                        let b = a + r.w as u32;
-                        v.extend([a, a + 1, b, b, a + 1, b + 1]);
-                    }
-                }
-                let buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("netz"),
-                    contents: bytemuck::cast_slice(&v),
-                    usage: wgpu::BufferUsages::INDEX,
-                });
-                (buf, v.len() as u32)
-            }
-        };
-        self.mesh = Some(Mesh { bind, index, count, w: r.w, h: r.h });
+        false
+    }
+
+    /// Ausschnitt, den das gezeigte Netz abdeckt
+    pub fn shown(&self) -> Option<Rect> {
+        self.mesh.as_ref().map(|m| m.rect)
     }
 
     fn resize(&mut self, size: [u32; 2]) {

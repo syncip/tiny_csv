@@ -872,6 +872,31 @@ impl App {
         });
     }
 
+    /// Die wichtigste laufende Arbeit, für die Meldung über der Ansicht
+    fn work(&self) -> Option<kit::Busy> {
+        let o = self.pos(self.active).map(|i| &self.open[i]);
+        if let Some(j) = &self.saving {
+            return Some(kit::Busy::of(j, "Datei wird gespeichert"));
+        }
+        if let Some(c) = self.computing.first() {
+            let mut b = kit::Busy::of(&c.job, if c.job.label == "Spalte filtern" { "Spalte wird gefiltert" } else { "Spalte wird berechnet" });
+            b.detail = c.name.clone();
+            return Some(b);
+        }
+        if let Some((_, j)) = &self.find.job {
+            return Some(kit::Busy::of(j, "Datei wird durchsucht"));
+        }
+        if let Some(j) = o.and_then(|o| o.doc.index_job.as_ref()) {
+            return Some(kit::Busy::of(j, "Zeilen werden erfasst"));
+        }
+        let own = match self.mode {
+            Mode::Table => None,
+            Mode::Chart => self.chart.work(),
+            Mode::Heatmap | Mode::Solid => o.and_then(|o| o.surface.as_ref()).and_then(|s| s.work(self.mode == Mode::Solid)),
+        };
+        own.or_else(|| Some(kit::Busy::of(&o?.calc.as_ref()?.1, "Formeln werden berechnet")))
+    }
+
     fn status(&mut self, ui: &mut Ui) {
         let mut import = false;
         ui.horizontal_centered(|ui| {
@@ -1377,7 +1402,7 @@ impl App {
                         let mut v = view.axis_values(&axes, p)?;
                         let (mut y, x) = (v.pop()?, v.pop()?);
                         let rate = rate.or_else(|| dsp::sample_rate(&x)).unwrap_or(f64::NAN);
-                        Some(dsp::apply(&x, &mut y, &steps, rate).map(|()| y))
+                        Some(dsp::apply_in(&x, &mut y, &steps, rate, p).map(|()| y))
                     }),
                 });
             }
@@ -1766,6 +1791,7 @@ impl eframe::App for App {
         }
         let central = egui::CentralPanel::default().frame(egui::Frame::new().fill(root.visuals().extreme_bg_color));
         central.show(root, |ui| {
+            let area = ui.max_rect();
             let Some(i) = self.pos(self.active) else {
                 if self.opening.is_empty() {
                     self.welcome(ui);
@@ -1803,6 +1829,9 @@ impl eframe::App for App {
                         s.solid(ui, &o.doc, rs, &mut self.gpu, self.budget);
                     }
                 }
+            }
+            if let Some(b) = self.work() {
+                kit::busy(ui, area, &b);
             }
         });
         self.dialogs(&ctx);

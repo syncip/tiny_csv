@@ -9,7 +9,7 @@ use crate::core::clean::{Clean, Method, Replace, Side, Smooth, Work, smooth};
 use crate::core::detect::Kind;
 use crate::core::doc::Document;
 use crate::core::grid::{self, Agg, GridSpec, Overview, Raster, Rect, Shot};
-use crate::core::job::{Job, Poll, Progress};
+use crate::core::job::{Job, Poll, Progress, heavy};
 use crate::core::layout::{self, Form, Layout};
 use crate::core::view::{Axis, View};
 use eframe::egui::{
@@ -39,17 +39,30 @@ struct Want {
 struct Feed {
     want: Option<Want>,
     since: Option<Instant>,
-    coarse: Option<(Want, Job<Option<Raster>>)>,
-    fine: Option<Job<Option<Raster>>>,
+    coarse: Option<(Want, Job<Shown>)>,
+    fine: Option<Job<Shown>>,
     fine_done: bool,
     /// Das gezeigte Raster stammt direkt aus der Datei.
     exact: bool,
     raster: Option<Arc<Raster>>,
+    /// Kleinster und größter Wert des Rasters
+    range: Option<(f32, f32)>,
     version: u64,
 }
 
+/// Ein Raster mit seinem Wertebereich; beides entsteht im Hintergrund.
+type Shown = Option<(Raster, Option<(f32, f32)>)>;
+
+fn with_range(r: Option<Raster>) -> Shown {
+    r.map(|r| {
+        let range = r.range();
+        (r, range)
+    })
+}
+
 impl Feed {
-    fn request(&mut self, ctx: &egui::Context, want: Want, o: &Arc<Overview>, v: &View) {
+    /// `complete`: Die Übersicht enthält schon alle Werte.
+    fn request(&mut self, ctx: &egui::Context, want: Want, o: &Arc<Overview>, v: &View, complete: bool) {
         if self.want.as_ref() != Some(&want) {
             self.want = Some(want);
             self.since = Some(Instant::now());
@@ -94,10 +107,12 @@ impl Feed {
             }
         }
         let settled = self.since.is_some_and(|t| t.elapsed() > Duration::from_millis(120));
-        if self.coarse.is_none() && self.fine.is_none() && !self.fine_done && o.needs_detail(want.shot.rect, want.shot.w, want.shot.h) {
+        // Solange die ganze Datei ohnehin gelesen wird, lohnen sich nur kleine Ausschnitte.
+        let worth = complete || o.profiles(want.shot.rect) < 20_000;
+        if worth && self.coarse.is_none() && self.fine.is_none() && !self.fine_done && o.needs_detail(want.shot.rect, want.shot.w, want.shot.h) {
             if settled {
                 let (v, o) = (v.clone(), o.clone());
-                self.fine = Some(Job::spawn("Details laden", move |p| o.shot(&want.shot, Some(&v), p)));
+                self.fine = Some(Job::spawn("Details laden", move |p| with_range(o.shot(&want.shot, Some(&v), p))));
             }
             ctx.request_repaint_after(Duration::from_millis(40));
         }
@@ -109,10 +124,11 @@ impl Feed {
     fn start_coarse(&mut self, o: &Arc<Overview>) {
         let (o, w) = (o.clone(), self.want.clone().unwrap());
         let key = w.clone();
-        self.coarse = Some((key, Job::spawn("Ansicht berechnen", move |p| o.shot(&w.shot, None, p))));
+        self.coarse = Some((key, Job::spawn("Ansicht berechnen", move |p| with_range(o.shot(&w.shot, None, p)))));
     }
 
-    fn publish(&mut self, r: Raster, exact: bool) {
+    fn publish(&mut self, (r, range): (Raster, Option<(f32, f32)>), exact: bool) {
+        self.range = range;
         self.raster = Some(Arc::new(r));
         self.exact = exact;
         self.version += 1;
@@ -130,6 +146,39 @@ const SCALE_W: f32 = 78.0;
 /// Mehr Netzpunkte überfordern einfache Grafikkarten.
 const MAX_MESH: usize = 6_000_000;
 
+/// Ersatzwert für Aussetzer und der Bereich ohne ihn
+type Dropouts = Option<(f32, (f32, f32))>;
+type Built = Option<(Overview, Dropouts)>;
+
+/// Sucht in einer frischen Übersicht gleich nach Aussetzern. Nur die rohen Werte verraten sie.
+fn with_dropouts(o: Option<Overview>) -> Built {
+    o.map(|o| {
+        let raw = o.spec.valid == (f32::NEG_INFINITY, f32::INFINITY) && o.spec.clean.is_none();
+        let d = if raw { grid::find_dropouts(&o.mean) } else { None };
+        (o, d)
+    })
+}
+
+/// Übersicht, Nullabgleich und Filter, zu denen Ebene und Farbbereich gehören
+type PlaneKey = (u64, Level, Arc<Vec<Smooth>>);
+type PlaneFit = ([f64; 3], Option<(f32, f32)>);
+
+/// Ausgleichsebene und üblicher Wertebereich einer Übersicht
+fn fit_plane(o: &Overview, level: Level, steps: &[Smooth]) -> PlaneFit {
+    let mut r = o.sample(o.full(), 600, 600, Agg::Mean);
+    let plane = match level {
+        Level::None => [0.0; 3],
+        Level::Plane => r.plane(),
+        Level::Mean => {
+            let ok = || r.vals.iter().filter(|v| v.is_finite());
+            [ok().map(|v| *v as f64).sum::<f64>() / ok().count().max(1) as f64, 0.0, 0.0]
+        }
+    };
+    r.subtract(plane);
+    smooth(&mut r, steps);
+    (plane, r.quantiles(0.002))
+}
+
 pub struct Surface {
     pub spec: GridSpec,
     /// Erste und letzte Zeile (ab 0, Ende ausschließlich), wenn nicht alle Daten gemeint sind
@@ -141,12 +190,16 @@ pub struct Surface {
     agg: Agg,
     /// Alle Profile in die Ansicht holen: feinstes Netz, und beim Zusammenfassen zählt die größte Abweichung.
     all: bool,
-    clean_on: bool,
+    /// Auf Heatmap und 3D angewendete Bereinigung
+    applied: Option<Clean>,
+    /// Einstellungen im Fenster; sie gelten erst nach „Anwenden“.
     clean: Clean,
     /// Fenster „Ausreißer entfernen“ offen?
     clean_open: bool,
     /// Profil in der Vorschau des Fensters, als Dateizeile ab Datenbeginn
     probe: u64,
+    /// Sucht die stärkste Abweichung für die Vorschau.
+    seek: Option<Job<Option<(u64, usize)>>>,
     steps: Arc<Vec<Smooth>>,
     level: Level,
     map: Map,
@@ -164,14 +217,17 @@ pub struct Surface {
     axis_error: Option<String>,
     overview: Option<Arc<Overview>>,
     complete: bool,
-    preview_job: Option<Job<Option<Overview>>>,
-    build_job: Option<Job<Option<Overview>>>,
+    preview_job: Option<Job<Built>>,
+    build_job: Option<Job<Built>>,
+    /// Datenzeilen der Übersicht, auch solche ohne gültigen Achsenwert
+    file_rows: u64,
     generation: u64,
-    plane_for: Option<(u64, Level, Arc<Vec<Smooth>>)>,
+    plane_for: Option<PlaneKey>,
+    plane_job: Option<(PlaneKey, Job<PlaneFit>)>,
     plane: [f64; 3],
     auto: Option<(f32, f32)>,
     /// Erkannter Ersatzwert für Aussetzer und passender Gültigkeitsbereich
-    dropouts: Option<(f32, (f32, f32))>,
+    dropouts: Dropouts,
 
     heat: Feed,
     tex: Option<TextureHandle>,
@@ -180,9 +236,13 @@ pub struct Surface {
     reset_view: bool,
     equal: bool,
     cursor: Option<[f64; 2]>,
+    cut: Option<(CutKey, Arc<Cut>)>,
+    cut_job: Option<(CutKey, Job<Cut>)>,
 
     solid: Feed,
     mesh_version: u64,
+    /// Seit wann die Grafikkarte ein neues Netz bekommt
+    meshing: Option<Instant>,
     pub camera: Camera,
     region: Rect,
     quality: usize,
@@ -192,6 +252,12 @@ pub struct Surface {
     pub area: egui::Rect,
 }
 
+/// Profil- und Längsschnitt
+type Cut = (Vec<[f64; 2]>, Vec<[f64; 2]>);
+/// Spalte, Zeile, Übersicht, Nullabgleich, Zusammenfassung und Filter eines Schnitts
+type CutKey = (u64, u64, u64, u8, u8, Arc<Vec<Smooth>>);
+
+#[derive(Clone)]
 struct AxisView {
     origin: f64,
     step: f64,
@@ -257,10 +323,11 @@ impl Surface {
             valid: (-1000.0, 1000.0),
             agg: Agg::Mean,
             all: false,
-            clean_on: false,
+            applied: None,
             clean: Clean::default(),
             clean_open: false,
             probe: 0,
+            seek: None,
             steps: Arc::default(),
             level: Level::None,
             map: Map::Viridis,
@@ -277,8 +344,10 @@ impl Surface {
             complete: false,
             preview_job: None,
             build_job: None,
+            file_rows: 0,
             generation: 0,
             plane_for: None,
+            plane_job: None,
             plane: [0.0; 3],
             auto: None,
             dropouts: None,
@@ -289,8 +358,11 @@ impl Surface {
             reset_view: true,
             equal: false,
             cursor: None,
+            cut: None,
+            cut_job: None,
             solid: Feed::default(),
             mesh_version: 0,
+            meshing: None,
             camera: Camera::default(),
             region: empty,
             quality: 700,
@@ -378,11 +450,12 @@ impl Surface {
         if !doc.ready() || data.n_data_rows() == 0 {
             return;
         }
+        self.file_rows = data.n_data_rows();
         self.spec.cols.end = self.spec.cols.end.min(doc.view.n_cols());
         self.spec.cols.start = self.spec.cols.start.min(self.spec.cols.end.saturating_sub(1));
         let open = |v: f32| if v.abs() >= OPEN { v.signum() * f32::INFINITY } else { v };
         self.spec.valid = if self.use_valid { (open(self.valid.0), open(self.valid.1)) } else { (f32::NEG_INFINITY, f32::INFINITY) };
-        self.spec.clean = self.clean_on.then_some(self.clean);
+        self.spec.clean = self.applied;
         // Der Punktabstand geht nur bei versetzten Profilen in das Raster selbst ein.
         let offset = self.spec.x != Axis::Row && self.spec.y != Axis::Row && self.spec.cols.len() > 1;
         self.spec.dx = if offset { self.pitch[0] } else { 1.0 };
@@ -426,8 +499,8 @@ impl Surface {
         match self.preview_job.as_ref().map(Job::poll) {
             Some(Poll::Ready(o)) => {
                 self.preview_job = None;
-                if let (Some(o), false) = (o, self.complete) {
-                    self.adopt(o);
+                if let (Some((o, d)), false) = (o, self.complete) {
+                    self.adopt(o, d);
                 }
             }
             Some(Poll::Failed) => self.preview_job = None,
@@ -436,8 +509,8 @@ impl Surface {
         match self.build_job.as_ref().map(Job::poll) {
             Some(Poll::Ready(o)) => {
                 self.build_job = None;
-                if let Some(o) = o {
-                    self.adopt(o);
+                if let Some((o, d)) = o {
+                    self.adopt(o, d);
                     self.complete = true;
                 }
             }
@@ -445,36 +518,74 @@ impl Surface {
             Some(Poll::Pending) => ctx.request_repaint_after(Duration::from_millis(50)),
             None => {}
         }
-        if let Some(o) = &self.overview {
+        match self.plane_job.as_ref().map(|(_, j)| j.poll()) {
+            Some(Poll::Ready((plane, auto))) => {
+                self.plane_for = self.plane_job.take().map(|j| j.0);
+                (self.plane, self.auto) = (plane, auto);
+            }
+            Some(Poll::Failed) => self.plane_for = self.plane_job.take().map(|j| j.0),
+            Some(Poll::Pending) => ctx.request_repaint_after(Duration::from_millis(10)),
+            None => {}
+        }
+        if let (Some(o), None) = (&self.overview, &self.plane_job) {
             let key = (self.generation, self.level, self.steps.clone());
             if self.plane_for.as_ref() != Some(&key) {
-                self.plane_for = Some(key);
-                let mut r = o.sample(o.full(), 600, 600, Agg::Mean);
-                self.plane = match self.level {
-                    Level::None => [0.0; 3],
-                    Level::Plane => r.plane(),
-                    Level::Mean => {
-                        let ok = || r.vals.iter().filter(|v| v.is_finite());
-                        [ok().map(|v| *v as f64).sum::<f64>() / ok().count().max(1) as f64, 0.0, 0.0]
-                    }
-                };
-                r.subtract(self.plane);
-                smooth(&mut r, &self.steps);
-                self.auto = r.quantiles(0.002);
+                let (o, level, steps) = (o.clone(), self.level, self.steps.clone());
+                self.plane_job = Some((key, Job::spawn("Farbbereich bestimmen", move |_| fit_plane(&o, level, &steps))));
+                ctx.request_repaint_after(Duration::from_millis(10));
             }
         }
+    }
+
+    /// Durchlauf über die ganze Datei, falls einer läuft
+    fn reading(&self) -> Option<kit::Busy> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(j) = &self.layout_job {
+            return Some(kit::Busy::of(j, "Achsen werden eingelesen"));
+        }
+        let j = self.build_job.as_ref()?;
+        let mut b = kit::Busy::of(j, if self.spec.clean.is_some() { "Ausreißer werden entfernt" } else { "Alle Profile werden eingelesen" });
+        let (done, total) = (j.progress.done.load(Relaxed), j.progress.total.load(Relaxed));
+        if total > 0 {
+            b.detail = format!("{} von {} Profilen", super::app::thousands(done.min(total)), super::app::thousands(total));
+        }
+        Some(b)
+    }
+
+    /// Was für die gezeigte Ansicht gerade gerechnet wird.
+    pub fn work(&self, three_d: bool) -> Option<kit::Busy> {
+        if let Some(b) = self.reading() {
+            return Some(b);
+        }
+        let names = || self.steps.iter().map(|s| Smooth::ALL[s.index()].0).collect::<Vec<_>>().join(", ");
+        let title = |plain: &str| if self.steps.is_empty() { plain.to_owned() } else { "Glättung und Filter werden gerechnet".to_owned() };
+        let feed = if three_d { &self.solid } else { &self.heat };
+        let mut b = if let Some(j) = &feed.fine {
+            kit::Busy::of(j, title("Einzelne Profile werden nachgeladen"))
+        } else if let Some((_, j)) = &feed.coarse {
+            kit::Busy::of(j, title("Ansicht wird berechnet"))
+        } else if let Some((_, j)) = &self.plane_job {
+            kit::Busy::of(j, title("Farbbereich wird bestimmt"))
+        } else if let (Some(started), true) = (self.meshing, three_d) {
+            let title = "3D-Netz wird aufgebaut".to_owned();
+            return Some(kit::Busy { title, detail: "Übergabe an die Grafikkarte".to_owned(), part: None, started });
+        } else {
+            kit::Busy::of(&self.cut_job.as_ref()?.1, "Schnitte werden berechnet")
+        };
+        b.detail = names();
+        Some(b)
     }
 
     fn start_build(&mut self, doc: &Document, budget: usize) {
         let Some(l) = self.layout.clone() else { return };
         let (v, s, k) = (self.data(doc), self.spec.clone(), l.clone());
-        self.preview_job = Some(Job::spawn("Vorschau", move |_| grid::preview(&v, &s, &k, 1024)));
+        self.preview_job = Some(Job::spawn("Vorschau", move |_| with_dropouts(grid::preview(&v, &s, &k, 1024))));
         let (v, s) = (self.data(doc), self.spec.clone());
-        self.build_job = Some(Job::spawn("Alle Werte einlesen", move |p| grid::build(&v, &s, &l, budget, p)));
+        self.build_job = Some(Job::spawn("Alle Werte einlesen", move |p| heavy(|| with_dropouts(grid::build(&v, &s, &l, budget, p)))));
     }
 
     /// Übernimmt eine neue Übersicht; bei geänderter Einteilung beginnt die Ansicht von vorn.
-    fn adopt(&mut self, o: Overview) {
+    fn adopt(&mut self, o: Overview, dropouts: Dropouts) {
         let full = o.full();
         let fresh = self.overview.as_ref().is_none_or(|old| {
             let moved = (old.layout.origin, old.layout.step) != (o.layout.origin, o.layout.step);
@@ -488,7 +599,7 @@ impl Surface {
         }
         // Nur die rohe Übersicht verrät Ersatzwerte.
         if o.spec.valid == (f32::NEG_INFINITY, f32::INFINITY) && o.spec.clean.is_none() && (fresh || self.dropouts.is_none()) {
-            self.dropouts = grid::find_dropouts(&o.mean);
+            self.dropouts = dropouts;
         }
         self.overview = Some(Arc::new(o));
         self.generation += 1;
@@ -588,7 +699,7 @@ impl Surface {
             });
         });
         kit::group(ui, "Daten aufbereiten", |ui| {
-            let r = kit::big(ui, icons::OUTLIER, "Ausreißer\nentfernen", self.clean_on);
+            let r = kit::big(ui, icons::OUTLIER, "Ausreißer\nentfernen", self.applied.is_some());
             if r.on_hover_text("Methode, Schwelle und Ersatzwerte einstellen, mit Vorschau an einem Profil").clicked() {
                 self.clean_open = true;
             }
@@ -626,28 +737,35 @@ impl Surface {
                 ui.label("Profile werden gelesen …");
                 return;
             };
-            let w = &c.word;
+            let (w, rows) = (c.word, &c.rows);
             let n = super::app::thousands;
-            let (color, text) = if c.read < c.total {
-                let t = format!("Vorschau: erst {} von {} {w} geladen, {} fehlen noch", n(c.read), n(c.total), n(c.total - c.read));
+            let merged = rows.merged() || c.cols.as_ref().is_some_and(Dim::merged);
+            let (color, text) = if rows.read < rows.seen {
+                let t = format!("Vorschau: {} von {} {w} im Bild, {} fehlen noch", n(rows.read), n(rows.seen), n(rows.seen - rows.read));
                 (ui.visuals().warn_fg_color, t)
-            } else if c.per > 1.01 {
-                let how = match (self.agg, self.all) {
-                    (Agg::Mean, true) => "die größte Abweichung",
-                    (Agg::Min, _) => "der kleinste Wert",
-                    (Agg::Max, _) => "der größte Wert",
-                    _ => "der Mittelwert",
+            } else if merged {
+                let part = |d: &Dim, w: &str, line: &str| {
+                    if d.merged() { format!("{} {w}, je {} pro {line}", n(d.seen), per_text(d.per())) } else { format!("{} {w} einzeln", n(d.seen)) }
                 };
-                let per = if c.per < 10.0 { super::fmt_num(c.per, 1..=1) } else { n(c.per.round() as u64) };
-                (kit::of(ui).accent, format!("Alle {} {w} geladen, je {per} in einer {}: gezeigt wird {how}", n(c.total), c.line))
+                let mut t = part(rows, w, c.line);
+                if let Some(d) = &c.cols {
+                    t += &format!("  ·  {}", part(d, "Spalten", if three_d { "Netzpunkt" } else { "Bildpunkt" }));
+                }
+                (kit::of(ui).accent, format!("{t}  ·  gezeigt wird {}", self.how()))
             } else {
-                (Color32::from_rgb(0x2e, 0x9e, 0x5b), format!("Vollständig: alle {} {w} einzeln gezeigt", n(c.total)))
+                let cols = c.cols.as_ref().map(|d| format!(" und {} Spalten", n(d.seen))).unwrap_or_default();
+                (Color32::from_rgb(0x2e, 0x9e, 0x5b), format!("Vollständig: alle {} {w}{cols} im Ausschnitt einzeln gezeigt", n(rows.seen)))
+            };
+            let (color, text) = if c.lost > 0 {
+                (ui.visuals().warn_fg_color, format!("{} {w} ohne gültigen Achsenwert fehlen  ·  {text}", n(c.lost)))
+            } else {
+                (color, text)
             };
             let (dot, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 4.5, color);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let t = if self.all { "Mittelwerte zeigen" } else { "Alle Profile laden" };
-                if (c.per > 1.01 || self.all) && self.agg == Agg::Mean && ui.button(t).on_hover_text(ALL_HINT).clicked() {
+                if (merged || self.all) && self.agg == Agg::Mean && ui.button(t).on_hover_text(ALL_HINT).clicked() {
                     self.all = !self.all;
                 }
                 if let Some((a, b)) = c.range {
@@ -658,9 +776,9 @@ impl Surface {
                     ui.add(egui::Spinner::new().size(13.0));
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let out = if c.out > 0 { format!("  ({} außerhalb des Ausschnitts)", n(c.out)) } else { String::new() };
+                    let out = if rows.all > rows.seen { format!("  ({} {w} außerhalb)", n(rows.all - rows.seen)) } else { String::new() };
                     let r = ui.add(egui::Label::new(text + &out).truncate());
-                    if c.per > 1.01 && self.agg == Agg::Mean && !self.all {
+                    if merged && self.agg == Agg::Mean && !self.all {
                         r.on_hover_text("Einzelne Spitzen können im Mittelwert untergehen. „Alle Profile laden“ macht sie sichtbar.");
                     }
                 });
@@ -671,28 +789,117 @@ impl Surface {
     fn cover(&self, three_d: bool) -> Option<Cover> {
         let (o, feed) = (self.overview.as_ref()?, if three_d { &self.solid } else { &self.heat });
         let r = feed.raster.as_ref()?;
-        let flip = o.layout.flipped();
-        let (lines, span) = if flip { (r.w, r.rect.x1 - r.rect.x0) } else { (r.h, r.rect.y1 - r.rect.y0) };
-        let (total, all) = (o.profiles(r.rect), o.profiles(o.full()));
+        let (full, flip) = (o.full(), o.layout.flipped());
+        let (rect, w, h) = if flip { (r.rect.swap(), r.h, r.w) } else { (r.rect, r.w, r.h) };
         // Die Übersicht löst höchstens ihre eigenen Zellen auf.
-        let cells = if feed.exact { lines as f64 } else { (span / o.fy).ceil().min(lines as f64) }.max(1.0);
-        let read = if self.complete || feed.exact { total } else { total.min(cells as u64) };
+        let lines = |n: usize, span: f64, f: f64| if feed.exact { n as f64 } else { (span / f).ceil().min(n as f64) }.max(1.0);
+        let (all, seen) = (o.profiles(full), o.profiles(r.rect).min(o.profiles(full)));
+        let cells = lines(h, rect.y1 - rect.y0, o.fy);
+        let read = if self.complete || feed.exact { seen } else { seen.min(cells as u64) };
+        let rows = Dim { all, seen, read, lines: (cells as u64).min(seen.max(1)) };
         let cloud = matches!(o.layout.form, Form::Cloud(_));
+        let cols = (!cloud).then(|| {
+            let all = o.spec.cols.len() as u64;
+            let seen = ((rect.x1.ceil() - rect.x0.floor()).max(1.0) as u64).min(all);
+            Dim { all, seen, read: seen, lines: (lines(w, rect.x1 - rect.x0, o.fx) as u64).min(seen.max(1)) }
+        });
         Some(Cover {
-            total,
-            read,
-            out: all - total.min(all),
-            per: total as f64 / cells,
+            lost: self.file_rows.saturating_sub(rows.all),
+            rows,
+            cols,
             loading: !self.complete || feed.busy(),
             word: if cloud { "Zeilen" } else { "Profile" },
             line: if three_d { "Netzzeile" } else { "Bildzeile" },
-            range: r.range(),
+            range: feed.range,
         })
+    }
+
+    /// Welcher Wert für zusammengefasste Profile steht
+    fn how(&self) -> &'static str {
+        match (self.agg, self.all) {
+            (Agg::Mean, true) => "die größte Abweichung",
+            (Agg::Min, _) => "der kleinste Wert",
+            (Agg::Max, _) => "der größte Wert",
+            _ => "der Mittelwert",
+        }
+    }
+
+    /// Aufstellung, wie viele Profile und Spalten zu sehen, zusammengefasst oder noch nicht gelesen sind
+    fn cover_ui(&mut self, ui: &mut Ui, three_d: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(c) = self.cover(three_d) else {
+            kit::note(ui, "Die Datei wird eingelesen …");
+            return;
+        };
+        let n = super::app::thousands;
+        // Während des Einlesens zählt, was der Durchlauf schon geschafft hat.
+        let running = self.build_job.as_ref().map(|j| j.progress.done.load(Relaxed).min(c.rows.all));
+        let dims = [Some(&c.rows), c.cols.as_ref()];
+        let table = |ui: &mut Ui, label: &str, hint: &str, strong: bool, get: &dyn Fn(usize, &Dim) -> String| {
+            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), kit::ROW - 4.0), Sense::hover());
+            let font = if strong { kit::bold(13.0) } else { FontId::proportional(13.0) };
+            let (p, ink) = (ui.painter(), ui.visuals().text_color());
+            p.text(rect.left_center(), Align2::LEFT_CENTER, label, font.clone(), ink);
+            for (k, d) in dims.iter().enumerate() {
+                let x = rect.max.x - if k == 0 { 72.0 } else { 0.0 };
+                p.text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, d.map_or("–".to_owned(), |d| get(k, d)), font.clone(), ink);
+            }
+            p.hline(rect.x_range(), rect.max.y + 2.0, Stroke::new(1.0, kit::of(ui).line));
+            if !hint.is_empty() {
+                r.on_hover_text(hint);
+            }
+        };
+        table(ui, "", "", true, &|k, _| if k == 0 { c.word.to_owned() } else { "Spalten".to_owned() });
+        table(ui, "Insgesamt", "In der Datei oder im gewählten Bereich", false, &|k, d| n(d.all + if k == 0 { c.lost } else { 0 }));
+        if c.lost > 0 {
+            let hint = "In diesen Zeilen fehlt ein gültiger Wert für die X- oder Y-Achse, z. B. eine lesbare Uhrzeit. Sie haben deshalb keinen Platz im Bild.";
+            table(ui, "Ohne Achsenwert", hint, true, &|k, _| n(if k == 0 { c.lost } else { 0 }));
+        }
+        table(ui, "Im Ausschnitt", "So viele liegen im gezeigten Ausschnitt.", false, &|_, d| n(d.seen));
+        table(ui, "Außerhalb", "Durch Hineinzoomen oder den Ausschnitt gerade nicht zu sehen", false, &|_, d| n(d.all - d.seen));
+        if c.rows.read < c.rows.seen {
+            table(ui, "Schon eingelesen", "Fortschritt des Durchlaufs über die ganze Datei", false, &|k, d| {
+                n(if k == 0 { running.unwrap_or(d.read) } else { d.read })
+            });
+            table(ui, "Davon im Bild", "Stichproben, aus denen die Vorschau besteht", false, &|_, d| n(d.read));
+            table(ui, "Fehlen im Bild", "Wird ergänzt, sobald alles eingelesen ist", true, &|_, d| n(d.seen - d.read));
+            return;
+        }
+        table(ui, "Weggelassen", "Im Ausschnitt nicht berücksichtigt", false, &|_, d| n(d.seen - d.read));
+        let points = if three_d { "Punkte im Netz" } else { "Punkte im Bild" };
+        table(ui, points, "So viele Zeilen und Spalten hat die Darstellung.", false, &|_, d| n(d.lines));
+        table(ui, "Je Punkt vereint", "So viele fallen auf einen Punkt der Darstellung. Bei 1 ist jeder Wert einzeln zu sehen.", true, &|_, d| {
+            per_text(d.per())
+        });
+        ui.add_space(2.0);
+        let merged: Vec<String> = [(&Some(&c.rows), c.word), (&c.cols.as_ref(), "Spalten")]
+            .iter()
+            .filter_map(|(d, w)| d.filter(|d| d.merged()).map(|_| (*w).to_owned()))
+            .collect();
+        if merged.is_empty() {
+            kit::note(ui, "Jeder Wert im Ausschnitt ist einzeln zu sehen.");
+            return;
+        }
+        kit::note(ui, format!("Alle Werte im Ausschnitt sind eingerechnet. Vereint sind {}, gezeigt wird {}.", merged.join(" und "), self.how()));
+        if c.rows.merged() {
+            let way = if three_d { "Wähle unter „Ausschnitt“" } else { "Zoome hinein auf" };
+            kit::note(ui, format!("{way} höchstens {} {}, um sie einzeln zu sehen.", n(c.rows.lines), c.word));
+        }
+        if self.agg == Agg::Mean {
+            let t = if self.all { "Mittelwerte zeigen" } else { "Alle Profile laden" };
+            if kit::buttons(ui, &[(t, ALL_HINT, true)]).is_some() {
+                self.all = !self.all;
+            }
+        }
     }
 
     #[cfg(test)]
     pub fn counts(&self) -> (u64, u64, u64, f64) {
-        self.cover(false).map(|c| (c.total, c.read, c.out, c.per)).unwrap()
+        self.cover(false).map(|c| (c.rows.seen, c.rows.read, c.rows.all - c.rows.seen, c.rows.per())).unwrap()
+    }
+    #[cfg(test)]
+    pub fn lost(&self) -> u64 {
+        self.cover(false).unwrap().lost
     }
     #[cfg(test)]
     pub fn set_all(&mut self, on: bool) {
@@ -700,12 +907,13 @@ impl Surface {
     }
     #[cfg(test)]
     pub fn set_clean(&mut self, c: Clean) {
-        (self.clean_on, self.clean) = (true, c);
+        (self.applied, self.clean) = (Some(c), c);
     }
 
     pub fn side_panel(&mut self, ui: &mut Ui, doc: &Document, three_d: bool, marked: (Range<u64>, Range<usize>)) {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
+            kit::section(ui, "umfang", "Was ist zu sehen?", true, |ui| self.cover_ui(ui, three_d));
             kit::section(ui, "z", "Z-Werte", true, |ui| {
                 let id = ui.make_persistent_id("bereich");
                 if !ui.memory(|m| m.has_focus(id)) && self.range_error.is_none() {
@@ -808,13 +1016,21 @@ impl Surface {
                     });
                     self.valid = (a, b);
                 }
-                kit::check_row(ui, &mut self.clean_on, "Ausreißer entfernen");
-                if self.clean_on {
-                    kit::prop(ui, "Methode", "", |ui| ui.add(egui::Label::new(Method::ALL[self.clean.method.index()].0).truncate()));
-                    self.removed_row(ui);
+                match &self.applied {
+                    Some(c) => {
+                        kit::prop(ui, "Ausreißer", "", |ui| ui.add(egui::Label::new(Method::ALL[c.method.index()].0).truncate()));
+                        self.removed_row(ui);
+                    }
+                    None => kit::prop(ui, "Ausreißer", "", |ui| {
+                        ui.label("werden gezeigt");
+                    }),
                 }
-                if kit::buttons(ui, &[("Einstellungen …", "Methode, Schwelle, Richtung und Ersatzwerte mit Vorschau", true)]).is_some() {
-                    self.clean_open = true;
+                let edit = ("Einstellungen …", "Methode, Schwelle, Richtung und Ersatzwerte mit Vorschau", true);
+                let off = ("Nicht anwenden", "Wieder die Werte aus der Datei zeigen", self.applied.is_some());
+                match kit::buttons(ui, &[edit, off]) {
+                    Some(0) => self.clean_open = true,
+                    Some(_) => self.applied = None,
+                    None => {}
                 }
             });
             kit::section(ui, "filter", "Glätten und filtern", true, |ui| self.steps_ui(ui));
@@ -993,7 +1209,7 @@ impl Surface {
         if !self.clean_open {
             return;
         }
-        let mut open = true;
+        let (mut open, mut close) = (true, false);
         let w = kit::window("Ausreißer entfernen").open(&mut open).default_pos(pos2(470.0, 420.0));
         w.show(ctx, |ui| {
             ui.set_width(560.0);
@@ -1008,7 +1224,6 @@ impl Surface {
                                 // Ein Zehntel der üblichen Spanne als Anfang
                                 *height = format!("{:.1e}", (b - a) / 10.0).parse().unwrap_or(1.0);
                             }
-                            self.clean_on = true;
                         }
                     }
                 });
@@ -1072,22 +1287,47 @@ impl Surface {
             ui.add_space(4.0);
             self.probe_ui(ui, doc);
             ui.separator();
-            kit::row(ui, |ui| {
-                ui.checkbox(&mut self.clean_on, "In Heatmap und 3D anwenden").on_hover_text("Die Datei selbst bleibt unverändert.");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let done = self.overview.as_ref().filter(|o| o.spec.clean.is_some() && self.complete && self.clean_on);
-                    if let Some(o) = done {
-                        let all = (o.profiles(o.full()) * o.spec.cols.len() as u64).max(1);
-                        let share = super::fmt_num(o.removed as f64 * 100.0 / all as f64, 0..=3);
-                        ui.label(format!("{} von {} Werten entfernt ({share} %)", super::app::thousands(o.removed), super::app::thousands(all)));
-                    } else if self.clean_on {
-                        ui.label("Alle Profile werden bereinigt …");
-                        ui.add(egui::Spinner::new().size(13.0));
+            let same = self.applied == Some(self.clean);
+            // Feste Höhe, damit das Fenster beim Rechnen nicht springt
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 44.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_min_size(vec2(ui.available_width(), 44.0));
+                let running = self.reading().filter(|_| self.applied.is_some());
+                if let Some(b) = &running {
+                    kit::row(ui, |ui| {
+                        ui.add(egui::Spinner::new().size(14.0));
+                        ui.label(RichText::new(&b.title).font(kit::bold(13.0)));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{:.0} %", b.part.unwrap_or(0.0) * 100.0)).font(kit::bold(13.0)));
+                            ui.label(RichText::new(b.text()).weak());
+                        });
+                    });
+                    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+                    kit::gauge(ui, bar, b.part);
+                } else if let (Some(o), true) = (self.overview.as_ref().filter(|o| o.spec.clean.is_some()), self.applied.is_some()) {
+                    let all = (o.profiles(o.full()) * o.spec.cols.len() as u64).max(1);
+                    let share = super::fmt_num(o.removed as f64 * 100.0 / all as f64, 0..=3);
+                    let n = super::app::thousands;
+                    ui.label(format!("Angewendet: {} von {} Werten entfernt ({share} %)", n(o.removed), n(all)));
+                    if !same {
+                        ui.colored_label(ui.visuals().warn_fg_color, "Die geänderten Einstellungen gelten erst nach „Anwenden“.");
                     }
-                });
+                } else {
+                    ui.label("Noch nicht angewendet. Heatmap und 3D zeigen alle Werte der Datei.");
+                    ui.label(RichText::new("Die Datei selbst bleibt in jedem Fall unverändert.").weak());
+                }
+            });
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::primary(ui, "Anwenden", !same) {
+                    self.applied = Some(self.clean);
+                }
+                let b = egui::Button::new("Nicht anwenden").min_size(vec2(120.0, 26.0));
+                if ui.add(b).on_hover_text("Bricht eine laufende Berechnung ab und zeigt wieder alle Werte der Datei").clicked() {
+                    self.applied = None;
+                    close = true;
+                }
             });
         });
-        self.clean_open = open;
+        self.clean_open = open && !close;
     }
 
     /// Ein Profil vor und nach der Bereinigung
@@ -1106,9 +1346,25 @@ impl Surface {
                 self.probe = k - 1;
             }
             let hint = "Springt zu dem Wert, der in der ganzen Datei am stärksten von seinen Nachbarn abweicht.";
+            match self.seek.as_ref().map(Job::poll) {
+                Some(Poll::Pending) => {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label("wird gesucht …");
+                    return;
+                }
+                Some(Poll::Ready(hit)) => {
+                    self.seek = None;
+                    if let Some((row, _)) = hit {
+                        self.probe = row.saturating_sub(data.fmt.data_start).min(n - 1);
+                    }
+                }
+                Some(Poll::Failed) => self.seek = None,
+                None => {}
+            }
             if ui.add_enabled(self.complete, egui::Button::new("Stärkste Abweichung suchen")).on_hover_text(hint).clicked() {
-                if let Some((row, _)) = self.overview.as_ref().and_then(|o| o.strongest(&data)) {
-                    self.probe = row - data.fmt.data_start;
+                if let Some(o) = self.overview.clone() {
+                    let v = data.clone();
+                    self.seek = Some(Job::spawn("Stärkste Abweichung suchen", move |_| o.strongest(&v)));
                 }
             }
         });
@@ -1232,7 +1488,9 @@ impl Surface {
                 let part = |a: f64, b: f64, n: usize| ((a / b * n as f64).ceil() as usize).clamp(1, 4096);
                 let want = self.want(r, part(r.x1 - r.x0, view.x1 - view.x0, w), part(r.y1 - r.y0, view.y1 - view.y0, h));
                 let data = self.data(doc);
-                self.heat.request(ui.ctx(), want, &o, &data);
+                if self.plane_job.is_none() {
+                    self.heat.request(ui.ctx(), want, &o, &data, self.complete);
+                }
             }
         }
         let pointer = out.response.hover_pos().map(|p| t.value_from_position(p));
@@ -1255,15 +1513,6 @@ impl Surface {
             }
         }
         self.scale(outer, frame.y_range(), room.max.x);
-        if !self.complete {
-            outer.painter().text(
-                frame.right_top() + vec2(-8.0, 8.0),
-                Align2::RIGHT_TOP,
-                "Vorschau aus Stichproben",
-                FontId::proportional(12.0),
-                outer.visuals().warn_fg_color,
-            );
-        }
     }
 
     /// Farbleiste mit Teilung rechts neben dem Bild
@@ -1312,24 +1561,23 @@ impl Surface {
     }
 
     /// Profil- und Längsschnitt an der angeklickten Stelle.
-    fn sections(&mut self, ui: &mut Ui, doc: &Document, o: &Overview) {
+    fn sections(&mut self, ui: &mut Ui, doc: &Document, o: &Arc<Overview>) {
         let Some([x, y]) = self.cursor else { return };
         let (col, row) = (x.floor(), y.floor());
         let axes = self.axes(&o.layout);
-        let key = egui::Id::unique(("schnitte", doc.id));
-        type Cut = Arc<(Vec<[f64; 2]>, Vec<[f64; 2]>)>;
-        type State = (u64, u64, u64, u8, u8, Arc<Vec<Smooth>>);
-        let state: State = (col as u64, row as u64, self.generation, self.level as u8, self.agg as u8 + 8 * self.all as u8, self.steps.clone());
-        let cached: Option<(State, Cut)> = ui.data(|d| d.get_temp(key));
-        let cut = match cached {
-            Some((s, c)) if s == state => c,
-            _ => {
-                let (across, along) = self.cuts(doc, o, x, y);
-                let c: Cut = Arc::new((across, along));
-                ui.data_mut(|d| d.insert_temp(key, (state, c.clone())));
-                c
-            }
-        };
+        let key: CutKey = (col as u64, row as u64, self.generation, self.level as u8, self.agg as u8 + 8 * self.all as u8, self.steps.clone());
+        match self.cut_job.as_ref().map(|(_, j)| j.poll()) {
+            Some(Poll::Ready(c)) => self.cut = self.cut_job.take().map(|j| (j.0, Arc::new(c))),
+            Some(Poll::Failed) => self.cut = self.cut_job.take().map(|j| (j.0, Arc::default())),
+            Some(Poll::Pending) => ui.ctx().request_repaint_after(Duration::from_millis(10)),
+            None => {}
+        }
+        if self.cut_job.is_none() && self.plane_job.is_none() && self.cut.as_ref().is_none_or(|c| c.0 != key) {
+            let cuts = Cuts { axes: axes.clone(), o: o.clone(), data: self.data(doc), shot: self.shot(o.full(), 1, 1) };
+            self.cut_job = Some((key, Job::spawn("Schnitte", move |p| cuts.at(x, y, p))));
+            ui.ctx().request_repaint_after(Duration::from_millis(10));
+        }
+        let cut = self.cut.as_ref().map(|c| c.1.clone()).unwrap_or_default();
         ui.horizontal(|ui| {
             let c = o.spec.cols.start;
             ui.label(format!("Schnitte bei {} und {}", axes[0].cell(x, doc, c), axes[1].cell(y, doc, c)));
@@ -1360,49 +1608,6 @@ impl Surface {
         });
     }
 
-    /// Werte entlang X (bei festem Y) und entlang Y (bei festem X).
-    fn cuts(&self, doc: &Document, o: &Overview, x: f64, y: f64) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
-        let axes = self.axes(&o.layout);
-        let (full, p, l) = (o.full(), self.plane, &o.layout);
-        // Über viele Zeilen aus der Übersicht, ein einzelnes Profil aus der Datei
-        let cut = |k: usize, file: Option<&View>| -> Option<Vec<[f64; 2]>> {
-            let (len, n) = (l.size[k], (l.size[k] as usize).clamp(1, if file.is_some() { 8192 } else { 3000 }));
-            let shot = if k == 0 {
-                self.shot(Rect { y0: y.floor(), y1: y.floor() + 1.0, ..full }, n, 1)
-            } else {
-                self.shot(Rect { x0: x.floor(), x1: x.floor() + 1.0, ..full }, 1, n)
-            };
-            let t = o.shot(&shot, file, &Progress::default())?;
-            let m = if k == 0 { t.w } else { t.h };
-            let at = |i: usize| axes[k].value((i as f64 + 0.5) / m as f64 * len);
-            Some((0..m).map(|i| (at(i), t.vals[if k == 0 { i } else { i * t.w }])).filter(|p| p.1.is_finite()).map(|p| [p.0, p.1 as f64]).collect())
-        };
-        let sampled = |k: usize| cut(k, None).unwrap_or_default();
-        // Ein einzelnes Profil kommt unverdichtet aus der Datei.
-        let profile = |at: f64| -> Option<Vec<[f64; 2]>> {
-            let data = self.data(doc);
-            if !self.steps.is_empty() {
-                // Filter brauchen die Nachbarprofile; sehr große Fenster rechnen mit der Übersicht.
-                let k = l.flipped() as usize;
-                let far = crate::core::clean::reach(&self.steps)[1 - k] > 300.0;
-                return if far { None } else { cut(k, Some(&data)) };
-            }
-            let r = data.fmt.data_start + l.file_row(at)?;
-            let mut z = vec![f32::NAN; o.spec.cols.len()];
-            data.for_rows(r..r + 1, |r, src, line| {
-                grid::read_row(&data, &o.spec, r, src, line, &mut z, &mut Work::default());
-            });
-            let k = if l.flipped() { 1 } else { 0 };
-            let point = |i: usize, v: f32| {
-                let i = i as f64 + 0.5;
-                let (px, py) = if k == 0 { (i, y.floor() + 0.5) } else { (x.floor() + 0.5, i) };
-                [axes[k].value(i), v as f64 - p[0] - p[1] * px - p[2] * py]
-            };
-            Some(z.iter().enumerate().filter(|(_, v)| v.is_finite()).map(|(i, v)| point(i, *v)).collect())
-        };
-        if l.flipped() { (sampled(0), profile(x).unwrap_or_else(|| sampled(1))) } else { (profile(y).unwrap_or_else(|| sampled(0)), sampled(1)) }
-    }
-
     fn hide_dropouts(&mut self, valid: (f32, f32)) {
         self.valid = (valid.0.max(-OPEN), valid.1.min(OPEN));
         self.use_valid = true;
@@ -1411,7 +1616,7 @@ impl Surface {
     /// Für automatische Aufnahmen: Aussetzer ausblenden, sobald sie erkannt sind.
     pub fn demo(&mut self, mode: &str, frame: u32) {
         match (mode, frame) {
-            ("ausreisser", 40) => (self.clean_open, self.clean_on) = (true, true),
+            ("ausreisser", 40) => (self.clean_open, self.applied) = (true, Some(self.clean)),
             ("glatt", 40) => self.steps = Arc::new(vec![Smooth::ALL[1].1, Smooth::ALL[5].1]),
             ("3d-alle", 40) => self.all = true,
             _ => {}
@@ -1455,14 +1660,22 @@ impl Surface {
         }
         let want = self.want(r, w, h);
         let data = self.data(doc);
-        self.solid.request(ui.ctx(), want, &o, &data);
-        if self.solid.version != self.mesh_version {
+        if self.plane_job.is_none() {
+            self.solid.request(ui.ctx(), want, &o, &data, self.complete);
+        }
+        let mut building = renderer.poll();
+        if self.solid.version != self.mesh_version && !building {
             if let Some(r) = &self.solid.raster {
-                renderer.set_data(r);
+                renderer.set_data(r.clone());
                 self.mesh_version = self.solid.version;
+                building = true;
             }
         }
-        let Some(shown) = self.solid.raster.as_ref().map(|r| r.rect) else { return };
+        self.meshing = building.then(|| self.meshing.unwrap_or_else(Instant::now));
+        if building {
+            ui.ctx().request_repaint_after(Duration::from_millis(10));
+        }
+        let Some(shown) = renderer.shown() else { return };
 
         // Kamera
         let c = &mut self.camera;
@@ -1568,9 +1781,58 @@ impl Surface {
                 painter.text(p - vec2(6.0, 16.0), Align2::RIGHT_CENTER, "Z", font.clone(), ink);
             }
         }
-        if !self.complete {
-            painter.text(rect.right_top() + vec2(-8.0, 8.0), Align2::RIGHT_TOP, "Vorschau aus Stichproben", font, ui.visuals().warn_fg_color);
-        }
+    }
+}
+
+/// Alles, was ein Schnitt zum Rechnen braucht
+struct Cuts {
+    axes: [AxisView; 2],
+    o: Arc<Overview>,
+    data: View,
+    shot: Shot,
+}
+
+impl Cuts {
+    /// Werte entlang X (bei festem Y) und entlang Y (bei festem X).
+    fn at(&self, x: f64, y: f64, progress: &Progress) -> Cut {
+        let (axes, o, data) = (&self.axes, &self.o, &self.data);
+        let (full, p, l) = (o.full(), self.shot.plane, &o.layout);
+        // Über viele Zeilen aus der Übersicht, ein einzelnes Profil aus der Datei
+        let cut = |k: usize, file: Option<&View>| -> Option<Vec<[f64; 2]>> {
+            let (len, n) = (l.size[k], (l.size[k] as usize).clamp(1, if file.is_some() { 8192 } else { 3000 }));
+            let shot = if k == 0 {
+                Shot { rect: Rect { y0: y.floor(), y1: y.floor() + 1.0, ..full }, w: n, h: 1, ..self.shot.clone() }
+            } else {
+                Shot { rect: Rect { x0: x.floor(), x1: x.floor() + 1.0, ..full }, w: 1, h: n, ..self.shot.clone() }
+            };
+            let t = o.shot(&shot, file, progress)?;
+            let m = if k == 0 { t.w } else { t.h };
+            let at = |i: usize| axes[k].value((i as f64 + 0.5) / m as f64 * len);
+            Some((0..m).map(|i| (at(i), t.vals[if k == 0 { i } else { i * t.w }])).filter(|p| p.1.is_finite()).map(|p| [p.0, p.1 as f64]).collect())
+        };
+        let sampled = |k: usize| cut(k, None).unwrap_or_default();
+        // Ein einzelnes Profil kommt unverdichtet aus der Datei.
+        let profile = |at: f64| -> Option<Vec<[f64; 2]>> {
+            if !self.shot.steps.is_empty() {
+                // Filter brauchen die Nachbarprofile; sehr große Fenster rechnen mit der Übersicht.
+                let k = l.flipped() as usize;
+                let far = crate::core::clean::reach(&self.shot.steps)[1 - k] > 300.0;
+                return if far { None } else { cut(k, Some(data)) };
+            }
+            let r = data.fmt.data_start + l.file_row(at)?;
+            let mut z = vec![f32::NAN; o.spec.cols.len()];
+            data.for_rows(r..r + 1, |r, src, line| {
+                grid::read_row(data, &o.spec, r, src, line, &mut z, &mut Work::default());
+            });
+            let k = if l.flipped() { 1 } else { 0 };
+            let point = |i: usize, v: f32| {
+                let i = i as f64 + 0.5;
+                let (px, py) = if k == 0 { (i, y.floor() + 0.5) } else { (x.floor() + 0.5, i) };
+                [axes[k].value(i), v as f64 - p[0] - p[1] * px - p[2] * py]
+            };
+            Some(z.iter().enumerate().filter(|(_, v)| v.is_finite()).map(|(i, v)| point(i, *v)).collect())
+        };
+        if l.flipped() { (sampled(0), profile(x).unwrap_or_else(|| sampled(1))) } else { (profile(y).unwrap_or_else(|| sampled(0)), sampled(1)) }
     }
 }
 
@@ -1602,14 +1864,38 @@ fn lookup(r: &Raster, x: f64, y: f64) -> Option<f32> {
 const ALL_HINT: &str = "Holt jedes Profil in die Ansicht. Passen nicht alle einzeln ins Bild, zeigt jede Zeile den Wert mit der größten \
      Abweichung statt des Mittelwerts. So geht kein Ausreißer unter.";
 
-/// Was von den Profilen im Ausschnitt zu sehen ist
-struct Cover {
-    total: u64,
+/// Eine Richtung der Daten: Profile oder Spalten
+struct Dim {
+    all: u64,
+    /// Im Ausschnitt
+    seen: u64,
+    /// Davon in die Darstellung eingerechnet
     read: u64,
-    /// Profile außerhalb des Ausschnitts
-    out: u64,
-    /// Profile je Bildzeile
-    per: f64,
+    /// Zeilen oder Spalten der Darstellung
+    lines: u64,
+}
+
+impl Dim {
+    fn per(&self) -> f64 {
+        (self.read as f64 / self.lines.max(1) as f64).max(1.0)
+    }
+
+    fn merged(&self) -> bool {
+        self.per() > 1.001
+    }
+}
+
+fn per_text(v: f64) -> String {
+    if v < 10.0 { super::fmt_num(v, 0..=1) } else { super::app::thousands(v.round() as u64) }
+}
+
+/// Was von den Daten im Ausschnitt zu sehen ist
+struct Cover {
+    rows: Dim,
+    /// Profile ohne gültigen Achsenwert; sie haben keinen Platz im Bild.
+    lost: u64,
+    /// Bei Einzelpunkten gibt es keine festen Spalten.
+    cols: Option<Dim>,
     loading: bool,
     word: &'static str,
     line: &'static str,

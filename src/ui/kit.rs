@@ -591,3 +591,83 @@ pub fn primary(ui: &mut Ui, text: &str, enabled: bool) -> bool {
     let b = egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(fill).min_size(vec2(96.0, 26.0));
     ui.add_enabled(enabled, b).clicked()
 }
+
+/// Eine laufende Berechnung, wie sie über der Ansicht angezeigt wird
+pub struct Busy {
+    pub title: String,
+    pub detail: String,
+    /// Anteil von 0 bis 1, falls bekannt
+    pub part: Option<f32>,
+    pub started: std::time::Instant,
+}
+
+impl Busy {
+    pub fn of<T>(job: &crate::core::job::Job<T>, title: impl Into<String>) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let part = (job.progress.total.load(Relaxed) > 0).then(|| job.progress.fraction());
+        Self { title: title.into(), detail: String::new(), part, started: job.started }
+    }
+
+    /// Geschätzte Restzeit, sobald sie sich sinnvoll schätzen lässt
+    pub fn left(&self) -> Option<String> {
+        let (p, t) = (self.part.filter(|p| *p > 0.03)?, self.started.elapsed().as_secs_f32());
+        let s = t / p * (1.0 - p);
+        match s {
+            _ if t < 0.7 || s < 0.5 => None,
+            s if s < 90.0 => Some(format!("noch etwa {} s", s.ceil())),
+            s => Some(format!("noch etwa {} min", (s / 60.0).ceil())),
+        }
+    }
+
+    /// Einzelheiten und Restzeit in einer Zeile
+    pub fn text(&self) -> String {
+        [Some(self.detail.clone()).filter(|d| !d.is_empty()), self.left()].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    }
+}
+
+/// Fortschrittsbalken; ohne bekannten Anteil wandert ein Stück hin und her.
+pub fn gauge(ui: &Ui, rect: Rect, part: Option<f32>) {
+    let c = of(ui);
+    ui.painter().rect_filled(rect, 2.0, c.line);
+    let (a, b) = match part {
+        Some(p) => (0.0, p.clamp(0.0, 1.0)),
+        None => {
+            let t = (ui.input(|i| i.time) * 0.9).sin() as f32 * 0.5 + 0.5;
+            (t * 0.7, t * 0.7 + 0.3)
+        }
+    };
+    let x = |t: f32| rect.min.x + rect.width() * t;
+    ui.painter().rect_filled(Rect::from_x_y_ranges(x(a)..=x(b), rect.y_range()), 2.0, c.accent);
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+}
+
+/// Meldung oben in der Ansicht: woran gerade gerechnet wird und wie weit es ist.
+pub fn busy(ui: &Ui, area: Rect, b: &Busy) {
+    let wait = std::time::Duration::from_millis(250);
+    let t = b.started.elapsed();
+    if t < wait {
+        // Kurze Rechnungen sollen nicht aufblitzen.
+        ui.ctx().request_repaint_after(wait - t);
+        return;
+    }
+    let text = b.text();
+    let w = 360.0f32.min(area.width() - 20.0);
+    let size = vec2(w, if text.is_empty() { 50.0 } else { 70.0 });
+    let rect = Rect::from_min_size(pos2(area.center().x - w / 2.0, area.min.y + 14.0), size);
+    let (v, p) = (ui.visuals(), ui.painter());
+    p.add(v.popup_shadow.as_shape(rect, 4.0));
+    p.rect(rect, 4.0, of(ui).surface, Stroke::new(1.0, of(ui).accent), egui::StrokeKind::Inside);
+    let top = rect.min.y + 18.0;
+    egui::Spinner::new().paint_at(ui, Rect::from_center_size(pos2(rect.min.x + 20.0, top), vec2(15.0, 15.0)));
+    let title = clip(ui, &b.title, w - 96.0, bold(13.0), false);
+    p.text(pos2(rect.min.x + 36.0, top), Align2::LEFT_CENTER, title, bold(13.0), v.text_color());
+    if let Some(f) = b.part {
+        p.text(pos2(rect.max.x - 12.0, top), Align2::RIGHT_CENTER, format!("{:.0} %", (f * 100.0).floor()), bold(13.0), v.text_color());
+    }
+    gauge(ui, Rect::from_min_size(pos2(rect.min.x + 12.0, rect.min.y + 34.0), vec2(w - 24.0, 5.0)), b.part);
+    if !text.is_empty() {
+        let font = FontId::proportional(12.0);
+        let text = clip(ui, &text, w - 24.0, font.clone(), false);
+        p.text(pos2(rect.min.x + 12.0, rect.max.y - 15.0), Align2::LEFT_CENTER, text, font, v.weak_text_color());
+    }
+}
