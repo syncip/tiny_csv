@@ -1,6 +1,6 @@
 //! Anwendungsrahmen: Dateien, Werkzeugleisten, Dialoge, Hintergrundaufgaben.
 
-use super::chart::{Chart, Request, SnapOpts};
+use super::chart::{Chart, Erase, MeasureOpts, Request, SnapOpts};
 use super::gpu::Renderer;
 use super::import::{self, Import, Profile, ReadAs};
 use super::monitor::Monitor;
@@ -43,6 +43,9 @@ struct Settings {
     profiles: HashMap<String, Profile>,
     /// Woran Kurven beim Verschieben einrasten
     snap: SnapOpts,
+    /// Was beim Messen gezeichnet wird
+    measure: MeasureOpts,
+    spectrum: crate::dsp::SpecOpts,
     /// Aufbau von Binärdateien je Endung
     layouts: HashMap<String, binary::Layout>,
     /// Benannte Vorlagen dafür
@@ -57,6 +60,8 @@ impl Default for Settings {
             at_end: false,
             profiles: HashMap::new(),
             snap: SnapOpts::default(),
+            measure: MeasureOpts::default(),
+            spectrum: Default::default(),
             layouts: HashMap::new(),
             templates: BTreeMap::new(),
         }
@@ -214,6 +219,7 @@ struct FindBar {
 
 enum Confirm {
     CloseDoc(u64),
+    CloseAll,
     Quit,
     Restart,
     Reparse(ReadAs),
@@ -248,6 +254,10 @@ pub struct App {
     confirm: Option<Confirm>,
     about: bool,
     quit: bool,
+    /// Dateien, die noch gespeichert und danach geschlossen werden
+    closing: Vec<u64>,
+    /// Löschungen aus dem Diagramm: Dateien und ihr Stand danach. Sie gehen gemeinsam zurück.
+    erased: Vec<Vec<(u64, u64)>>,
     toast: Option<(String, bool, Instant)>,
     shots: (mpsc::Sender<Arc<egui::ColorImage>>, mpsc::Receiver<Arc<egui::ColorImage>>),
     budget: usize,
@@ -350,6 +360,8 @@ impl App {
         let budget = (total / 1000) as usize;
         let mut chart = Chart::default();
         chart.snap = settings.snap.clone();
+        chart.measure = settings.measure.clone();
+        chart.spec = crate::dsp::SpecOpts { band: None, part: None, ..settings.spectrum.clone() };
         Self {
             open: vec![],
             active: 0,
@@ -376,6 +388,8 @@ impl App {
             confirm: None,
             about: false,
             quit: false,
+            closing: vec![],
+            erased: vec![],
             toast: None,
             shots: mpsc::channel(),
             budget: budget.clamp(8_000_000, 64_000_000),
@@ -518,20 +532,62 @@ impl App {
         }));
     }
 
+    fn request_close_all(&mut self) {
+        if self.open.iter().any(|o| o.doc.dirty()) {
+            self.confirm = Some(Confirm::CloseAll);
+        } else {
+            self.close_all();
+        }
+    }
+
+    fn close_all(&mut self) {
+        for id in self.open.iter().map(|o| o.doc.id).collect::<Vec<_>>() {
+            self.close(id);
+        }
+    }
+
+    /// Speichert und schließt eine Datei nach der anderen. Geht etwas schief, bleibt der Rest offen.
+    fn go_on_closing(&mut self) {
+        while let (Some(&id), None) = (self.closing.first(), &self.saving) {
+            let Some(i) = self.pos(id) else {
+                self.closing.remove(0);
+                continue;
+            };
+            let d = &self.open[i].doc;
+            if !d.dirty() {
+                self.close(id);
+                continue;
+            }
+            if !d.ready() || d.calc_pending() && self.open[i].calc.is_some() {
+                return; // Das Ergebnis der Formeln gehört mit in die Datei.
+            }
+            self.active = id;
+            self.save_doc(i);
+            if self.saving.is_none() {
+                // Kein Name gewählt oder nicht möglich; die Meldung dazu steht schon da.
+                self.closing.clear();
+            }
+        }
+    }
+
     fn save_active(&mut self) {
         if let Some(i) = self.pos(self.active) {
-            let d = &self.open[i].doc;
-            if d.origin.is_some() {
-                let dir = d.path.parent().unwrap_or(Path::new(""));
-                let dlg = rfd::FileDialog::new().add_filter("CSV", &source::TEXT_EXT).set_directory(dir).set_file_name(files::csv_name(&d.name));
-                if let Some(p) = dlg.save_file() {
-                    let o = SaveOpts::like(&d.view);
-                    self.start_save(i, p, o, true);
-                }
-            } else if d.dirty() {
-                let (p, o) = (d.path.clone(), SaveOpts::like(&d.view));
+            self.save_doc(i);
+        }
+    }
+
+    fn save_doc(&mut self, i: usize) {
+        let d = &self.open[i].doc;
+        if d.origin.is_some() {
+            let dir = d.path.parent().unwrap_or(Path::new(""));
+            let dlg = rfd::FileDialog::new().add_filter("CSV", &source::TEXT_EXT).set_directory(dir).set_file_name(files::csv_name(&d.name));
+            if let Some(p) = dlg.save_file() {
+                let o = SaveOpts::like(&d.view);
                 self.start_save(i, p, o, true);
             }
+        } else if d.dirty() {
+            let (p, o) = (d.path.clone(), SaveOpts::like(&d.view));
+            self.start_save(i, p, o, true);
         }
     }
 
@@ -581,10 +637,12 @@ impl App {
             }
             Some(Poll::Failed) => {
                 self.saving = None;
+                self.closing.clear();
                 self.fail("Speichern ist fehlgeschlagen. Das Original ist unverändert.");
             }
             _ => {}
         }
+        self.go_on_closing();
         for c in std::mem::take(&mut self.computing) {
             let v = match c.job.poll() {
                 Poll::Pending => {
@@ -707,9 +765,11 @@ impl App {
         }
         let busy = !self.opening.is_empty()
             || self.saving.is_some()
+            || !self.closing.is_empty()
             || !self.computing.is_empty()
             || self.find.job.is_some()
             || self.chart.busy()
+            || self.chart.measuring()
             || self.updater.busy()
             || self.open.iter().any(|o| !o.doc.ready() || o.calc.is_some());
         if busy {
@@ -721,6 +781,14 @@ impl App {
 
     fn saved(&mut self, s: SaveDone) {
         let name = s.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if s.result.is_err() {
+            self.closing.clear();
+        } else if let (true, true, Some(i)) = (self.closing.first() == Some(&s.doc), s.reopen, self.pos(s.doc)) {
+            // Wer schließen will, braucht die gespeicherte Datei nicht neu geöffnet.
+            if self.open[i].doc.revision == s.rev {
+                self.close(s.doc);
+            }
+        }
         match s.result {
             Err(e) if e == "Abgebrochen" => self.say("Speichern abgebrochen. Die vorhandene Datei ist unverändert."),
             Err(e) => self.fail(format!("Speichern fehlgeschlagen: {e}. Das Original ist unverändert.")),
@@ -863,7 +931,92 @@ impl App {
     }
 
     fn undo(&mut self, i: usize) {
-        if self.moves(i)[0] { self.chart.undo_move() } else { self.open[i].doc.undo() }
+        if self.moves(i)[0] {
+            self.chart.undo_move();
+        } else {
+            let d = &self.open[i].doc;
+            let now = (d.id, d.revision);
+            match self.erased.iter().position(|g| g.contains(&now)) {
+                Some(g) => self.undo_erase(g),
+                None => self.open[i].doc.undo(),
+            }
+        }
+    }
+
+    /// Nimmt eine Löschung in allen Dateien zurück, die seither unverändert sind.
+    fn undo_erase(&mut self, g: usize) {
+        for o in &mut self.open {
+            if self.erased[g].contains(&(o.doc.id, o.doc.revision)) {
+                o.doc.undo();
+            }
+        }
+    }
+
+    /// Letzte Löschung, die sich noch zurücknehmen lässt
+    fn last_erased(&self) -> Option<usize> {
+        self.erased.iter().rposition(|g| self.open.iter().any(|o| g.contains(&(o.doc.id, o.doc.revision))))
+    }
+
+    /// Löscht die im Diagramm markierten Messwerte in allen Dateien.
+    fn erase(&mut self, what: Erase) {
+        if what == Erase::Undo {
+            if let Some(g) = self.last_erased() {
+                self.undo_erase(g);
+            }
+            return;
+        }
+        let marked = self.chart.marked();
+        let current = |id: u64, rev: u64| self.open.iter().any(|o| o.doc.id == id && o.doc.stamp == rev && o.doc.ready());
+        if marked.iter().any(|m| !current(m.0, m.1)) {
+            self.fail("Die Kurven werden gerade neu geladen. Bitte gleich noch einmal.");
+            return;
+        }
+        let total: usize = marked.iter().map(|m| m.3.len()).sum();
+        if what == Erase::Values && total > 500_000 {
+            self.fail("Für so viele einzelne Werte nimm „Zeilen löschen“.");
+            return;
+        }
+        let (mut group, mut rows_gone) = (vec![], 0);
+        for o in &mut self.open {
+            let d = &mut o.doc;
+            let mine: Vec<_> = marked.iter().filter(|m| m.0 == d.id).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let (start, before) = (d.view.fmt.data_start, d.revision);
+            if what == Erase::Values {
+                let cols: Vec<_> = mine.iter().filter_map(|m| Some((d.view.col_pos(m.2)?, &m.3))).collect();
+                d.set_cells(cols.into_iter().flat_map(|(c, at)| at.iter().map(move |i| (start + *i as u64, c, String::new()))));
+            } else {
+                let mut rows: Vec<u64> = mine.iter().flat_map(|m| m.3.iter().map(|i| start + *i as u64)).collect();
+                rows.sort_unstable();
+                rows.dedup();
+                rows_gone += rows.len();
+                let mut runs: Vec<std::ops::Range<u64>> = vec![];
+                for r in rows {
+                    match runs.last_mut() {
+                        Some(l) if l.end == r => l.end += 1,
+                        _ => runs.push(r..r + 1),
+                    }
+                }
+                d.delete_runs(&runs);
+            }
+            if d.revision != before {
+                group.push((d.id, d.revision));
+            }
+        }
+        self.chart.clear_marks();
+        if group.is_empty() {
+            return;
+        }
+        let files = if group.len() > 1 { format!(" in {} Dateien", group.len()) } else { String::new() };
+        let (n, word) = if what == Erase::Values { (total, "Werte geleert") } else { (rows_gone, "Zeilen gelöscht") };
+        let text = format!("{} {word}{files}. Strg+Z nimmt es zurück.", thousands(n as u64));
+        self.say(if n == 1 { text.replace("1 Werte", "1 Wert").replace("1 Zeilen", "1 Zeile") } else { text });
+        self.erased.push(group);
+        if self.erased.len() > 100 {
+            self.erased.remove(0);
+        }
     }
 
     fn redo(&mut self, i: usize) {
@@ -871,7 +1024,18 @@ impl App {
             let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
             self.chart.redo_move(&docs);
         } else {
-            self.open[i].doc.redo();
+            let d = &self.open[i].doc;
+            let next = d.redo_revision().map(|r| (d.id, r));
+            match next.and_then(|n| self.erased.iter().find(|g| g.contains(&n))) {
+                Some(g) => {
+                    for o in &mut self.open {
+                        if o.doc.redo_revision().is_some_and(|r| g.contains(&(o.doc.id, r))) {
+                            o.doc.redo();
+                        }
+                    }
+                }
+                None => self.open[i].doc.redo(),
+            }
         }
     }
 
@@ -954,7 +1118,10 @@ impl App {
                 let Some(i) = cur.filter(|_| ready) else { return };
                 match self.mode {
                     Mode::Table => self.table_ribbon(ui, i),
-                    Mode::Chart => self.chart.ribbon(ui, &mut self.split),
+                    Mode::Chart => {
+                        let Self { chart, split, open, .. } = self;
+                        chart.ribbon(ui, split, &open.iter().map(|o| &o.doc).collect::<Vec<_>>());
+                    }
                     Mode::Heatmap | Mode::Solid => {
                         let o = &mut self.open[i];
                         o.surface.get_or_insert_with(|| Surface::new(&o.doc)).ribbon(ui, self.mode == Mode::Solid);
@@ -1030,6 +1197,23 @@ impl App {
 
     fn tabs(&mut self, ui: &mut Ui) {
         let mut close = None;
+        let hint = "Schließt alle Dateien. Bei ungespeicherten Änderungen wirst du vorher gefragt.";
+        let mut all = false;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(8.0);
+            let b = egui::Button::new(RichText::new("✕  Alle schließen").size(12.5)).frame_when_inactive(false);
+            all = ui.add(b).on_hover_text(hint).clicked();
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.tab_list(ui, &mut close));
+        });
+        if let Some(id) = close {
+            self.request_close(id);
+        }
+        if all {
+            self.request_close_all();
+        }
+    }
+
+    fn tab_list(&mut self, ui: &mut Ui, close: &mut Option<u64>) {
         egui::ScrollArea::horizontal().id_salt("dateireiter").show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -1041,16 +1225,13 @@ impl App {
                         self.active = d.id;
                     }
                     if r.middle_clicked() || shut {
-                        close = Some(d.id);
+                        *close = Some(d.id);
                     }
                     let hint = if d.dirty() { "\nUngespeicherte Änderungen" } else { "" };
                     r.on_hover_text(format!("{}{hint}", d.path.display()));
                 }
             });
         });
-        if let Some(id) = close {
-            self.request_close(id);
-        }
     }
 
     fn find_bar(&mut self, ui: &mut Ui) {
@@ -1324,9 +1505,9 @@ impl App {
         let mut toggle = None;
         kit::section(ui, "y", format!("Y-Werte ({} Spalten)", thousands(n as u64)), true, |ui| {
             kit::wide(ui, egui::TextEdit::singleline(&mut self.col_filter).hint_text("Spalte suchen …"));
-            let f = self.col_filter.to_lowercase();
+            let f = self.col_filter.trim();
             let list: Vec<usize> =
-                if f.is_empty() { (0..n).collect() } else { (0..n).filter(|&c| name(c).to_lowercase().contains(&f)).take(5000).collect() };
+                if f.is_empty() { (0..n).collect() } else { (0..n).filter(|&c| super::matches(&name(c), f)).take(5000).collect() };
             ui.spacing_mut().item_spacing.y = 1.0;
             egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, kit::ROW - 2.0, list.len(), |ui, r| {
                 for &c in &list[r] {
@@ -1526,8 +1707,7 @@ impl App {
         let Some(i) = self.pos(e.doc) else { return };
         let (nr, nc) = (self.open[i].doc.view.n_data_rows().max(1), self.open[i].doc.view.n_cols());
         let (mut keep, mut foot) = (true, None);
-        kit::window("Exportieren").open(&mut keep).show(ctx, |ui| {
-            ui.set_width(400.0);
+        kit::window(ctx, "Exportieren", 440.0).open(&mut keep).show(ctx, |ui| {
             let (w, o) = (120.0, &mut e.opts);
             kit::prop_w(ui, w, "Trennzeichen", "", |ui| delim_combo(ui, "ed", &mut o.delim));
             kit::prop_w(ui, w, "Dezimaltrenner", "", |ui| decimal_combo(ui, "ez", &mut o.decimal));
@@ -1592,8 +1772,7 @@ impl App {
         let mut keep = true;
         let (mut go, mut foot) = (false, None);
         let files = self.file_items(f.doc);
-        kit::window("Berechnete Spalte").open(&mut keep).show(ctx, |ui| {
-            ui.set_width(600.0);
+        kit::window(ctx, "Berechnete Spalte", 700.0).open(&mut keep).show(ctx, |ui| {
             let w = ui.available_width();
             let r = super::complete::formula_edit(ui, FormulaDialog::field(), &mut f.text, w, &self.open[i].doc, true);
             go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -1702,8 +1881,7 @@ impl App {
         let name = self.open[i].doc.view.col_name(f.col);
         let (mut keep, mut foot) = (true, None);
         let files = self.file_items(f.doc);
-        kit::window("Spalte filtern").open(&mut keep).show(ctx, |ui| {
-            ui.set_width(380.0);
+        kit::window(ctx, "Spalte filtern", 500.0).open(&mut keep).show(ctx, |ui| {
             ui.add(egui::Label::new(RichText::new(&name).font(kit::bold(13.0))).truncate());
             super::chart::steps_ui(ui, &mut f.steps, f.rate, None);
             if f.steps.iter().any(Step::needs_rate) {
@@ -1773,7 +1951,7 @@ impl App {
         let mut keep = true;
         let mut done = None;
         let files = self.file_items(m.doc);
-        kit::window("Einlesen").open(&mut keep).default_width(820.0).max_width(960.0).show(ctx, |ui| done = m.ui(ui, &self.open[i].doc, &files));
+        kit::window(ctx, "Einlesen", 1000.0).min_width(880.0).open(&mut keep).show(ctx, |ui| done = m.ui(ui, &self.open[i].doc, &files));
         let Some(read) = done else {
             if keep && !m.cancel {
                 self.import = Some(m);
@@ -1819,8 +1997,7 @@ impl App {
     fn about_dialog(&mut self, ctx: &Context) {
         let mut open = self.about;
         let mut restart = false;
-        kit::window("Info").open(&mut open).show(ctx, |ui| {
-            ui.set_width(380.0);
+        kit::window(ctx, "Info", 400.0).open(&mut open).show(ctx, |ui| {
             ui.label(RichText::new("tiny_csv").font(kit::bold(20.0)));
             kit::prop(ui, "Version", "", |ui| ui.label(env!("CARGO_PKG_VERSION")));
             kit::prop(ui, "Zweck", "", |ui| ui.label("Werkzeug für Messdaten im CSV-Format"));
@@ -1848,19 +2025,35 @@ impl App {
                 let n = self.pos(*id).map_or("", |i| self.open[i].doc.name.as_str());
                 (format!("{n} hat ungespeicherte Änderungen."), "Ohne Speichern schließen")
             }
+            Confirm::CloseAll => {
+                let more = if dirty.len() > 8 { format!(" und {} weiteren", dirty.len() - 8) } else { String::new() };
+                let list = dirty[..dirty.len().min(8)].join(", ");
+                (format!("{} von {} Dateien haben ungespeicherte Änderungen: {list}{more}.", dirty.len(), self.open.len()), "Ohne Speichern schließen")
+            }
             Confirm::Quit => (format!("Ungespeicherte Änderungen in: {}", dirty.join(", ")), "Ohne Speichern beenden"),
             Confirm::Restart => (format!("Ungespeicherte Änderungen in: {}", dirty.join(", ")), "Verwerfen und aktualisieren"),
             Confirm::Reparse(..) => {
                 ("Mit anderem Trennzeichen wird die Datei neu eingelesen. Deine Änderungen gehen dabei verloren.".into(), "Neu einlesen")
             }
         };
+        let closing: Option<Vec<u64>> = match c {
+            Confirm::CloseDoc(id) => Some(vec![*id]),
+            Confirm::CloseAll => Some(self.open.iter().map(|o| o.doc.id).collect()),
+            _ => None,
+        };
         let mut answer = None;
+        let mut save = false;
         egui::Modal::new(egui::Id::unique("frage")).show(ctx, |ui| {
-            ui.set_width(400.0);
+            ui.set_width(if closing.is_some() { 500.0 } else { 400.0 });
             ui.label(text);
             ui.add_space(8.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if kit::primary(ui, yes, true) {
+                if closing.is_some() {
+                    save = kit::primary(ui, "Speichern und schließen", self.saving.is_none());
+                    if ui.add(egui::Button::new(yes).min_size(egui::vec2(96.0, 26.0))).clicked() {
+                        answer = Some(true);
+                    }
+                } else if kit::primary(ui, yes, true) {
                     answer = Some(true);
                 }
                 let no = egui::Button::new("Abbrechen").min_size(egui::vec2(96.0, 26.0));
@@ -1869,11 +2062,15 @@ impl App {
                 }
             });
         });
-        if let Some(a) = answer {
+        if let (true, Some(list)) = (save, closing) {
+            self.confirm = None;
+            self.closing = list;
+        } else if let Some(a) = answer {
             let c = self.confirm.take().unwrap();
             if a {
                 match c {
                     Confirm::CloseDoc(id) => self.close(id),
+                    Confirm::CloseAll => self.close_all(),
                     Confirm::Quit => self.quit = true,
                     Confirm::Restart => self.updater.apply(),
                     Confirm::Reparse(read) => self.apply_read(&read),
@@ -1975,12 +2172,16 @@ impl App {
         if frames == 1 {
             self.mode = match mode.as_str() {
                 "tabelle" => Mode::Table,
-                "heatmap" | "heatmap-zeit" | "ausreisser" | "glatt" => Mode::Heatmap,
-                "3d" | "3d-zeit" | "3d-alle" | "3d-ungueltig" => Mode::Solid,
+                "heatmap" | "heatmap-zeit" | "heatmap-messen" | "ausreisser" | "glatt" => Mode::Heatmap,
+                "3d" | "3d-zeit" | "3d-messen" | "3d-alle" | "3d-ungueltig" => Mode::Solid,
                 _ => Mode::Chart,
             };
             match mode.as_str() {
                 "export" => self.open_export(),
+                "schliessen" => {
+                    self.open.iter_mut().for_each(|o| o.doc.set_cells([(1, 0, "1".to_owned())]));
+                    self.request_close_all();
+                }
                 "info" => self.about = true,
                 "dunkel" => ctx.set_theme(egui::Theme::Dark),
                 "format" => self.open_import(None),
@@ -2067,6 +2268,9 @@ impl App {
             super::complete::focus_end(ctx, FormulaDialog::field(), &f.text);
         }
         self.open.iter_mut().filter_map(|o| o.surface.as_mut()).for_each(|s| s.demo(&mode, frames));
+        if mode == "loeschen" && frames == 40 {
+            self.chart.mark_rows(&(1000..1400).chain([2500, 5200]).collect::<Vec<_>>());
+        }
         // Erst nach dem ersten Bild, damit auch der Wechsel zu sehen ist
         if mode.ends_with("ungueltig") && frames == 60 {
             let d = &self.open[0].doc;
@@ -2235,6 +2439,7 @@ impl eframe::App for App {
             match self.mode {
                 Mode::Table => self.table_ui(ui),
                 Mode::Chart => {
+                    self.chart.restorable = self.last_erased().is_some();
                     strip(ui, |ui| self.chart.strip(ui));
                     if self.chart.needs_notice() {
                         let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
@@ -2243,10 +2448,17 @@ impl eframe::App for App {
                     if self.split {
                         let f = egui::Frame::new();
                         let p = egui::Panel::bottom("tabelle_unten").resizable(true).default_size(220.0).min_size(100.0).frame(f);
-                        p.show(ui, |ui| self.table_ui(ui));
+                        p.show(ui, |ui| {
+                            // Die Tabelle meldet ihre Fläche nicht; ohne das schnappte der Trennbalken beim Loslassen zurück.
+                            ui.expand_to_include_rect(ui.max_rect());
+                            self.table_ui(ui);
+                        });
                     }
                     let Self { chart, open, .. } = self;
                     egui::Frame::new().inner_margin(AROUND).show(ui, |ui| chart.show(ui, &open.iter().map(|o| &o.doc).collect::<Vec<_>>(), dark));
+                    if let Some(w) = self.chart.wish.take() {
+                        self.erase(w);
+                    }
                 }
                 Mode::Heatmap | Mode::Solid => {
                     let o = &mut self.open[i];
@@ -2311,6 +2523,8 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.script.is_none() {
             self.settings.snap = self.chart.snap.clone();
+            self.settings.measure = self.chart.measure.clone();
+            self.settings.spectrum = self.chart.spec.clone();
             eframe::set_value(storage, "einstellungen", &self.settings);
         }
     }
@@ -2319,6 +2533,171 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Die ganze Anwendung ohne Fenster
+    struct Run {
+        app: App,
+        ctx: Context,
+        frame: eframe::Frame,
+        time: f64,
+        texts: Vec<(String, egui::Rect)>,
+    }
+
+    impl Run {
+        fn new(files: &[PathBuf]) -> Self {
+            let mut app = App::with(Settings::default(), None);
+            files.iter().for_each(|f| app.open_path(f));
+            let ctx = Context::default();
+            kit::style(&ctx);
+            let mut r = Self { app, ctx, frame: eframe::Frame::_new_kittest(), time: 0.0, texts: vec![] };
+            let n = files.len();
+            r.until(|a| a.open.len() == n && a.open.iter().all(|o| o.doc.ready()));
+            r
+        }
+
+        fn draw(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+                time: Some(self.time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let Self { app, ctx, frame, .. } = self;
+            let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
+            out.textures_delta.clear();
+            self.texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect().intersect(s.clip_rect))),
+                    _ => None,
+                })
+                .collect();
+        }
+
+        fn until(&mut self, done: impl Fn(&App) -> bool) {
+            for _ in 0..600 {
+                self.draw(vec![]);
+                if done(&self.app) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("wird nicht fertig");
+        }
+
+        /// Klickt auf eine sichtbare Beschriftung.
+        fn press(&mut self, text: &str) {
+            for _ in 0..3 {
+                self.draw(vec![]);
+            }
+            self.press_seen(text);
+        }
+
+        fn press_seen(&mut self, text: &str) {
+            let hit = self.texts.iter().rev().find(|t| t.0 == text && t.1.is_positive());
+            let pos = hit.unwrap_or_else(|| panic!("„{text}“ ist nicht zu sehen")).1.center();
+            self.draw(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let button = egui::PointerButton::Primary;
+                self.draw(vec![egui::Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }]);
+            }
+            self.draw(vec![]);
+        }
+
+        fn cell(&self, i: usize, r: u64, c: usize) -> String {
+            self.app.open[i].doc.view.cell(r, c)
+        }
+    }
+
+    fn two_files() -> (tempfile::TempDir, Vec<PathBuf>) {
+        let t = tempfile::tempdir().unwrap();
+        let files = [10, 20].map(|k| {
+            let p = t.path().join(format!("v{k}.csv"));
+            let text = (0..50).fold(String::from("Zeit;Kraft\n"), |s, i| s + &format!("{i};{}\n", i * k));
+            std::fs::write(&p, text).unwrap();
+            p
+        });
+        (t, files.to_vec())
+    }
+
+    /// Im Diagramm markierte Punkte verschwinden aus beiden Tabellen und kommen gemeinsam zurück.
+    #[test]
+    fn punkte_in_zwei_dateien_loeschen() {
+        let (_t, files) = two_files();
+        let mut r = Run::new(&files);
+        r.app.mode = Mode::Chart;
+        {
+            let App { chart, open, .. } = &mut r.app;
+            let docs: Vec<&Document> = open.iter().map(|o| &o.doc).collect();
+            docs.iter().for_each(|d| drop(chart.toggle(&docs, d.id, 1)));
+        }
+        r.until(|a| !a.chart.busy());
+        r.press("Punkte");
+        r.until(|a| !a.chart.busy());
+        r.press("Punkte\nlöschen");
+        assert_eq!(r.app.chart.tool(), Some(super::super::chart::Tool::Erase));
+        for rows in [false, true] {
+            r.app.chart.mark_rows(&[3, 4, 9]);
+            r.press(if rows { "Zeilen löschen" } else { "Werte leeren" });
+            for (i, k) in [(0, 10), (1, 20)] {
+                assert_eq!(r.app.open[i].doc.view.n_rows(), if rows { 48 } else { 51 });
+                // Zeile 0 ist der Kopf.
+                assert_eq!(r.cell(i, 4, 1), if rows { (5 * k).to_string() } else { String::new() });
+                assert_eq!(r.cell(i, 3, 1), (2 * k).to_string());
+                assert_eq!(r.cell(i, 4, 0), if rows { "5" } else { "3" });
+            }
+            assert!(r.app.chart.marked().is_empty());
+            let i = r.app.pos(r.app.active).unwrap();
+            if rows {
+                // Der Knopf in der Leiste unter dem Diagramm, nicht der im Menüband
+                r.until(|a| !a.chart.busy());
+                assert!(r.texts.iter().any(|t| t.0 == "Rückgängig" && t.1.top() > 700.0));
+                r.texts.retain(|t| t.1.top() > 700.0);
+                r.press_seen("Rückgängig");
+            } else {
+                r.app.undo(i);
+            }
+            assert!(!r.app.open.iter().any(|o| o.doc.dirty()), "ein Schritt zurück gilt für beide Dateien");
+            assert_eq!([r.cell(0, 4, 1), r.cell(1, 4, 1)], ["30", "60"]);
+            r.app.redo(i);
+            assert!(r.app.open.iter().all(|o| o.doc.dirty()));
+            r.app.undo(i);
+            r.until(|a| !a.chart.busy());
+        }
+    }
+
+    #[test]
+    fn alle_dateien_schliessen() {
+        let (_t, files) = two_files();
+        let edit = |r: &mut Run| r.app.open.iter_mut().for_each(|o| o.doc.set_cells([(1, 1, "777".to_owned())]));
+        let saved = || files.iter().filter(|f| std::fs::read_to_string(f).unwrap().contains("777")).count();
+        // Ohne Änderungen kommt keine Frage.
+        let mut r = Run::new(&files);
+        r.press("✕  Alle schließen");
+        assert!(r.app.open.is_empty() && r.app.confirm.is_none());
+
+        let mut r = Run::new(&files);
+        edit(&mut r);
+        r.press("✕  Alle schließen");
+        assert_eq!(r.app.open.len(), 2);
+        r.press("Abbrechen");
+        assert!(r.app.open.len() == 2 && r.app.confirm.is_none());
+        r.press("✕  Alle schließen");
+        r.press("Ohne Speichern schließen");
+        assert!(r.app.open.is_empty());
+        assert_eq!(saved(), 0);
+
+        let mut r = Run::new(&files);
+        edit(&mut r);
+        r.press("✕  Alle schließen");
+        r.press("Speichern und schließen");
+        r.until(|a| a.open.is_empty());
+        assert_eq!(saved(), 2);
+        assert!(r.app.closing.is_empty());
+    }
 
     #[test]
     fn stelle_der_berechneten_spalte() {

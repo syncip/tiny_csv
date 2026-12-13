@@ -487,10 +487,8 @@ impl Import {
     /// Liefert die Einstellungen, sobald „Anwenden“ gedrückt wurde. `files`: alle offenen Dateien.
     pub fn ui(&mut self, ui: &mut Ui, d: &Document, files: &[super::FileItem]) -> Option<ReadAs> {
         let v = self.preview(d);
-        // Sonst ziehen die Hinweistexte das Fenster mit jedem Bild weiter auf.
-        ui.set_max_width(944.0);
         // Feste Höhe, sonst zieht der Trennstrich das Fenster auf.
-        ui.allocate_ui_with_layout(vec2(800.0, 262.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 262.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
             ui.vertical(|ui| {
                 ui.set_max_width(330.0);
                 self.general(ui, d);
@@ -598,7 +596,7 @@ impl Import {
     /// Vorschau der ersten Zeilen; ein Klick legt Kopf- oder Datenzeile fest.
     fn rows(&mut self, ui: &mut Ui, v: &View) {
         ui.vertical(|ui| {
-            ui.set_width(528.0);
+            ui.set_width(ui.available_width());
             let hint = "Ein zweiter Klick auf dieselbe Zeile hebt Kopf- oder Einheitenzeile wieder auf.";
             super::kit::prop_w(ui, 160.0, "Klick auf eine Zeile setzt", hint, |ui| {
                 super::kit::choice(
@@ -610,10 +608,10 @@ impl Import {
             const H: f32 = 18.0;
             const W: f32 = 92.0;
             let n = v.n_rows().min(self.fmt.data_start.max(50) + 50) as usize;
-            let cols = v.n_cols().min(12);
+            let cols = v.n_cols().min(30);
             let accent = super::kit::of(ui).accent;
             let (text, weak) = (ui.visuals().text_color(), ui.visuals().weak_text_color());
-            egui::ScrollArea::both().id_salt("vorschau").max_height(210.0).max_width(528.0).auto_shrink(false).show_rows(ui, H, n, |ui, rows| {
+            egui::ScrollArea::both().id_salt("vorschau").max_height(210.0).auto_shrink(false).show_rows(ui, H, n, |ui, rows| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for r in rows {
                     let row = r as u64;
@@ -667,14 +665,12 @@ impl Import {
         let n = v.n_cols();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Datum und Uhrzeit").font(super::kit::bold(13.0)));
-            ui.menu_button("Weitere Spalte …", |ui| {
-                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                    for c in 0..n {
-                        if !self.types.contains_key(&c) && ui.button(format!("{} · {}", letters(c), v.col_name(c))).clicked() {
-                            self.types.insert(c, TypeEdit { kind: Some(Kind::Time), ..Default::default() });
-                        }
-                    }
-                });
+            let b = ui.button("Weitere Spalte …");
+            super::kit::panel(&b, "weitere_spalte", |ui| {
+                if let Some(c) = super::column_list(ui, "einlesen", v, None, &|c| !self.types.contains_key(&c)) {
+                    self.types.insert(c, TypeEdit { kind: Some(Kind::Time), ..Default::default() });
+                    ui.close();
+                }
             });
         });
         // Zeit- und Textspalten stehen von selbst in der Liste; Text könnte ein unbekanntes Format sein.
@@ -689,6 +685,8 @@ impl Import {
                     Sonst wähle eine Vorlage oder beschreibe unter „Selbst festlegen“, wie die Zeit in der Datei geschrieben ist.";
         super::kit::note(ui, text);
         let mut editor = None;
+        // Was das Fenster breiter ist als nötig, bekommen die Spaltennamen.
+        let wide = (ui.available_width() - 780.0).max(180.0);
         egui::ScrollArea::vertical().id_salt("formate").max_height(150.0).show(ui, |ui| {
             egui::Grid::new("zeitformate").num_columns(4).spacing(vec2(10.0, 5.0)).show(ui, |ui| {
                 for t in ["Spalte", "Typ", "Format in der Datei", "In der Datei  →  gelesen als"] {
@@ -700,7 +698,7 @@ impl Import {
                     let auto = v.guess_kind(c);
                     let name = |k: Kind| Kind::ALL.iter().find(|x| x.0 == k).map_or("", |x| x.1);
                     let mut changed = false;
-                    let (cell, r) = ui.allocate_exact_size(vec2(180.0, super::kit::ROW - 2.0), Sense::hover());
+                    let (cell, r) = ui.allocate_exact_size(vec2(wide, super::kit::ROW - 2.0), Sense::hover());
                     let (full, font) = (v.col_name(c), FontId::proportional(13.0));
                     let short = super::kit::clip(ui, &full, cell.width(), font.clone(), true);
                     ui.painter().text(cell.left_center(), Align2::LEFT_CENTER, short, font, ui.visuals().text_color());

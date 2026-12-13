@@ -417,6 +417,11 @@ impl Chart {
             && self.axes.undo.last().is_some_and(|s| !doc.can_undo() || s.revs.iter().all(|r| r.0 != doc.id || r.1 == doc.revision))
     }
 
+    /// Gibt es überhaupt eine Verschiebung zum Zurücknehmen, auch wenn danach die Datei bearbeitet wurde?
+    pub fn can_take_back(&self) -> bool {
+        self.best.is_none() && !self.axes.undo.is_empty()
+    }
+
     pub fn can_redo_move(&self) -> bool {
         self.best.is_none() && !self.axes.redo.is_empty()
     }

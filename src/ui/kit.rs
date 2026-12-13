@@ -421,12 +421,28 @@ pub fn entry(ui: &mut Ui, text: &str, on: bool, reserve: f32) -> Response {
 
 /// Auswahlliste, die den Rest der Zeile füllt
 pub fn combo(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, text: impl Into<String>, add: impl FnOnce(&mut Ui)) {
+    combo_with(ui, id, text, egui::PopupCloseBehavior::CloseOnClick, 220.0, add);
+}
+
+/// Auswahlliste mit Feldern darin: Sie bleibt offen, bis daneben geklickt wird oder der Inhalt sie schließt.
+pub fn combo_open(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, text: impl Into<String>, add: impl FnOnce(&mut Ui)) {
+    combo_with(ui, id, text, egui::PopupCloseBehavior::CloseOnClickOutside, 480.0, add);
+}
+
+fn combo_with(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    text: impl Into<String>,
+    close: egui::PopupCloseBehavior,
+    height: f32,
+    add: impl FnOnce(&mut Ui),
+) {
     let w = ui.available_width();
     let arrow = |ui: &Ui, r: Rect, v: &egui::style::WidgetVisuals, _: bool| {
         let c = r.center();
         ui.painter().line([vec2(-4.0, -2.0), vec2(0.0, 2.5), vec2(4.0, -2.0)].map(|d| c + d).to_vec(), Stroke::new(1.5, v.fg_stroke.color));
     };
-    egui::ComboBox::from_id_salt(id).icon(arrow).width(w).truncate().selected_text(text.into()).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).icon(arrow).width(w).height(height).close_behavior(close).truncate().selected_text(text.into()).show_ui(ui, |ui| {
         ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
         add(ui);
     });
@@ -578,13 +594,50 @@ pub fn clip(ui: &Ui, text: &str, width: f32, font: FontId, tail: bool) -> String
 
 // ---- Fenster ---------------------------------------------------------------------------
 
-pub fn window(title: &str) -> egui::Window<'_> {
-    egui::Window::new(RichText::new(title).font(bold(14.0)))
-        .id(egui::Id::unique(("fenster", title)))
+/// Fenster mit `width` als erster Breite. Die Ränder lassen sich ziehen, die Höhe folgt dem Inhalt.
+pub fn window<'a>(ctx: &egui::Context, title: &'a str, width: f32) -> egui::Window<'a> {
+    window_at(ctx, title, width, ctx.content_rect().center())
+}
+
+/// Wie [`window`], beim ersten Öffnen mit der Mitte an `mid`
+pub fn window_at<'a>(ctx: &egui::Context, title: &'a str, width: f32, mid: egui::Pos2) -> egui::Window<'a> {
+    let id = egui::Id::unique(("fenster", title));
+    let width = width.min(ctx.content_rect().width() - 24.0);
+    let w = egui::Window::new(RichText::new(title).font(bold(14.0)))
+        .id(id)
         .collapsible(false)
-        .resizable(false)
-        .pivot(Align2::CENTER_CENTER)
-        .default_pos(pos2(640.0, 400.0))
+        .resizable([true, false])
+        .default_size(vec2(width, 0.0))
+        .min_width(width.min(360.0))
+        .default_pos(mid - vec2(width / 2.0, 200.0));
+    // Ein Ankerpunkt in der Mitte ließe das Fenster beim Ziehen am Rand zittern. Deshalb wird es
+    // beim Öffnen mittig gesetzt, bis seine Größe feststeht.
+    let Some(size) = ctx.memory(|m| m.area_rect(id)).map(|r| r.size()).filter(|s| s.y > 0.0) else { return w };
+    let (last, done) = ctx.data(|d| d.get_temp::<(egui::Vec2, bool)>(id)).unwrap_or_default();
+    if done {
+        return w;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, (size, size == last)));
+    w.current_pos(mid - size / 2.0)
+}
+
+/// Höhe einer Liste, die den Platz eines größer gezogenen Fensters bekommt, mindestens `least`.
+/// Gehört zu [`stretched`] und in die oberste Ebene des Fensters, das in der Höhe ziehbar sein muss.
+pub fn stretch(ui: &Ui, id: &str, least: f32) -> f32 {
+    let below: Option<f32> = ui.data(|d| d.get_temp(egui::Id::unique(("strecken", id))));
+    let room = ui.max_rect().bottom() - ui.cursor().top();
+    below.map_or(least, |b| (room - b).floor().max(least))
+}
+
+/// Am Ende des Fensters: merkt sich, wie viel unter der Liste steht, deren unterer Rand `bottom` war.
+pub fn stretched(ui: &Ui, id: &str, bottom: f32) {
+    let below = ui.min_rect().bottom() - bottom;
+    ui.data_mut(|d| d.insert_temp(egui::Id::unique(("strecken", id)), below));
+}
+
+/// Breite eines einzeiligen Texts in Grundschrift
+pub fn text_width(ctx: &egui::Context, text: &str) -> f32 {
+    ctx.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), FontId::proportional(13.0), Color32::PLACEHOLDER).size().x)
 }
 
 /// Fußzeile eines Fensters mit „Abbrechen“ und der Bestätigung. `Some(true)`: bestätigt, `Some(false)`: abgebrochen

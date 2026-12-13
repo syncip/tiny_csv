@@ -31,7 +31,6 @@ pub const ZOOM_IN: Icon = "C 10 10 6.5 M 14.8 14.8 L 21 21 A M 7 10 L 13 10 M 10
 pub const ZOOM_OUT: Icon = "C 10 10 6.5 M 14.8 14.8 L 21 21 A M 7 10 L 13 10";
 pub const FIT_Y: Icon = "M 5 3.5 L 19 3.5 M 5 20.5 L 19 20.5 A M 12 7 L 12 17 M 9 10 L 12 7 L 15 10 M 9 14 L 12 17 L 15 14";
 pub const MOVE: Icon = "A M 12 3 L 12 21 M 3 12 L 21 12 M 9 6 L 12 3 L 15 6 M 9 18 L 12 21 L 15 18 M 6 9 L 3 12 L 6 15 M 18 9 L 21 12 L 18 15";
-pub const MOVE_X: Icon = "M 4 3.5 L 4 20.5 M 20 3.5 L 20 20.5 A M 7 12 L 17 12 M 10 9 L 7 12 L 10 15 M 14 9 L 17 12 L 14 15";
 pub const SNAP: Icon = "M 3 17 L 8 17 L 12 9 L 16 17 L 21 17 A C 12 9 4.5";
 pub const BEST_FIT: Icon = "M 3 14 L 8 13 L 12 5 L 16 13 L 21 14 A M 3 18.5 L 8 17.5 L 12 9.5 L 16 17.5 L 21 18.5";
 pub const OUTLIER: Icon = "M 3 17 L 7 15 L 11 17 M 15 16 L 18 17 L 21 15 A M 11 17 L 13 5 L 15 16 C 13 5 2.2";
@@ -53,6 +52,8 @@ pub const CLOSE: Icon = "M 7 7 L 17 17 M 17 7 L 7 17";
 pub const EYE: Icon = "M 2 12 L 6 8 L 12 6 L 18 8 L 22 12 L 18 16 L 12 18 L 6 16 Z F C 12 12 2.8";
 pub const EYE_OFF: Icon = "M 2 12 L 6 8 L 12 6 L 18 8 L 22 12 L 18 16 L 12 18 L 6 16 Z M 5 20 L 19 4";
 pub const RESET: Icon = "M 19 13 L 17.5 16.5 L 14 18.5 L 10 18.5 L 6.5 16 L 5 12 L 6.5 8 L 10 5.5 L 14.5 5.5 L 18 8.5 M 18.5 4 L 18 8.5 L 13.5 8.5";
+pub const MEASURE: Icon = "M 3 20.5 L 21 20.5 M 3 18.5 L 3 22.5 M 21 18.5 L 21 22.5 M 5 16 L 9 10 L 13 12 L 19 4 A M 3 17 L 21 3.5";
+pub const ERASE: Icon = "F C 5 17 1.5 F C 10 14 1.5 F C 15 16 1.5 F C 20 13 1.5 A R 7.5 2.5 16.5 10.5 M 10 4.5 L 14 8.5 M 14 4.5 L 10 8.5";
 pub const UP: Icon = "M 12 19 L 12 5 M 6.5 10.5 L 12 5 L 17.5 10.5";
 pub const FX: Icon = "M 10 4.5 L 8.5 5.5 L 6 18.5 L 4.5 19.5 M 5 10 L 10 10 A M 12 11 L 19 19 M 19 11 L 12 19";
 

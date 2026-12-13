@@ -317,6 +317,11 @@ impl Document {
         !self.undo.is_empty()
     }
 
+    /// Bearbeitungsstand, den „Wiederholen“ herstellen würde
+    pub fn redo_revision(&self) -> Option<u64> {
+        self.redo.last().map(|r| r.0)
+    }
+
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
@@ -409,25 +414,24 @@ impl Document {
 
     pub fn delete_rows(&mut self, at: u64, count: u64) {
         let count = count.min(self.view.n_rows().saturating_sub(at));
-        if !self.ready() || count == 0 {
+        if count > 0 {
+            self.delete_runs(std::slice::from_ref(&(at..at + count)));
+        }
+    }
+
+    /// Löscht mehrere Zeilenbereiche in einem Schritt. `runs` ist aufsteigend und ohne Überschneidung.
+    pub fn delete_runs(&mut self, runs: &[std::ops::Range<u64>]) {
+        if !self.ready() || runs.is_empty() {
             return;
         }
         self.change(|d| {
-            d.view.rows = Some(Arc::new(d.row_map().splice(at, count, None)));
-            let end = at + count;
+            d.view.rows = Some(Arc::new(d.row_map().without(runs)));
+            let before = |row: u64| runs.iter().take_while(|r| r.start < row).map(|r| r.end.min(row) - r.start).sum::<u64>();
             let f = &mut d.view.fmt;
             for m in [&mut f.header_row, &mut f.unit_row] {
-                *m = match *m {
-                    Some(r) if r >= end => Some(r - count),
-                    Some(r) if r >= at => None,
-                    r => r,
-                };
+                *m = m.filter(|r| !runs.iter().any(|x| x.contains(r))).map(|r| r - before(r));
             }
-            if f.data_start >= end {
-                f.data_start -= count;
-            } else if f.data_start > at {
-                f.data_start = at;
-            }
+            f.data_start -= before(f.data_start);
         });
     }
 

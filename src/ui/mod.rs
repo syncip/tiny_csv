@@ -78,6 +78,76 @@ fn time_grid(i: egui_plot::GridInput) -> [f64; 3] {
     [a, b, time_step(b * 4.0)]
 }
 
+/// Alle getippten Teile müssen vorkommen, in beliebiger Folge und ohne auf Groß und Klein zu achten.
+fn matches(name: &str, query: &str) -> bool {
+    let name = name.to_lowercase();
+    query.to_lowercase().split_whitespace().all(|p| name.contains(p))
+}
+
+/// Spalten mit Suchfeld, in das sofort getippt werden kann. Pfeiltasten wählen, Enter übernimmt.
+/// Liefert die gewählte Spalte; das Schließen ist Sache des Aufrufers.
+fn column_list(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &View, on: Option<usize>, show: &dyn Fn(usize) -> bool) -> Option<usize> {
+    #[derive(Clone, Default)]
+    struct State {
+        text: String,
+        mark: usize,
+        pass: u64,
+    }
+    let id = egui::Id::unique(("spaltensuche", id));
+    let mut st: State = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    let now = ui.ctx().cumulative_pass_nr();
+    let fresh = st.pass + 2 < now || st.pass == 0;
+    if fresh {
+        st = State::default();
+    }
+    st.pass = now;
+    ui.set_min_width(ui.available_width().clamp(300.0, 420.0));
+    let key = |ui: &Ui, k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+    let (up, down, enter) = (key(ui, egui::Key::ArrowUp), key(ui, egui::Key::ArrowDown), key(ui, egui::Key::Enter));
+    let r = kit::wide(ui, egui::TextEdit::singleline(&mut st.text).hint_text("Tippen zum Suchen, z. B. Last"));
+    if fresh {
+        r.request_focus();
+    }
+    if r.changed() {
+        st.mark = 0;
+    }
+    let name = |c: usize| {
+        let u = v.col_unit(c);
+        if u.is_empty() { v.col_name(c) } else { format!("{} [{u}]", v.col_name(c)) }
+    };
+    let hits: Vec<usize> = (0..v.n_cols()).filter(|&c| show(c) && (st.text.trim().is_empty() || matches(&name(c), &st.text))).collect();
+    let searching = !st.text.trim().is_empty() || st.mark > 0 || down;
+    st.mark = (st.mark + down as usize).saturating_sub(up as usize).min(hits.len().saturating_sub(1));
+    let mut pick = if enter && searching { hits.get(st.mark).copied() } else { None };
+    if hits.is_empty() {
+        kit::note(ui, "Keine Spalte passt dazu.");
+    }
+    // Nur sichtbare Einträge aufbauen: Scannerdateien haben Tausende Spalten.
+    let h = ui.spacing().interact_size.y;
+    let mut area = egui::ScrollArea::vertical().id_salt(id).max_height(320.0).auto_shrink([false, true]);
+    let line = h + ui.spacing().item_spacing.y;
+    if fresh {
+        let at = on.and_then(|c| hits.iter().position(|h| *h == c)).unwrap_or(0);
+        area = area.vertical_scroll_offset((at as f32 - 4.0).max(0.0) * line);
+    } else if up || down || r.changed() {
+        area = area.vertical_scroll_offset((st.mark as f32 - 4.0).max(0.0) * line);
+    }
+    area.show_rows(ui, h, hits.len(), |ui, rows| {
+        for k in rows {
+            let chosen = if searching { k == st.mark } else { Some(hits[k]) == on };
+            if ui.selectable_label(chosen, name(hits[k])).clicked() {
+                pick = Some(hits[k]);
+            }
+        }
+    });
+    if searching && !hits.is_empty() {
+        let n = app::thousands(hits.len() as u64);
+        kit::note(ui, format!("{n} von {} Spalten, Enter nimmt die markierte", app::thousands(v.n_cols() as u64)));
+    }
+    ui.data_mut(|d| d.insert_temp(id, st));
+    pick
+}
+
 /// Auswahl einer Achse: laufende Nummer, eine Spalte oder Datum + Uhrzeit aus zwei Spalten.
 fn axis_picker(ui: &mut Ui, label: &str, v: &View, axis: &mut Axis, row: &str) -> bool {
     let before = *axis;
@@ -87,37 +157,36 @@ fn axis_picker(ui: &mut Ui, label: &str, v: &View, axis: &mut Axis, row: &str) -
         Axis::Pair(..) => "Datum + Uhrzeit".to_owned(),
         a => v.axis_info(a).map_or("–".to_owned(), |i| i.0),
     };
-    let list = |ui: &mut Ui, pick: &mut dyn FnMut(&mut Ui, usize)| {
-        // Nur sichtbare Einträge aufbauen: Scannerdateien haben Tausende Spalten.
-        let h = ui.spacing().interact_size.y;
-        egui::ScrollArea::vertical().max_height(320.0).show_rows(ui, h, n, |ui, rows| rows.for_each(|c| pick(ui, c)));
-    };
+    let at = |a: Axis| if let Axis::Col(c) = a { v.col_pos(c) } else { None };
     kit::prop(ui, label, "", |ui| {
-        kit::combo(ui, (label, "achse"), title(*axis), |ui| {
-            ui.set_min_width(200.0);
-            ui.selectable_value(axis, Axis::Row, row);
+        kit::combo_open(ui, (label, "achse"), title(*axis), |ui| {
+            let mut done = ui.selectable_value(axis, Axis::Row, row).clicked();
             let pair = if let Axis::Pair(..) = *axis {
                 *axis
             } else {
                 v.date_clock().unwrap_or(Axis::Pair(v.col_src(0), v.col_src(1.min(n.max(1) - 1))))
             };
             if n > 1 {
-                ui.selectable_value(axis, pair, "Datum + Uhrzeit (zwei Spalten)");
+                done |= ui.selectable_value(axis, pair, "Datum + Uhrzeit (zwei Spalten)").clicked();
             }
             ui.separator();
-            list(ui, &mut |ui, c| {
-                ui.selectable_value(axis, Axis::Col(v.col_src(c)), v.col_name(c));
-            });
+            if let Some(c) = column_list(ui, (label, "achse"), v, at(*axis), &|_| true) {
+                *axis = Axis::Col(v.col_src(c));
+                done = true;
+            }
+            if done {
+                ui.close();
+            }
         });
     });
     if let Axis::Pair(d, t) = axis {
         for (c, name) in [(d, "Datum"), (t, "Uhrzeit")] {
             kit::prop(ui, &format!("    {name}"), "", |ui| {
-                kit::combo(ui, (label, name), title(Axis::Col(*c)), |ui| {
-                    ui.set_min_width(180.0);
-                    list(ui, &mut |ui, k| {
-                        ui.selectable_value(c, v.col_src(k), v.col_name(k));
-                    });
+                kit::combo_open(ui, (label, name), title(Axis::Col(*c)), |ui| {
+                    if let Some(k) = column_list(ui, (label, name), v, v.col_pos(*c), &|_| true) {
+                        *c = v.col_src(k);
+                        ui.close();
+                    }
                 });
             });
         }
@@ -176,7 +245,7 @@ fn pick_files(ui: &mut Ui, title: &str, files: &[FileItem], own: u64, on: &mut s
             Some(_) => on.retain(|id| *id == own),
             None => {}
         }
-        egui::ScrollArea::vertical().id_salt(title).max_height(130.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(title).max_height(190.0).show(ui, |ui| {
             for f in files {
                 let mut v = on.contains(&f.id);
                 let label = if f.same { f.name.clone() } else { format!("{}  (anderer Kopf)", f.name) };

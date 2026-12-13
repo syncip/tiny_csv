@@ -67,6 +67,7 @@ impl Chart {
             s.steps.push(Step::Zero(ZeroRef::Areas(vec![])));
             s.steps.len() - 1
         });
+        self.marks = None;
         self.picking = Some(Picking::new(s.id, k));
         self.selected = Some(s.id);
         self.propagate(i);

@@ -310,28 +310,204 @@ pub fn apply_in(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64, p: &Prog
     Ok(())
 }
 
-/// Amplitudenspektrum (Hann-Fenster, Mittelwert abgezogen): Frequenzen und Amplituden.
-/// Sehr lange Reihen werden abschnittsweise gemittelt.
-pub fn spectrum(y: &[f64], rate: f64) -> Option<(Vec<f64>, Vec<f64>)> {
-    let mut y = y.to_vec();
-    if !(rate.is_finite() && rate > 0.0) || y.len() < 4 || !fill_gaps(&mut y) {
-        return None;
+/// Fensterfunktion: blendet die Enden jedes Abschnitts aus, damit Frequenzen nicht verschmieren.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Window {
+    Hann,
+    Hamming,
+    Blackman,
+    Flattop,
+    Rect,
+}
+
+impl Window {
+    pub const ALL: [(Self, &'static str, &'static str); 5] = [
+        (Self::Hann, "Hann", "Guter Standard für fast alle Messungen"),
+        (Self::Hamming, "Hamming", "Trennt nah benachbarte Frequenzen etwas besser"),
+        (Self::Blackman, "Blackman", "Für schwache Frequenzen neben sehr starken"),
+        (Self::Flattop, "Flattop", "Zeigt die Höhe einer Schwingung am genauesten, dafür breitere Spitzen"),
+        (Self::Rect, "Rechteck (kein Fenster)", "Schmalste Spitzen. Genau nur, wenn ganze Perioden aufgezeichnet sind."),
+    ];
+
+    fn at(self, i: usize, n: usize) -> f64 {
+        let t = 2.0 * PI * i as f64 / n as f64;
+        let cosines = |a: &[f64]| a.iter().enumerate().map(|(k, a)| if k % 2 == 0 { *a } else { -a } * (k as f64 * t).cos()).sum();
+        match self {
+            Self::Hann => cosines(&[0.5, 0.5]),
+            Self::Hamming => cosines(&[0.54, 0.46]),
+            Self::Blackman => cosines(&[0.42, 0.5, 0.08]),
+            Self::Flattop => cosines(&[0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368]),
+            Self::Rect => 1.0,
+        }
     }
-    let n = y.len().min(1 << 18);
+}
+
+/// Was das Spektrum in Y zeigt
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Scale {
+    /// Scheitelwert einer Schwingung
+    Peak,
+    Rms,
+    /// Leistungsdichte
+    Density,
+}
+
+/// Was vor der Rechnung abgezogen wird
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Detrend {
+    None,
+    Mean,
+    Line,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpecOpts {
+    pub window: Window,
+    pub scale: Scale,
+    pub decibel: bool,
+    pub detrend: Detrend,
+    /// Werte je Abschnitt; 0 heißt: so lang wie möglich
+    pub segment: usize,
+    /// Überlappung der Abschnitte in Prozent
+    pub overlap: f64,
+    /// Nur diese Frequenzen zeigen
+    pub band: Option<[f64; 2]>,
+    /// Nur dieser Teil der Messung, in X ab dem ersten Wert
+    pub part: Option<[f64; 2]>,
+    /// Frequenzachse logarithmisch
+    pub log: bool,
+}
+
+impl Default for SpecOpts {
+    fn default() -> Self {
+        Self {
+            window: Window::Hann,
+            scale: Scale::Peak,
+            decibel: false,
+            detrend: Detrend::Mean,
+            segment: 0,
+            overlap: 50.0,
+            band: None,
+            part: None,
+            log: false,
+        }
+    }
+}
+
+/// Längster Abschnitt ohne Vorgabe. Noch längere Reihen werden abschnittsweise gemittelt.
+const LONGEST: usize = 1 << 18;
+
+#[derive(Clone, Debug)]
+pub struct Spectrum {
+    pub freq: Vec<f64>,
+    pub amp: Vec<f64>,
+    /// Werte je Abschnitt
+    pub n: usize,
+    /// Zahl der gemittelten Abschnitte
+    pub parts: usize,
+    /// Verwendete Abtastrate
+    pub rate: f64,
+    /// Die stärksten Frequenzen, die stärkste zuerst
+    pub peaks: Vec<[f64; 2]>,
+    /// Anteil der X-Abstände, die mehr als 10 % vom üblichen abweichen
+    pub uneven: f64,
+}
+
+/// Spektrum einer Messreihe über die schnelle Fouriertransformation (Welch-Verfahren).
+/// `x` dient nur zum Ausschneiden eines Teils und zum Prüfen der Abstände.
+pub fn spectrum(x: &[f64], y: &[f64], rate: f64, o: &SpecOpts, p: &Progress) -> Result<Spectrum, String> {
+    if !(rate.is_finite() && rate > 0.0) {
+        return Err("Die Abtastrate ist unbekannt. Trage sie von Hand ein.".into());
+    }
+    let mut range = 0..y.len();
+    if let (Some([a, b]), Some(x0)) = (o.part, x.iter().copied().find(|v| v.is_finite())) {
+        let inside = |v: &f64| *v - x0 >= a.min(b) && *v - x0 <= a.max(b);
+        let first = x.iter().position(inside).unwrap_or(0);
+        range = first..x.iter().rposition(inside).map_or(0, |l| l + 1).max(first).min(y.len()).max(first);
+    }
+    let x = x.get(range.clone()).unwrap_or_default();
+    let mut y = y[range].to_vec();
+    if y.len() < 4 || !fill_gaps(&mut y) {
+        return Err("Dafür gibt es hier zu wenige Werte.".into());
+    }
+    let usual = sample_rate(x).map_or(f64::NAN, |r| 1.0 / r);
+    let steps = x.windows(2).map(|w| w[1] - w[0]);
+    let odd = steps.filter(|d| !((d - usual).abs() <= 0.1 * usual)).count();
+    let uneven = if x.len() > 1 && usual.is_finite() { odd as f64 / (x.len() - 1) as f64 } else { 0.0 };
+
+    let n = y.len().min(if o.segment == 0 { LONGEST } else { o.segment.max(4) });
+    let hop = ((n as f64 * (1.0 - o.overlap.clamp(0.0, 95.0) / 100.0)).round() as usize).max(1);
     let fft = FftPlanner::new().plan_fft_forward(n);
-    let win: Vec<f64> = (0..n).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / n as f64).cos()).collect();
-    let norm = 2.0 / win.iter().sum::<f64>();
+    let win: Vec<f64> = (0..n).map(|i| o.window.at(i, n)).collect();
     let mut sum = vec![0.0; n / 2 + 1];
-    let mut parts = 0.0;
-    for s in (0..=y.len() - n).step_by(n / 2).map(|a| &y[a..a + n]) {
-        let m = s.iter().sum::<f64>() / n as f64;
-        let mut c: Vec<Complex64> = s.iter().zip(&win).map(|(v, w)| Complex64::new((v - m) * w, 0.0)).collect();
+    let starts: Vec<usize> = (0..=y.len() - n).step_by(hop).collect();
+    p.total.store(starts.len() as u64, Relaxed);
+    let mid = (n - 1) as f64 / 2.0;
+    let spread: f64 = (0..n).map(|i| (i as f64 - mid).powi(2)).sum();
+    for a in &starts {
+        if p.cancelled() {
+            return Err("Abgebrochen".into());
+        }
+        let s = &y[*a..a + n];
+        let m = if o.detrend == Detrend::None { 0.0 } else { s.iter().sum::<f64>() / n as f64 };
+        let k = if o.detrend == Detrend::Line { s.iter().enumerate().map(|(i, v)| (i as f64 - mid) * (v - m)).sum::<f64>() / spread } else { 0.0 };
+        let mut c: Vec<Complex64> =
+            s.iter().zip(&win).enumerate().map(|(i, (v, w))| Complex64::new((v - m - k * (i as f64 - mid)) * w, 0.0)).collect();
         fft.process(&mut c);
         sum.iter_mut().zip(&c).for_each(|(s, c)| *s += c.norm_sqr());
-        parts += 1.0;
+        p.add(1);
     }
-    let amp = sum.iter().map(|s: &f64| (s / parts).sqrt() * norm).collect();
-    Some(((0..=n / 2).map(|i| i as f64 * rate / n as f64).collect(), amp))
+    let parts = starts.len();
+    let (total, power) = (win.iter().sum::<f64>(), win.iter().map(|w| w * w).sum::<f64>());
+    let mut freq = Vec::with_capacity(sum.len());
+    let mut amp = Vec::with_capacity(sum.len());
+    for (i, s) in sum.iter().enumerate() {
+        let s = s / parts as f64;
+        // Gleichanteil und halbe Abtastrate gibt es nur einmal, alle anderen Frequenzen doppelt.
+        let single = i == 0 || 2 * i == n;
+        freq.push(i as f64 * rate / n as f64);
+        amp.push(match o.scale {
+            Scale::Peak => s.sqrt() / total * if single { 1.0 } else { 2.0 },
+            Scale::Rms => s.sqrt() / total * if single { 1.0 } else { std::f64::consts::SQRT_2 },
+            Scale::Density => s / (rate * power) * if single { 1.0 } else { 2.0 },
+        });
+    }
+    // Ohne Gleichanteil wäre die Null nur Rundungsrest; im Logarithmus zerstörte sie die Skala.
+    let skip = (o.log || o.decibel && o.detrend != Detrend::None) as usize;
+    let keep = |f: f64| o.band.is_none_or(|[a, b]| f >= a.min(b) && f <= a.max(b));
+    let first = (skip..freq.len()).find(|i| keep(freq[*i])).unwrap_or(freq.len());
+    let end = freq.iter().rposition(|f| keep(*f)).map_or(0, |l| l + 1).max(first);
+    let (freq, mut amp) = (freq[first..end].to_vec(), amp[first..end].to_vec());
+    if freq.is_empty() {
+        return Err(format!("In diesem Frequenzbereich liegt nichts. Möglich sind 0 bis {} Hz.", rate / 2.0).replace('.', ","));
+    }
+    let mut peaks = peaks(&freq, &amp, 5);
+    if o.decibel {
+        let k = if o.scale == Scale::Density { 10.0 } else { 20.0 };
+        let top = amp.iter().copied().fold(0.0, f64::max);
+        let db = |v: f64| if top > 0.0 { k * v.max(top * 10f64.powf(-200.0 / k)).log10() } else { f64::NAN };
+        amp.iter_mut().for_each(|v| *v = db(*v));
+        peaks.iter_mut().for_each(|q| q[1] = db(q[1]));
+    }
+    Ok(Spectrum { freq, amp, n, parts, rate, peaks, uneven })
+}
+
+/// Höchste Spitzen. Nebenmaxima im Abstand weniger Linien gehören zur selben Schwingung.
+fn peaks(f: &[f64], a: &[f64], most: usize) -> Vec<[f64; 2]> {
+    let at = |i: usize| a.get(i).copied().unwrap_or(0.0);
+    let mut top: Vec<usize> = (0..a.len()).filter(|&i| at(i) > 0.0 && at(i) >= at(i + 1) && (i == 0 || at(i) > at(i - 1))).collect();
+    top.sort_unstable_by(|p, q| a[*q].total_cmp(&a[*p]));
+    let mut out: Vec<usize> = vec![];
+    for i in top {
+        if out.len() == most {
+            break;
+        }
+        if out.iter().all(|o| o.abs_diff(i) > 4) {
+            out.push(i);
+        }
+    }
+    out.into_iter().map(|i| [f[i], a[i]]).collect()
 }
 
 /// Überbrückt Lücken linear. `false`, wenn kein einziger Wert gültig ist.
@@ -705,7 +881,7 @@ mod tests {
         }
         let x = xs(10_000, 1000.0);
         let y: Vec<f64> = sine(&x, 50.0).iter().zip(sine(&x, 120.0)).map(|(a, b)| 3.0 * a + b + 7.0).collect();
-        let (f, a) = spectrum(&y, 1000.0).unwrap();
+        let Spectrum { freq: f, amp: a, .. } = spectrum(&[], &y, 1000.0, &SpecOpts::default(), &Progress::default()).unwrap();
         let at = |hz: f64| a[f.iter().position(|v| (v - hz).abs() < 1e-9).unwrap()];
         assert!((at(50.0) - 3.0).abs() < 0.01 && (at(120.0) - 1.0).abs() < 0.01 && at(200.0) < 0.001);
         let mut y: Vec<f64> = (0..100).map(|i| (i as f64 * 0.1).sin()).collect();
@@ -714,6 +890,40 @@ mod tests {
         apply(&x[..100], &mut y, &[Step::Hampel { window: 11, sigma: 4.0 }], 1.0).unwrap();
         assert!(y.iter().zip(&clean).all(|(a, b)| (a - b).abs() < 0.2));
         assert_eq!(Step::GROUPS.iter().map(|g| g.1).sum::<usize>(), Step::ALL.len());
+    }
+
+    #[test]
+    fn spektrum_einstellen() {
+        let rate = 1000.0;
+        let x: Vec<f64> = (0..8000).map(|i| 100.0 + i as f64 / rate).collect();
+        let y: Vec<f64> = x.iter().map(|x| 3.0 * (2.0 * PI * 50.0 * x).sin() + 0.03 * (2.0 * PI * 200.0 * x).cos() + 7.0 + 2.0 * (x - 100.0)).collect();
+        let go = |o: SpecOpts| spectrum(&x, &y, rate, &o, &Progress::default()).unwrap();
+        let basic = || SpecOpts { segment: 1000, detrend: Detrend::Line, ..Default::default() };
+        for (w, ..) in Window::ALL {
+            let s = go(SpecOpts { window: w, ..basic() });
+            assert_eq!((s.n, s.parts, s.peaks[0][0]), (1000, 15, 50.0), "{w:?}");
+            assert!((s.peaks[0][1] - 3.0).abs() < 0.01, "{w:?}: {:?}", s.peaks);
+            assert!(s.uneven < 1e-9);
+        }
+        let s = go(SpecOpts { scale: Scale::Rms, overlap: 0.0, ..basic() });
+        assert!((s.peaks[0][1] - 3.0 / 2f64.sqrt()).abs() < 0.01 && s.parts == 8);
+        // Die Fläche unter der Leistungsdichte ist die mittlere Leistung.
+        let s = go(SpecOpts { scale: Scale::Density, ..basic() });
+        assert!((s.amp.iter().sum::<f64>() * 1.0 - 4.5).abs() < 0.02, "{}", s.amp.iter().sum::<f64>());
+        let s = go(SpecOpts { decibel: true, ..basic() });
+        assert!((s.peaks[0][1] - 20.0 * 3f64.log10()).abs() < 0.05 && s.amp.iter().all(|v| v.is_finite()));
+        let s = go(SpecOpts { band: Some([300.0, 100.0]), ..basic() });
+        assert_eq!((s.freq[0], *s.freq.last().unwrap(), s.peaks[0][0]), (100.0, 300.0, 200.0));
+        let s = go(SpecOpts { part: Some([1.0, 2.0]), segment: 0, log: true, ..basic() });
+        assert!((1000..=1001).contains(&s.n) && s.freq[0] > 0.0);
+        // Ohne Abzug steht der Gleichanteil bei 0 Hz.
+        let flat = vec![7.0; 1000];
+        let o = SpecOpts { detrend: Detrend::None, ..Default::default() };
+        assert!((spectrum(&[], &flat, rate, &o, &Progress::default()).unwrap().amp[0] - 7.0).abs() < 1e-9);
+        assert!(spectrum(&x, &y, f64::NAN, &o, &Progress::default()).is_err());
+        assert!(spectrum(&x, &y, rate, &SpecOpts { band: Some([800.0, 900.0]), ..o }, &Progress::default()).is_err());
+        let wild: Vec<f64> = (0..1000).map(|i| i as f64 + if i % 2 == 0 { 0.4 } else { 0.0 }).collect();
+        assert!(spectrum(&wild, &y[..1000], 1.0, &SpecOpts::default(), &Progress::default()).unwrap().uneven > 0.4);
     }
 
     #[test]

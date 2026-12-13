@@ -205,6 +205,29 @@ impl RowMap {
         v.extend(self.slice(at + delete..self.len()).into_iter().map(|x| x.1));
         Self::new(v)
     }
+    /// Ohne die Abschnitte in `runs`, die aufsteigend und ohne Überschneidung vorliegen.
+    pub fn without(&self, runs: &[Range<u64>]) -> Self {
+        let mut v = vec![];
+        let mut k = 0;
+        for (p, &c) in self.pieces.iter().zip(&self.cum) {
+            let (mut at, end) = (c, c + p.len);
+            while k < runs.len() && runs[k].start < end {
+                let r = &runs[k];
+                if r.start > at {
+                    v.push(Piece { start: p.start + at - c, len: r.start - at, new: p.new });
+                }
+                at = at.max(r.end);
+                if r.end > end {
+                    break;
+                }
+                k += 1;
+            }
+            if at < end {
+                v.push(Piece { start: p.start + at - c, len: end - at, new: p.new });
+            }
+        }
+        Self::new(v)
+    }
     pub fn logical(&self, src: RowSrc) -> Option<u64> {
         let (s, new) = match src {
             RowSrc::Orig(r) => (r, false),

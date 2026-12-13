@@ -6,7 +6,7 @@ use crate::core::doc::Document;
 use crate::core::job::{Job, Poll};
 use crate::fit::{self, Fit, Options};
 use crate::ui::{icons, kit};
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, Ui};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -16,6 +16,9 @@ struct Base {
     id: u64,
     place: [f64; 4],
 }
+
+/// Breite einer Ergebnisspalte
+const COL: f32 = 92.0;
 
 type Results = Vec<(u64, Result<Fit, String>)>;
 
@@ -34,6 +37,10 @@ pub(super) struct BestFit {
     key: String,
     job: Option<Job<Results>>,
     pub results: Results,
+    /// Erste Breite des Fensters, passend zu den Namen
+    width: f32,
+    /// Unterer Rand der Kurvenliste
+    below: f32,
 }
 
 impl Series {
@@ -56,6 +63,7 @@ impl Chart {
     /// Öffnet das Fenster. Die erste Kurve bleibt liegen, alle anderen wandern.
     pub fn open_fit(&mut self) {
         self.close_fit(false);
+        self.marks = None;
         let ids: Vec<u64> = self.series.iter().filter(|s| self.visible(s)).map(|s| s.id).collect();
         if ids.len() < 2 {
             return;
@@ -77,6 +85,8 @@ impl Chart {
             key: String::new(),
             job: None,
             results: vec![],
+            width: 0.0,
+            below: 0.0,
         });
     }
 
@@ -196,11 +206,16 @@ impl Chart {
         let Some(b) = &mut self.best else { return };
         let mut done = None;
         let mut open = true;
-        let right = ctx.content_rect().max.x - 520.0;
-        kit::window("Best-Fit").default_pos(egui::pos2(right, 430.0)).open(&mut open).show(ctx, |ui| {
-            ui.set_width(390.0);
+        let screen = ctx.content_rect();
+        if b.width == 0.0 {
+            let longest = names.iter().map(|n| kit::text_width(ctx, &n.1)).fold(0.0, f32::max);
+            b.width = (longest + 3.0 * COL + 60.0).clamp(520.0, (screen.width() * 0.7).max(520.0));
+        }
+        let mid = egui::pos2(screen.max.x - b.width / 2.0 - 320.0, screen.center().y).max(egui::pos2(b.width / 2.0, 0.0));
+        kit::window_at(ctx, "Best-Fit", b.width, mid).min_width(480.0).resizable(true).open(&mut open).show(ctx, |ui| {
             b.ui(ui, &names, view, x_unit, &y_unit);
             done = kit::footer(ui, "Anwenden", b.job.is_none() && b.results.iter().any(|r| r.1.is_ok()));
+            kit::stretched(ui, "best_fit", b.below);
         });
         match done.or((!open).then_some(false)) {
             Some(keep) => self.close_fit(keep),
@@ -236,14 +251,17 @@ impl BestFit {
                 }
             });
         });
-        egui::ScrollArea::vertical().id_salt("fit_kurven").max_height(130.0).show(ui, |ui| {
-            for (id, n) in free {
-                let mut v = self.moving.contains(id);
-                if kit::check_row(ui, &mut v, n).changed() {
-                    if v { self.moving.insert(*id) } else { self.moving.remove(id) };
-                }
+        let results = on > 1;
+        if results {
+            let (_, r) = ui.allocate_space(egui::vec2(ui.available_width(), kit::ROW - 6.0));
+            for (k, h) in ["in X", "in Y", "Abweichung"].into_iter().enumerate() {
+                let at = egui::pos2(r.max.x - (2 - k) as f32 * COL - 4.0, r.center().y);
+                ui.painter().text(at, egui::Align2::RIGHT_CENTER, h, egui::FontId::proportional(12.0), ui.visuals().weak_text_color());
             }
-        });
+        }
+        let h = kit::stretch(ui, "best_fit", (free.len() as f32 * 26.0).min(182.0));
+        let list = egui::ScrollArea::vertical().id_salt("fit_kurven").max_height(h).min_scrolled_height(h).auto_shrink(false);
+        self.below = list.show(ui, |ui| self.list(ui, &free, results)).inner_rect.bottom();
         ui.separator();
         let o = &mut self.o;
         ui.columns(2, |c| {
@@ -256,19 +274,31 @@ impl BestFit {
             ] {
                 kit::check_row(&mut c[k], v, text).on_hover_text(hint);
             }
-            c[1].add_enabled_ui(o.x, |ui| {
-                let hint = "Sucht über die ganze Länge. Ohne Haken nur rund um die jetzige Lage, etwa bei sich wiederholenden Verläufen.";
-                kit::check_row(ui, &mut o.wide, "Überall suchen").on_hover_text(hint);
-            });
-            let mut part = self.part.is_some();
-            let hint = "Nur der X-Bereich, der gerade zu sehen ist, entscheidet. Zoome auf die Stelle, die passen soll.";
-            kit::check_row(&mut c[1], &mut part, "Nur Ausschnitt").on_hover_text(hint);
-            self.part = part.then_some(match self.part {
-                // Kleinste Änderungen der Ansicht rechnen nicht neu.
-                Some(p) if (p.0 - view[0]).abs().max((p.1 - view[1]).abs()) < (view[1] - view[0]) * 1e-3 => p,
-                _ => (view[0], view[1]),
-            });
         });
+        let mut part = self.part.is_some();
+        let hint = "Welcher Teil der Bezugskurve zählt. Für „Nur sichtbarer Teil“ zoome auf die Stelle, die passen soll.";
+        kit::prop_w(ui, 130.0, "Was vergleichen", hint, |ui| {
+            kit::choice(ui, &mut part, &[(false, "Ganze Kurven", hint), (true, "Nur sichtbarer Teil", hint)])
+        });
+        self.part = part.then_some(match self.part {
+            // Kleinste Änderungen der Ansicht rechnen nicht neu.
+            Some(p) if (p.0 - view[0]).abs().max((p.1 - view[1]).abs()) < (view[1] - view[0]) * 1e-3 => p,
+            _ => (view[0], view[1]),
+        });
+        let hint = "Wie weit die Kurven in X wandern dürfen. Bei sich wiederholenden Verläufen trifft „Nur in der Nähe“ sicherer.";
+        ui.add_enabled_ui(o.x, |ui| {
+            kit::prop_w(ui, 130.0, "Wie weit schieben", hint, |ui| {
+                kit::choice(ui, &mut o.wide, &[(true, "Beliebig weit", hint), (false, "Nur in der Nähe", hint)])
+            })
+        });
+        if o.x {
+            kit::note(ui, match (part, o.wide) {
+                (false, true) => "Die ganzen Kurven werden verglichen und dürfen dafür beliebig weit wandern.",
+                (false, false) => "Die ganzen Kurven werden verglichen und wandern höchstens um 5 % ihrer Länge.",
+                (true, true) => "Der sichtbare Teil der Bezugskurve wird in den anderen Kurven über deren ganze Länge gesucht.",
+                (true, false) => "Der sichtbare Teil zählt, und die Kurven wandern höchstens um 5 % ihrer Länge.",
+            });
+        }
         let o = self.o;
         ui.separator();
         if !(o.x || o.y || o.scale || o.tilt) {
@@ -294,14 +324,8 @@ impl BestFit {
                 kit::value(ui, "Mittlere Abweichung jetzt", &unit(f.after, y_unit));
                 kit::value(ui, "Korrelation", &fmt_num((f.r * 1e4).round() / 1e4));
                 kit::value(ui, "Verglichene Punkte", &crate::ui::app::thousands(f.n as u64));
-            } else if self.results.len() > 1 {
-                self.list(ui, &name);
-            } else if let [(_, Err(e))] = &self.results[..] {
-                kit::error(ui, e);
             }
-            if self.results.iter().any(|r| r.1.as_ref().is_ok_and(|f| f.weak)) {
-                kit::warn(ui, "Die Verläufe ähneln sich kaum. Der Faktor blieb deshalb bei 1.");
-            }
+            self.remarks(ui);
         });
         if self.job.is_some() {
             ui.horizontal(|ui| {
@@ -312,24 +336,61 @@ impl BestFit {
         }
     }
 
-    fn list<'a>(&self, ui: &mut Ui, name: &dyn Fn(u64) -> &'a str) {
-        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-            egui::Grid::new("fit_liste").num_columns(4).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                for h in ["Kurve", "in X", "in Y", "Abweichung"] {
-                    ui.label(RichText::new(h).weak());
-                }
-                ui.end_row();
-                for (id, f) in &self.results {
-                    let text = kit::clip(ui, name(*id), 130.0, egui::FontId::proportional(13.0), true);
-                    ui.label(text).on_hover_text(name(*id));
-                    match f {
-                        Ok(f) => [f.dx, f.dy, f.after].into_iter().for_each(|v| _ = ui.label(fmt_num(v))),
-                        Err(e) => _ = ui.label("passt nicht").on_hover_text(e),
-                    }
-                    ui.end_row();
-                }
-            });
-        });
+    /// Kurven zum Ankreuzen, daneben ihr Ergebnis
+    fn list(&mut self, ui: &mut Ui, free: &[&(u64, String)], results: bool) {
+        let (ink, weak, bad) = (ui.visuals().text_color(), ui.visuals().weak_text_color(), ui.visuals().warn_fg_color);
+        let font = egui::FontId::proportional(13.0);
+        let put = |ui: &Ui, r: egui::Rect, k: usize, t: &str, c| {
+            let x = r.max.x - (2 - k) as f32 * COL - 4.0;
+            ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::RIGHT_CENTER, t, font.clone(), c);
+        };
+        for (id, name) in free {
+            let (_, r) = ui.allocate_space(egui::vec2(ui.available_width(), kit::ROW - 2.0));
+            let mut left = r;
+            if results {
+                left.max.x -= 3.0 * COL;
+            }
+            let mut on = self.moving.contains(id);
+            let mut c = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(left));
+            if kit::check_row(&mut c, &mut on, name).changed() {
+                if on { self.moving.insert(*id) } else { self.moving.remove(id) };
+            }
+            if !results {
+                continue;
+            }
+            match self.results.iter().find(|f| f.0 == *id) {
+                Some((_, Ok(f))) => [f.dx, f.dy, f.after].iter().enumerate().for_each(|(k, v)| put(ui, r, k, &fmt_num(*v), ink)),
+                Some((_, Err(_))) => put(ui, r, 2, "passt nicht, Grund siehe unten", bad),
+                None => (0..3).for_each(|k| put(ui, r, k, "–", weak)),
+            }
+        }
+    }
+
+    /// Warum etwas nicht ging und worauf sich das Ergebnis stützt
+    fn remarks(&self, ui: &mut Ui) {
+        let mut why: Vec<(&str, usize)> = vec![];
+        for e in self.results.iter().filter_map(|r| r.1.as_ref().err()) {
+            match why.iter_mut().find(|w| w.0 == e) {
+                Some(w) => w.1 += 1,
+                None => why.push((e, 1)),
+            }
+        }
+        for (e, n) in why {
+            let who = match n {
+                1 if self.results.len() == 1 => String::new(),
+                1 => "1 Kurve passt nicht: ".to_owned(),
+                n => format!("{n} Kurven passen nicht: "),
+            };
+            kit::error(ui, who + e);
+        }
+        let any = |f: fn(&Fit) -> bool| self.results.iter().any(|r| r.1.as_ref().is_ok_and(f));
+        if any(|f| f.cut) {
+            kit::note(ui, "X steigt nicht durchgehend, etwa weil es am Ende zurückspringt oder vorn Nullen stehen. \
+                Verglichen wird deshalb je Kurve nur das längste Stück mit steigendem X. Verschoben wird die ganze Kurve.");
+        }
+        if any(|f| f.weak) {
+            kit::warn(ui, "Die Verläufe ähneln sich kaum. Der Faktor blieb deshalb bei 1.");
+        }
     }
 }
 

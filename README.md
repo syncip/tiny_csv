@@ -70,8 +70,21 @@ A calculated or filtered column goes next to its source, to the far right end, o
 **Charts.** Line, scatter, bar, histogram and frequency spectrum. Zoom with the mouse wheel (Ctrl: X only, Shift: Y only),
 by dragging a rectangle or with the buttons, and pan with the middle mouse button at any time. Show everything in one chart, or split it by unit or by column with a shared X axis.
 
+**Measuring.** "Messen" works in charts, heatmap and 3D. In a chart, drag frames or click points on one or all curves to get count, minimum,
+maximum, mean, median, standard deviation and more. Linear, quadratic, cubic and exponential regression are drawn with equation and R².
+In the heatmap, frames also give a fitted plane and a quadratic surface. In 3D, click single points; frames are drawn in the heatmap.
+
+**Deleting points.** "Punkte löschen" marks points in the chart, across several curves and files at once. Delete either only the values
+or the whole rows; the tables follow, and one undo step restores all files.
+
+**Frequency spectrum (FFT).** Sampling rate from the X column or typed in, window function, peak, RMS or power density, decibels, logarithmic
+frequency axis, averaging over segments with overlap, frequency range, and only a part of the recording. The strongest frequencies are listed.
+
+**Finding columns.** Wherever a column is chosen, typing narrows the list: "last" shows every column with "last" in its name.
+
 **Several files at once.** Tick which of the open files belong together, or take all with the same header in one click.
 Column selection, X axis and preprocessing then apply to all ticked files. Columns are matched by name.
+"Alle schließen" closes every open file, after asking whether to save changes.
 
 **Several axes.** Under "Achsen" each unit or each curve can have its own Y axis, and each file its own X axis. Moving a curve then moves
 only its axis, so axis labels and readouts keep showing the measured values. Drag an axis to shift it, use the mouse wheel on it to stretch it.
@@ -80,10 +93,10 @@ only its axis, so axis labels and readouts keep showing the measured values. Dra
 that are combined into one timestamp.
 
 **Aligning curves.** Drag curves in X and Y with the mouse. They snap at the measuring point you grab, at the first and last point,
-and at similar peaks, valleys and corners; what counts and from what distance is set under "Einrasten". "Best-Fit" lays any number of
+and at similar peaks, valleys and corners; what counts and from what distance is set under "Optionen" next to "Verschieben". "Best-Fit" lays any number of
 curves onto a reference curve, or all of them onto their common course so that none is favoured: shift in X and Y, optional scaling and drift removal, robust against outliers, for the whole curve or
 just the visible part. The preview is live and shows the remaining deviation. Offsets can also be typed in.
-Every move can be undone and redone (Ctrl+Z, Ctrl+Y), and one button puts everything back in place.
+Every move can be undone and redone (button "Rückgängig", Ctrl+Z, Ctrl+Y), and one button puts everything back in place.
 
 **Preprocessing.** Zero offset, moving average, median, exponential smoothing, Savitzky-Golay, outlier removal, low-pass,
 high-pass, band-pass and band-stop without phase shift, RMS, scaling, normalising, detrending, derivative, integral.

@@ -912,3 +912,166 @@ fn knopf_oeffnet_die_spaltenliste() {
     b.frame(vec![], Modifiers::NONE, &mut ui);
     assert_eq!(text, "2*[Kraft]");
 }
+
+/// Punkte in zwei Dateien zugleich markieren: Rahmen, Klick, Strg, und was dann zu löschen ist
+#[test]
+fn punkte_markieren_und_messen() {
+    use super::chart::Tool;
+    let (_t, d) = doc(&(0..100).fold(String::from("Zeit;Kraft\n"), |s, i| s + &format!("{i};{}\n", i * 2)));
+    let (_u, e) = doc(&(0..100).fold(String::from("Zeit;Kraft\n"), |s, i| s + &format!("{i};{}\n", i * 2 + 50)));
+    let docs = [&d, &e];
+    let mut b = Bench::new();
+    let mut c = Chart::default();
+    c.toggle(&docs, d.id, 1);
+    c.toggle(&docs, e.id, 1);
+    c.set_one_plot();
+    settle_all(&mut b, &mut c, &docs);
+    // Ohne Werkzeug wählt ein Klick die Kurve.
+    let v = c.shown_bounds();
+    b.click(ort(v, 50.0, 150.0), &mut |ui| c.show(ui, &docs, false));
+    assert_eq!(c.selected_doc(), Some(e.id));
+    b.click(ort(v, 50.0, 100.0), &mut |ui| c.show(ui, &docs, false));
+    assert_eq!(c.selected_doc(), Some(d.id));
+
+    c.measure.models = [true, true, false, false];
+    c.set_tool(Some(Tool::Measure));
+    let measured = |b: &mut Bench, c: &mut Chart| {
+        for _ in 0..200 {
+            c.update(&docs);
+            b.frame(vec![], Modifiers::NONE, &mut |ui| c.show(ui, &docs, false));
+            if !c.measuring() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    measured(&mut b, &mut c);
+    let (s, f) = c.measured_stats(0).unwrap();
+    assert_eq!((s.n, s.mean, s.min[1], s.max[1]), (100, 99.0, 0.0, 198.0), "ohne Auswahl die ganze Kurve");
+    assert!((f[0].factors(0.0)[1] - 2.0).abs() < 1e-9 && f.len() == 2);
+    // Ein Rahmen trifft beide Kurven, die Ansicht bleibt stehen.
+    b.drag(ort(v, 19.5, 30.0), ort(v, 30.5, 120.0), Modifiers::NONE, &mut |ui| c.show(ui, &docs, false));
+    assert_eq!(c.shown_bounds(), v);
+    measured(&mut b, &mut c);
+    let at = |c: &Chart| c.marked().into_iter().map(|m| m.3.to_vec()).collect::<Vec<_>>();
+    assert_eq!(at(&c), vec![(20..=30).collect::<Vec<u32>>(); 2]);
+    assert_eq!(c.measured_stats(1).unwrap().0.mean, 100.0);
+    // Dieselbe Auswahl gilt auch zum Löschen. Ein Klick nimmt einen Punkt heraus, der nächste wieder auf.
+    c.set_tool(Some(Tool::Erase));
+    b.click(ort(v, 25.0, 50.0), &mut |ui| c.show(ui, &docs, false));
+    assert_eq!((at(&c)[0].len(), at(&c)[1].len()), (10, 11));
+    b.click(ort(v, 70.0, 140.0), &mut |ui| c.show(ui, &docs, false));
+    assert_eq!(at(&c)[0].last(), Some(&70));
+    b.drag(ort(v, 19.5, 30.0), ort(v, 30.5, 120.0), Modifiers::COMMAND, &mut |ui| c.show(ui, &docs, false));
+    assert_eq!(at(&c), [[70]]);
+    assert_eq!(c.wish, None);
+    b.key(Key::Delete, Modifiers::NONE, &mut |ui| c.show(ui, &docs, false));
+    assert_eq!(c.wish, Some(super::chart::Erase::Values));
+    c.clear_marks();
+    assert!(c.marked().is_empty());
+    assert!(c.cancel().is_some() && c.tool().is_none());
+}
+
+/// Tippen grenzt ein, Pfeiltasten wählen, Enter übernimmt.
+#[test]
+fn spalte_suchen() {
+    let (_t, d) = doc("Zeit;Kraft Last links;Weg;Last rechts\n1;2;3;4\n2;3;4;5\n");
+    let mut b = Bench::new();
+    let mut got = None;
+    let mut ui = |ui: &mut Ui| got = got.or(super::column_list(ui, "t", &d.view, None, &|_| true));
+    b.frame(vec![], Modifiers::NONE, &mut ui);
+    b.frame(vec![], Modifiers::NONE, &mut ui);
+    b.frame(vec![Event::Text("last".into())], Modifiers::NONE, &mut ui);
+    b.frame(vec![], Modifiers::NONE, &mut ui);
+    assert!(b.texts.iter().any(|t| t.0 == "Last rechts") && !b.texts.iter().any(|t| t.0 == "Weg"));
+    b.key(Key::ArrowDown, Modifiers::NONE, &mut ui);
+    b.key(Key::Enter, Modifiers::NONE, &mut ui);
+    assert_eq!(got, Some(3));
+    assert!(super::matches("Kraft Last links", "LINKS last") && !super::matches("Weg", "last"));
+}
+
+/// Fenster halten still, lassen sich größer ziehen und geben den Platz an ihre Liste.
+#[test]
+fn fenster_groesser_ziehen() {
+    use super::kit;
+    let mut b = Bench::new();
+    let (size, list) = (std::cell::Cell::new(Rect::NOTHING), std::cell::Cell::new(0.0));
+    let mut ui = |ui: &mut Ui| {
+        let r = kit::window(ui.ctx(), "Probe", 400.0).resizable(true).show(ui.ctx(), |ui| {
+            let h = kit::stretch(ui, "liste", 120.0);
+            list.set(h);
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::hover());
+            ui.label("Unten");
+            kit::stretched(ui, "liste", r.bottom());
+        });
+        size.set(r.unwrap().response.rect);
+    };
+    for _ in 0..6 {
+        b.frame(vec![], Modifiers::NONE, &mut ui);
+    }
+    let first = size.get();
+    assert!((400.0..440.0).contains(&first.width()) && (first.center() - pos2(500.0, 350.0)).length() < 40.0, "{first:?}");
+    for _ in 0..30 {
+        b.frame(vec![], Modifiers::NONE, &mut ui);
+    }
+    assert_eq!(size.get(), first, "Das Fenster wächst von selbst.");
+    let before = list.get();
+    let corner = first.max - vec2(1.0, 1.0);
+    b.drag(corner, corner + vec2(150.0, 100.0), Modifiers::NONE, &mut ui);
+    for _ in 0..30 {
+        b.frame(vec![], Modifiers::NONE, &mut ui);
+    }
+    let big = size.get();
+    assert!((big.width() - first.width() - 150.0).abs() < 12.0 && (big.height() - first.height() - 100.0).abs() < 12.0, "{first:?} {big:?}");
+    assert!((list.get() - before - 100.0).abs() < 12.0, "{before} {}", list.get());
+}
+
+/// Die Tabelle unter dem Diagramm behält die Höhe, auf die sie gezogen wurde.
+#[test]
+fn tabelle_unten_behaelt_hoehe() {
+    let mut b = Bench::new();
+    let h = std::cell::Cell::new(0.0);
+    let mut ui = |ui: &mut Ui| {
+        let p = egui::Panel::bottom("u").resizable(true).default_size(220.0).min_size(100.0).frame(egui::Frame::new());
+        let r = p.show(ui, |ui| ui.expand_to_include_rect(ui.max_rect()));
+        h.set(r.response.rect.height());
+    };
+    for _ in 0..3 {
+        b.frame(vec![], Modifiers::NONE, &mut ui);
+    }
+    let y = 700.0 - h.get();
+    b.drag(pos2(500.0, y), pos2(500.0, y - 200.0), Modifiers::NONE, &mut ui);
+    for _ in 0..5 {
+        b.frame(vec![], Modifiers::NONE, &mut ui);
+    }
+    assert!((h.get() - 420.0).abs() < 8.0, "{}", h.get());
+}
+
+#[test]
+fn heatmap_messen() {
+    let text: String = (0..400).map(|y| (0..50).map(|x| format!("{}", x + y * 2)).collect::<Vec<_>>().join(";") + "\n").collect();
+    let (_t, d) = doc(&text);
+    let mut s = Surface::new(&d);
+    let mut b = Bench::new();
+    let mut run = |s: &mut Surface, ok: &dyn Fn(&Surface) -> bool| {
+        for _ in 0..400 {
+            b.frame(vec![], Modifiers::NONE, &mut |ui| s.heatmap(ui, &d, 64_000_000));
+            if ok(s) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("kein Ergebnis");
+    };
+    run(&mut s, &|s| s.ready());
+    s.measure_for_test([10.2, 100.0], [19.8, 199.5], false);
+    s.measure_for_test([7.5, 33.5], [7.5, 33.5], true);
+    run(&mut s, &|s| s.gauge_found(1).is_some());
+    let (sums, median, min, max) = s.gauge_found(0).unwrap();
+    // Spalten 10 bis 19, Zeilen 100 bis 199
+    assert_eq!((sums.n, min, max), (1000.0, 210.0, 417.0));
+    assert!((sums.mean() - 313.5).abs() < 1e-6 && (median - 313.5).abs() < 1.0);
+    let f = sums.fit(3).unwrap();
+    assert!((f.c[1] - 1.0).abs() < 1e-6 && (f.c[2] - 2.0).abs() < 1e-6 && f.r2 > 0.999999, "{f:?}");
+    assert_eq!(s.gauge_found(1).unwrap().0.mean(), 7.0 + 66.0);
+}

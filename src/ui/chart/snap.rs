@@ -211,6 +211,11 @@ impl Chart {
 
     /// Kurve, die dem Zeiger am nächsten liegt, und ihr nächster gezeichneter Punkt ohne Verschiebung.
     pub(super) fn nearest(&self, group: &[usize], t: &PlotTransform, p: Pos2) -> Option<(u64, [f64; 2])> {
+        self.nearest_at(group, t, p).map(|d| (d.1, d.2))
+    }
+
+    /// Wie `nearest`, dazu der Abstand in Bildpunkten
+    pub(super) fn nearest_at(&self, group: &[usize], t: &PlotTransform, p: Pos2) -> Option<(f32, u64, [f64; 2])> {
         let lines = self.form != Form::Scatter;
         let dist = |s: &Series| -> Option<(f32, u64, [f64; 2])> {
             let (_, geo) = s.geo.as_ref()?;
@@ -234,7 +239,7 @@ impl Chart {
             let d = best.min(dot.0);
             d.is_finite().then_some((d, s.id, dot.1))
         };
-        group.iter().filter_map(|&i| dist(&self.series[i])).min_by(|a, b| a.0.total_cmp(&b.0)).map(|d| (d.1, d.2))
+        group.iter().filter_map(|&i| dist(&self.series[i])).min_by(|a, b| a.0.total_cmp(&b.0))
     }
 }
 

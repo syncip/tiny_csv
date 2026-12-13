@@ -21,6 +21,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod gauge;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Level {
     None,
@@ -253,6 +255,8 @@ pub struct Surface {
     reset_view: bool,
     equal: bool,
     cursor: Option<[f64; 2]>,
+    /// Messen eingeschaltet, mit allen Rahmen und Punkten
+    gauge: Option<gauge::Gauge>,
     cut: Option<(CutKey, Arc<Cut>)>,
     cut_job: Option<(CutKey, Job<Cut>)>,
 
@@ -265,6 +269,8 @@ pub struct Surface {
     pivot: Option<Vec3>,
     /// Zuletzt angeklickte Stelle der Fläche in Spalten und Zeilen
     spot: Option<[f64; 2]>,
+    /// Der letzte Klick traf die Fläche.
+    touched: bool,
     region: Rect,
     quality: usize,
     height: f32,
@@ -390,6 +396,8 @@ impl Surface {
             camera: Camera::default(),
             pivot: None,
             spot: None,
+            gauge: None,
+            touched: false,
             region: empty,
             quality: 700,
             height: 0.12,
@@ -602,6 +610,9 @@ impl Surface {
             feed.halted = true;
             return Some("Aufbau des 3D-Netzes abgebrochen.");
         }
+        if self.gauge.is_some() {
+            return self.cancel_gauge();
+        }
         self.cut_job.take()?;
         self.cursor = None;
         Some("Schnitte abgebrochen.")
@@ -656,6 +667,8 @@ impl Surface {
         } else if let (Some(started), true) = (self.meshing, three_d) {
             let title = "3D-Netz wird aufgebaut".to_owned();
             return Some(kit::Busy { title, detail: "Übergabe an die Grafikkarte".to_owned(), part: None, started });
+        } else if let Some(b) = self.gauge_job() {
+            b
         } else {
             kit::Busy::of(&self.cut_job.as_ref()?.1, "Schnitte werden berechnet")
         };
@@ -683,6 +696,7 @@ impl Surface {
             self.view = full;
             self.reset_view = true;
             self.cursor = None;
+            self.gauge = self.gauge.take().map(|_| Default::default());
         }
         // Nur die rohe Übersicht verrät Ersatzwerte.
         if o.spec.valid == (f32::NEG_INFINITY, f32::INFINITY) && o.spec.clean.is_none() && (fresh || self.dropouts.is_none()) {
@@ -775,8 +789,8 @@ impl Surface {
             kit::column(ui, |ui| {
                 for (a, icon, n, hint) in [
                     (Agg::Mean, icons::MEAN, "Mittelwert", "Fallen mehrere Profile auf eine Bildzeile, wird ihr Mittelwert gezeigt."),
-                    (Agg::Min, icons::LOW, "Kleinster Wert", "Fallen mehrere Profile auf eine Bildzeile, wird ihr kleinster Wert gezeigt."),
-                    (Agg::Max, icons::HIGH, "Größter Wert", "Fallen mehrere Profile auf eine Bildzeile, wird ihr größter Wert gezeigt."),
+                    (Agg::Min, icons::LOW, "Minimum", "Fallen mehrere Profile auf eine Bildzeile, wird ihr kleinster Wert gezeigt."),
+                    (Agg::Max, icons::HIGH, "Maximum", "Fallen mehrere Profile auf eine Bildzeile, wird ihr größter Wert gezeigt."),
                 ] {
                     if kit::small(ui, icon, n, self.agg == a).on_hover_text(hint).clicked() {
                         self.set_agg(a, three_d);
@@ -818,10 +832,15 @@ impl Surface {
                 }
             });
         });
+        self.gauge_button(ui);
     }
 
     /// Wie viele Profile zu sehen sind und was mit den übrigen geschieht.
     pub fn strip(&mut self, ui: &mut Ui, three_d: bool) {
+        if self.measuring() && !self.stopped() {
+            self.gauge_strip(ui, three_d);
+            return;
+        }
         let c = self.cover(three_d);
         kit::row(ui, |ui| {
             if self.halted || (if three_d { &self.solid } else { &self.heat }).halted {
@@ -1053,6 +1072,9 @@ impl Surface {
     pub fn side_panel(&mut self, ui: &mut Ui, doc: &Document, three_d: bool, marked: (Range<u64>, Range<usize>)) {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
+            if self.measuring() {
+                self.gauge_panel(ui);
+            }
             kit::section(ui, "umfang", "Was ist zu sehen?", true, |ui| self.cover_ui(ui, three_d));
             kit::section(ui, "z", "Z-Werte", true, |ui| {
                 let id = ui.make_persistent_id("bereich");
@@ -1353,9 +1375,9 @@ impl Surface {
             self.clean_before = Some(self.clean);
         }
         let (mut open, mut close) = (true, false);
-        let w = kit::window("Ausreißer entfernen").open(&mut open).default_pos(pos2(470.0, 420.0));
-        w.show(ctx, |ui| {
-            ui.set_width(560.0);
+        let mid = pos2(470.0, ctx.content_rect().center().y);
+        let mut plot = None;
+        kit::window_at(ctx, "Ausreißer entfernen", 600.0, mid).resizable(true).open(&mut open).show(ctx, |ui| {
             const L: f32 = 170.0;
             let c = &mut self.clean;
             kit::prop_w(ui, L, "Methode", "", |ui| {
@@ -1428,7 +1450,7 @@ impl Surface {
                 kit::choice(ui, &mut c.replace, &items)
             });
             ui.add_space(4.0);
-            self.probe_ui(ui, doc);
+            plot = self.probe_ui(ui, doc);
             ui.separator();
             let same = self.applied == Some(self.clean);
             // Feste Höhe, damit das Fenster beim Rechnen nicht springt
@@ -1478,6 +1500,9 @@ impl Surface {
                     }
                 }
             });
+            if let Some(b) = plot {
+                kit::stretched(ui, "ausreisser", b);
+            }
         });
         self.clean_open = open && !close;
         if !self.clean_open {
@@ -1488,12 +1513,12 @@ impl Surface {
     }
 
     /// Ein Profil vor und nach der Bereinigung
-    fn probe_ui(&mut self, ui: &mut Ui, doc: &Document) {
+    fn probe_ui(&mut self, ui: &mut Ui, doc: &Document) -> Option<f32> {
         let data = self.data(doc);
         let n = data.n_data_rows();
         if self.spec.cols.len() < 3 || n == 0 {
             kit::note(ui, "Mit einer einzelnen Z-Spalte werden die Werte in der Reihenfolge der Datei geprüft. Eine Vorschau gibt es dann nicht.");
-            return;
+            return None;
         }
         self.probe = self.probe.min(n - 1);
         kit::row(ui, |ui| {
@@ -1549,8 +1574,9 @@ impl Surface {
         let dark = ui.visuals().dark_mode;
         let (before, after) = (ui.visuals().weak_text_color(), super::colors::series(0, dark));
         let red = ui.visuals().error_fg_color;
-        Plot::new(("vorschau", doc.id, self.probe))
-            .height(190.0)
+        let h = kit::stretch(ui, "ausreisser", 190.0);
+        let plot = Plot::new(("vorschau", doc.id, self.probe))
+            .height(h)
             .width(ui.available_width())
             .grid_color(super::chart::grid_color(dark))
             .allow_scroll(false)
@@ -1570,6 +1596,7 @@ impl Surface {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(format!("{cut} Werte in diesem Profil")));
         });
+        Some(plot.response.rect.bottom())
     }
 
     // ---- Heatmap ---------------------------------------------------------------------
@@ -1597,6 +1624,7 @@ impl Surface {
             .x_axis_formatter(move |m, r| super::fmt_mark(m, r, kx, num))
             .y_axis_formatter(move |m, r| super::fmt_mark(m, r, ky, num))
             .y_axis_min_width(56.0)
+            .allow_drag(!self.measuring())
             .show_grid(false);
         if kx.is_time() {
             plot = plot.x_grid_spacer(egui_plot::uniform_grid_spacer(super::time_grid));
@@ -1628,10 +1656,14 @@ impl Surface {
                 p.hline(HLine::new("", ay.value(c[1].floor() + 0.5)).color(ink).width(1.0).allow_hover(false));
             }
         });
-        if out.response.double_clicked() {
+        if out.response.double_clicked() && !self.measuring() {
             self.reset_view = true;
         }
         let t = out.transform;
+        self.update_gauge(ui.ctx(), doc, &o);
+        if self.measuring() {
+            self.gauge_ui(ui, &out.response, &t, [&ax, &ay]);
+        }
         let (b, frame) = (*t.bounds(), *t.frame());
         let (lo, hi) = (b.min(), b.max());
         let view = Rect { x0: ax.unit(lo[0]), x1: ax.unit(hi[0]), y0: ay.unit(lo[1]), y1: ay.unit(hi[1]) };
@@ -1654,7 +1686,7 @@ impl Surface {
         if let Some(v) = pointer {
             let (x, y) = (ax.unit(v.x), ay.unit(v.y));
             if x >= 0.0 && y >= 0.0 && x < full.x1 && y < full.y1 {
-                if out.response.clicked() {
+                if out.response.clicked() && !self.measuring() {
                     self.cursor = Some([x, y]);
                 }
                 let z = shown.as_ref().and_then(|r| lookup(r, x, y));
@@ -1779,6 +1811,12 @@ impl Surface {
             ("ausreisser", 40) => (self.clean_open, self.applied) = (true, Some(self.clean)),
             ("glatt", 40) => self.steps = Arc::new(vec![Smooth::ALL[1].1, Smooth::ALL[5].1]),
             ("3d-alle", 40) => self.load_all(true),
+            ("heatmap-messen" | "3d-messen", 40) => {
+                self.gauge = Some(Default::default());
+                let (x, y) = (self.region.x1, self.region.y1);
+                self.add_area([x * 0.2, y * 0.3], [x * 0.5, y * 0.6], false);
+                self.add_area([x * 0.7, y * 0.5], [x * 0.7, y * 0.5], true);
+            }
             _ => {}
         }
         if let (Some((_, valid)), false) = (self.dropouts, self.use_valid) {
@@ -1864,6 +1902,7 @@ impl Surface {
                 self.spot = Some([at(p.x, size[0], shown.x0, shown.x1), at(p.y, size[1], shown.y0, shown.y1)]);
             }
             self.pivot = hit;
+            self.touched = hit.is_some();
         }
         if resp.dragged_by(PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
             c.turn(self.pivot.unwrap_or(c.target), -d.x * 0.008, d.y * 0.008);
@@ -1876,9 +1915,13 @@ impl Surface {
             let (s, z) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
             c.dist = (c.dist * (-s * 0.002).exp() / z).clamp(0.05, 20.0);
         }
-        if resp.double_clicked() {
+        if resp.double_clicked() && self.gauge.is_none() {
             *c = Camera::default();
         }
+        if let (true, Some(p)) = (resp.clicked() && self.touched, self.spot) {
+            self.add_area(p, p, true);
+        }
+        self.update_gauge(ui.ctx(), doc, &o);
         if !resp.is_pointer_button_down_on() {
             self.pivot = None;
         }
@@ -1922,6 +1965,11 @@ impl Surface {
             let p = rect.center() + vec2(p[0] * rect.width() / 2.0, -p[1] * rect.height() / 2.0);
             painter.circle(p, 5.0, Color32::WHITE, Stroke::new(2.0, kit::of(ui).accent));
         }
+        self.gauge_marks(ui, &painter, |x, y, z| {
+            let part = |v: f64, a: f64, b: f64| ((v - a) / (b - a) * 2.0 - 1.0) as f32;
+            let (x, y) = (part(x, shown.x0, shown.x1), part(y, shown.y0, shown.y1));
+            if x.abs() > 1.0 || y.abs() > 1.0 { None } else { at(x, y, part(z, lim.0 as f64, lim.1 as f64).clamp(-1.0, 1.0)) }
+        });
         let font = FontId::proportional(12.0);
         let ink = ui.visuals().text_color();
         let mid = at(0.0, 0.0, floor).unwrap_or(rect.center());

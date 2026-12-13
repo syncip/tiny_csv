@@ -41,8 +41,8 @@ impl Choice {
     /// `Some(true)`: öffnen, `Some(false)`: schließen
     pub fn show(&mut self, ctx: &Context) -> Option<bool> {
         let (mut keep, mut foot) = (true, None);
-        kit::window("Inhalt auswählen").open(&mut keep).show(ctx, |ui| {
-            ui.set_width(520.0);
+        let name = self.parts.iter().take(500).map(|p| kit::text_width(ctx, &p.0.name)).fold(0.0, f32::max);
+        kit::window(ctx, "Inhalt auswählen", (name + 230.0).clamp(540.0, 960.0)).resizable(true).open(&mut keep).show(ctx, |ui| {
             foot = self.ui(ui);
         });
         if keep { foot } else { Some(false) }
@@ -72,12 +72,14 @@ impl Choice {
             });
         });
         let f = self.filter.to_lowercase();
-        egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+        let n = self.parts.iter().filter(|p| hit(&p.0, &f)).count();
+        let h = kit::stretch(ui, "inhalt", (self.parts.len() as f32 * 26.0).min(320.0));
+        let list = egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).auto_shrink([false, n == 0]).show(ui, |ui| {
             for (p, on) in self.parts.iter_mut().filter(|p| hit(&p.0, &f)) {
                 let r = ui.add_enabled_ui(p.problem.is_none(), |ui| {
                     kit::row(ui, |ui| {
                         let w = ui.available_width();
-                        ui.allocate_ui(vec2(w * 0.6, 20.0), |ui| kit::check_row(ui, on, &p.name));
+                        ui.allocate_ui(vec2(w - 180.0, 20.0), |ui| kit::check_row(ui, on, &p.name));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let text = p.problem.as_ref().map_or(p.info.as_str(), |e| if e == "Leer" { "leer" } else { "nicht lesbar" });
                             ui.add(egui::Label::new(RichText::new(text).weak()).truncate());
@@ -99,7 +101,9 @@ impl Choice {
             let why = if vars && !self.apart { " Gleich lange Variablen kommen in eine Tabelle." } else { "" };
             kit::note(ui, format!("{what} in {into}.{why}"));
         }
-        kit::footer(ui, "Öffnen", n > 0)
+        let foot = kit::footer(ui, "Öffnen", n > 0);
+        kit::stretched(ui, "inhalt", list.inner_rect.bottom());
+        foot
     }
 }
 
@@ -170,8 +174,7 @@ impl Build {
 
     pub fn show(&mut self, ctx: &Context, templates: &mut BTreeMap<String, Layout>) -> Option<bool> {
         let (mut keep, mut foot) = (true, None);
-        kit::window("Aufbau der Binärdatei").open(&mut keep).show(ctx, |ui| {
-            ui.set_width(860.0);
+        kit::window(ctx, "Aufbau der Binärdatei", 900.0).min_width(880.0).resizable(true).open(&mut keep).show(ctx, |ui| {
             foot = self.ui(ui, templates);
         });
         if keep { foot } else { Some(false) }
@@ -205,7 +208,7 @@ impl Build {
         ui.separator();
         self.fields(ui);
         ui.separator();
-        self.raw(ui);
+        let raw = self.raw(ui);
         ui.separator();
         self.preview(ui);
         let check = self.layout.check(len);
@@ -220,7 +223,9 @@ impl Build {
         let ext = extension(&self.path);
         let what = if ext.is_empty() { "Dateien ohne Endung".to_owned() } else { format!(".{ext}-Dateien") };
         ui.checkbox(&mut self.remember, format!("Für {what} merken")).on_hover_text("Passt der Aufbau genau auf, öffnen sich solche Dateien künftig ohne Rückfrage.");
-        kit::footer(ui, "Öffnen", check.is_ok())
+        let foot = kit::footer(ui, "Öffnen", check.is_ok());
+        kit::stretched(ui, "rohdaten", raw);
+        foot
     }
 
     fn templates(&mut self, ui: &mut Ui, templates: &mut BTreeMap<String, Layout>) {
@@ -257,7 +262,9 @@ impl Build {
     }
 
     fn fields(&mut self, ui: &mut Ui) {
-        const W: [f32; 6] = [170.0, 210.0, 62.0, 62.0, 80.0, 80.0];
+        let name = (ui.available_width() - 690.0).max(170.0);
+        #[allow(non_snake_case)]
+        let W: [f32; 6] = [name, 210.0, 62.0, 62.0, 80.0, 80.0];
         let dark = ui.visuals().dark_mode;
         let mut act = None;
         let cell = |ui: &mut Ui, w: f32, add: &mut dyn FnMut(&mut Ui)| {
@@ -318,10 +325,12 @@ impl Build {
     }
 
     /// Rohdaten mit den Feldern in ihrer Farbe
-    fn raw(&mut self, ui: &mut Ui) {
-        const ROWS: u64 = 6;
+    fn raw(&mut self, ui: &mut Ui) -> f32 {
+        const LINE: f32 = 17.0;
         let len = self.bytes().len() as u64;
-        let last = len.div_ceil(HEX as u64).saturating_sub(ROWS);
+        // Kopfzeile der Rohdaten abziehen
+        let rows = (((kit::stretch(ui, "rohdaten", 0.0) - kit::ROW - 4.0) / LINE) as u64).max(6);
+        let last = len.div_ceil(HEX as u64).saturating_sub(rows);
         let dark = ui.visuals().dark_mode;
         kit::row(ui, |ui| {
             ui.label(RichText::new("Rohdaten").font(kit::bold(13.0)));
@@ -336,8 +345,8 @@ impl Build {
         });
         self.at = self.at.min(last);
         let font = FontId::monospace(12.5);
-        let (line, char) = (17.0, 7.6);
-        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), line * ROWS as f32), Sense::click());
+        let (line, char) = (LINE, 7.6);
+        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), line * rows as f32), Sense::click());
         if r.hovered() {
             let d = ui.input(|i| i.smooth_scroll_delta().y);
             if d != 0.0 {
@@ -351,7 +360,7 @@ impl Build {
         let (hex, text) = (rect.min.x + char * 13.0, rect.min.x + char * (13.0 + HEX as f32 * 3.0 + 2.0));
         let (weak, ink) = (ui.visuals().weak_text_color(), ui.visuals().text_color());
         let mut under = None;
-        for row in 0..ROWS {
+        for row in 0..rows {
             let from = (self.at + row) * HEX as u64;
             let y = rect.min.y + line * row as f32;
             if from >= len {
@@ -394,6 +403,7 @@ impl Build {
             }
             r.on_hover_text_at_pointer(t);
         }
+        rect.bottom()
     }
 
     fn preview(&mut self, ui: &mut Ui) {

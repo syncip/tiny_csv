@@ -40,12 +40,63 @@ pub struct Fit {
     pub n: usize,
     /// Die Kurven ähneln sich zu wenig für einen Faktor; er blieb bei 1.
     pub weak: bool,
+    /// X springt zurück; verglichen wurde nur ein Durchlauf.
+    pub cut: bool,
 }
 
 /// Bezugspunkt der Neigung
 pub fn origin(x: &[f64]) -> f64 {
     x.iter().copied().find(|v| v.is_finite()).unwrap_or(0.0)
 }
+
+/// Bei Messungen über einem Weg springt X am Ende oft an den Anfang zurück, oder davor stehen Nullen.
+/// Liefert das Stück mit dem längsten durchgehend steigenden X; `near` ist der Bereich, auf den es ankommt.
+fn pass(x: &[f64], y: &[f64], near: Option<(f64, f64)>) -> Option<(Vec<f64>, Vec<f64>)> {
+    const LEAST: usize = 10;
+    let span = x.iter().copied().fold(f64::NEG_INFINITY, f64::max) - x.iter().copied().fold(f64::INFINITY, f64::min);
+    let mut steps: Vec<f64> = x.windows(2).map(|w| (w[1] - w[0]).abs()).filter(|d| *d > 0.0).collect();
+    if steps.len() < LEAST - 1 {
+        return None;
+    }
+    let mid = steps.len() / 2;
+    // Zittern im Stillstand trennt nicht, ein Sprung nach vorn schon.
+    let (slack, jump) = (span * 0.01, (*steps.select_nth_unstable_by(mid, f64::total_cmp).1 * 20.0).max(span * 0.1));
+    let best = |sign: f64, near: (f64, f64)| -> Option<(f64, Vec<usize>)> {
+        let mut runs: Vec<Vec<usize>> = vec![vec![]];
+        let mut top = f64::NAN;
+        for (i, v) in x.iter().map(|v| v * sign).enumerate() {
+            if v < top - slack || v > top + jump {
+                runs.push(vec![]);
+                top = f64::NAN;
+            }
+            if top.is_nan() || v >= top {
+                runs.last_mut().unwrap().push(i);
+                top = v;
+            }
+        }
+        let length = |r: &[usize]| {
+            let (a, b) = (x[r[0]], x[r[r.len() - 1]]);
+            (a.max(b).min(near.1) - a.min(b).max(near.0)).max(0.0)
+        };
+        let runs: Vec<(f64, Vec<usize>)> = runs.into_iter().filter(|r| r.len() >= LEAST).map(|r| (length(&r), r)).filter(|r| r.0 > 0.0).collect();
+        let most = runs.iter().map(|r| r.0).fold(0.0, f64::max);
+        // Unter fast gleich langen zählt der mit den meisten Werten.
+        runs.into_iter().filter(|r| r.0 >= most * 0.9).max_by_key(|r| r.1.len())
+    };
+    let all = (f64::NEG_INFINITY, f64::INFINITY);
+    [near.unwrap_or(all), all].into_iter().find_map(|near| {
+        let (up, down) = (best(1.0, near), best(-1.0, near));
+        let back = down.as_ref().is_some_and(|d| up.as_ref().is_none_or(|u| u.0 < d.0 * 0.5));
+        let mut run = if back { down } else { up }?.1;
+        if back {
+            run.reverse();
+        }
+        Some(run.into_iter().map(|i| (x[i], y[i])).unzip())
+    })
+}
+
+const NO_PASS: &str = "In einer der Kurven gibt es kein Stück mit mindestens zehn Werten, in dem X durchgehend steigt. \
+    Ohne so ein Stück lassen sich Verläufe nicht vergleichen. Nimm als X-Achse eine Spalte, die steigt, etwa die Zeit oder die Zeilennummer.";
 
 struct Pair {
     ax: Vec<f64>,
@@ -216,12 +267,18 @@ pub fn fit(a: (&[f64], &[f64]), b: (&[f64], &[f64]), start: [f64; 2], window: Op
     let clean = |(x, y): (&[f64], &[f64])| -> (Vec<f64>, Vec<f64>) {
         x.iter().zip(y).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (*x, *y)).unzip()
     };
-    let ((ax, ay), (bx, by)) = (clean(a), clean(b));
+    let ((mut ax, mut ay), (mut bx, mut by)) = (clean(a), clean(b));
     if ax.len() < 3 || bx.len() < 3 {
         return Err("Beide Kurven brauchen mindestens drei Werte.".into());
     }
-    if !rising(&ax) || (o.x && !rising(&bx)) {
-        return Err("Best-Fit braucht steigende X-Werte.".into());
+    let mut cut = false;
+    if !rising(&ax) {
+        (ax, ay) = pass(&ax, &ay, window).ok_or(NO_PASS)?;
+        cut = true;
+    }
+    if o.x && !rising(&bx) {
+        (bx, by) = pass(&bx, &by, window.map(|w| (w.0 - start[0], w.1 - start[0]))).ok_or(NO_PASS)?;
+        cut = true;
     }
     let window = window.unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
     let inside = ax.partition_point(|x| *x < window.0)..ax.partition_point(|x| *x <= window.1);
@@ -279,6 +336,7 @@ pub fn fit(a: (&[f64], &[f64]), b: (&[f64], &[f64]), start: [f64; 2], window: Op
         r: correlation(&c.a, &model),
         n: c.x.len(),
         weak: false,
+        cut,
     })
 }
 
@@ -325,10 +383,28 @@ pub fn together(
     p: &Progress,
 ) -> Vec<Result<Fit, String>> {
     const ROUNDS: usize = 4;
+    let full = |c: &(&[f64], &[f64])| rising(&c.0.iter().zip(c.1).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|p| *p.0).collect::<Vec<_>>());
+    if !curves.iter().all(full) {
+        // Nur die steigenden Stücke vergleichen und das Ergebnis auf die ganzen Kurven übertragen.
+        let piece = |(c, s): (&(&[f64], &[f64]), &[f64; 2])| {
+            let (x, y): (Vec<f64>, Vec<f64>) = c.0.iter().zip(c.1).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (*x, *y)).unzip();
+            if rising(&x) { Some((x, y)) } else { pass(&x, &y, window.map(|w| (w.0 - s[0], w.1 - s[0]))) }
+        };
+        let pieces: Vec<_> = curves.iter().zip(start).map(piece).collect();
+        let part: Vec<(&[f64], &[f64])> = pieces.iter().flatten().map(|c| (&c.0[..], &c.1[..])).collect();
+        let at: Vec<[f64; 2]> = pieces.iter().zip(start).filter(|p| p.0.is_some()).map(|p| *p.1).collect();
+        let mut found = together(&part, &at, window, o, p).into_iter();
+        let back = |(c, piece): (&(&[f64], &[f64]), &Option<(Vec<f64>, Vec<f64>)>)| {
+            let Some(q) = piece else { return Some(Err(NO_PASS.to_owned())) };
+            // Die Neigung dreht um das erste X; das ist beim Stück ein anderes.
+            Some(found.next()?.map(|f| Fit { dy: f.dy + f.tilt * (origin(c.0) - origin(&q.0)), cut: q.0.len() < c.0.len(), ..f }))
+        };
+        return curves.iter().zip(&pieces).map_while(back).collect();
+    }
     type Item<'a> = ((&'a [f64], &'a [f64]), [f64; 2], Result<Fit, String>);
     let win = window.unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
     let still = Options { x: false, y: false, scale: false, tilt: false, robust: false, wide: false };
-    let here = |s: [f64; 2]| Fit { dx: s[0], dy: s[1], factor: 1.0, tilt: 0.0, before: None, after: 0.0, r: 0.0, n: 0, weak: false };
+    let here = |s: [f64; 2]| Fit { dx: s[0], dy: s[1], factor: 1.0, tilt: 0.0, before: None, after: 0.0, r: 0.0, n: 0, weak: false, cut: false };
     let bent = |c: (&[f64], &[f64]), f: &Fit| -> Vec<f64> {
         let x0 = origin(c.0);
         c.0.iter().zip(c.1).map(|(x, y)| f.factor * y + if f.tilt == 0.0 { 0.0 } else { f.tilt * (x - x0) }).collect()
@@ -497,6 +573,44 @@ mod tests {
         assert!(together(&curves[..1], &[[0.0; 2]], None, &Options::default(), &Progress::default())[0].is_err());
     }
 
+    /// Weg als X-Achse: vorn ein Block mit Nullen, dann der Hub, am Ende zurück auf null
+    #[test]
+    fn x_springt_zurueck() {
+        let curve = |shift: f64, up: f64, back: bool| -> (Vec<f64>, Vec<f64>) {
+            let mut c = (vec![0.0; 12], vec![0.0; 12]);
+            let mut put = |x: f64, y: f64| (c.0.push(x), c.1.push(y));
+            (0..400).for_each(|i| _ = put(73.0 + i as f64 * 0.05 - if i % 9 == 4 { 0.07 } else { 0.0 }, shape(i as f64 * 0.05 + shift) + up));
+            // Der Rückweg verläuft anders und darf nicht mitzählen.
+            (0..if back { 400 } else { 0 }).for_each(|i| _ = put(92.9 - i as f64 * 0.05, -30.0));
+            (0..5).for_each(|_| _ = put(0.0, 0.0));
+            c
+        };
+        let (a, b, c) = (curve(0.0, 0.0, false), curve(1.5, -4.0, false), curve(-0.8, 2.0, true));
+        fn of(c: &(Vec<f64>, Vec<f64>)) -> (&[f64], &[f64]) {
+            (&c.0, &c.1)
+        }
+        for window in [None, Some((75.0, 90.0))] {
+            for (other, dx, dy) in [(&b, 1.5, 4.0), (&c, -0.8, -2.0)] {
+                let f = fit(of(&a), of(other), [0.0; 2], window, &Options::default()).unwrap();
+                near(f.dx, dx, 0.03);
+                near(f.dy, dy, 0.1);
+                assert!(f.cut && f.r > 0.99, "{f:?}");
+            }
+        }
+        for tilt in [false, true] {
+            let o = Options { tilt, ..Default::default() };
+            let r: Vec<Fit> = together(&[of(&a), of(&b), of(&c)], &[[0.0; 2]; 3], None, &o, &Progress::default()).into_iter().map(Result::unwrap).collect();
+            near(r[1].dx - r[0].dx, 1.5, 0.05);
+            near(r[2].dx - r[0].dx, -0.8, 0.05);
+            let at = |f: &Fit| f.dy + f.tilt * 80.0;
+            near(at(&r[1]) - at(&r[0]), 4.0, 0.2);
+            assert!(r.iter().all(|f| f.cut));
+        }
+        // Rückwärts aufgenommen
+        let (x, y): (Vec<f64>, Vec<f64>) = b.0.iter().zip(&b.1).rev().map(|(x, y)| (*x, *y)).unzip();
+        near(fit(of(&a), (&x, &y), [0.0; 2], None, &Options::default()).unwrap().dx, 1.5, 0.05);
+    }
+
     #[test]
     fn ausschnitt_und_fehler() {
         let x: Vec<f64> = (0..1000).map(|i| i as f64).collect();
@@ -507,7 +621,9 @@ mod tests {
         near(fit((&x, &a), (&x, &b), [0.0; 2], Some((0.0, 400.0)), &y).unwrap().dy, 1.0, 1e-6);
         near(fit((&x, &a), (&x, &b), [0.0; 2], Some((600.0, 900.0)), &y).unwrap().dy, 5.0, 1e-6);
         assert!(fit((&x, &a), (&x, &b), [5000.0, 0.0], None, &y).is_err());
-        assert!(fit((&b, &a), (&x, &b), [0.0; 2], None, &y).is_err());
+        let mut s = 5;
+        let wild: Vec<f64> = x.iter().map(|_| noise(&mut s)).collect();
+        assert!(fit((&wild, &a), (&x, &b), [0.0; 2], None, &y).unwrap_err().contains("steigt"));
         assert!(fit((&x[..2], &a[..2]), (&x, &b), [0.0; 2], None, &y).is_err());
         let gap = vec![f64::NAN; 1000];
         assert!(fit((&x, &gap), (&x, &b), [0.0; 2], None, &y).is_err());
