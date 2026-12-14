@@ -1,6 +1,6 @@
 [package]
 name = "tiny_csv"
-version = "0.6.0"
+version = "0.7.0"
 description = "CSV-Werkzeug für Messdaten: riesige Dateien, Diagramme, Heatmap und 3D"
 license = "MIT"
 repository = "https://github.com/syncip/tiny_csv"
