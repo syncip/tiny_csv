@@ -249,6 +249,8 @@ pub struct VirtCol {
     pub first: u64,
     pub vals: Vec<f64>,
     pub new_vals: HashMap<u32, f64>,
+    /// Woher die Werte stammen, fürs Protokoll
+    pub note: String,
 }
 
 impl VirtCol {
@@ -702,15 +704,34 @@ impl View {
             (None, ColSrc::Virt(v)) => self.virt[v as usize].name.clone(),
             _ => String::new(),
         };
+        if let Some(name) = self.channel(col, &text) {
+            return format!("Zeit {name}");
+        }
         if text.is_empty() { format!("Spalte {}", col + 1) } else { text }
+    }
+
+    /// Zeitspalte aus TwinCAT Scope: Über ihr steht nur „Name“, der Kanal steht über der Spalte rechts daneben.
+    fn channel(&self, col: usize, title: &str) -> Option<String> {
+        let (h, ColSrc::Orig(c)) = (self.fmt.header_row?, self.col_src(col)) else { return None };
+        if title != "Name" || c % 2 == 1 {
+            return None;
+        }
+        let at = |row: u64, c: u32| self.row_src(row).map(|r| self.cell_src(row, r, ColSrc::Orig(c)).trim().to_owned());
+        let scope = (h + 1..self.fmt.data_start).any(|r| at(r, c).as_deref() == Some("SampleTime[ms]"));
+        at(h, c + 1).filter(|n| scope && !n.is_empty())
     }
 
     pub fn col_unit(&self, col: usize) -> String {
         if let Some(u) = self.units.get(&self.col_src(col)) {
             return u.clone();
         }
+        let head = self.fmt.header_row.map(|h| self.cell(h, col));
+        if head.is_some_and(|t| t.trim() == "Name" && self.channel(col, "Name").is_some()) {
+            return "ms".into();
+        }
         self.fmt.unit_row.map_or_else(String::new, |u| {
-            self.cell(u, col).trim().trim_matches(|c| "[]()".contains(c)).to_owned()
+            let u = self.cell(u, col).trim().trim_matches(|c| "[]()".contains(c)).to_owned();
+            if u == "None" { String::new() } else { u }
         })
     }
 

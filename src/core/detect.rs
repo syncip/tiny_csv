@@ -194,6 +194,15 @@ fn find_rows(top: &[&[u8]], body: &[&[u8]], delim: u8, decimal: u8, cols: usize)
         (Some(h), u) => (Some(h), u.filter(|u| *u > h)),
         (None, u) => (u, None),
     };
+    // TwinCAT Scope schreibt je Kanal ein Spaltenpaar, und jede Kopfzeile nennt links, was rechts steht.
+    let pairs = |i: usize, word: &str| {
+        let f = fields(top[i], delim);
+        cols >= 2 && f.len() >= cols - 1 && f.iter().step_by(2).all(|f| trim_field(f) == word.as_bytes())
+    };
+    let find = |word: &str| (0..first).find(|&i| pairs(i, word));
+    if let (Some(h), Some(_)) = (find("Name"), find("SampleTime[ms]")) {
+        return Some((Some(h), find("Unit").filter(|u| *u > h), first));
+    }
     Some((header, unit, first))
 }
 
@@ -299,6 +308,16 @@ pub fn detect_as(head: &[u8], middle: &[u8], complete: bool, known: Option<(u8, 
             unit_row: unit_row.map(|r| r as u64),
             data_start: data_start as u64,
         },
+    }
+}
+
+/// Trennt eine Einheit ab, die in Klammern am Ende des Namens steht: „Weg (mm)“.
+pub fn split_unit(name: &str) -> (String, String) {
+    let cut = name.trim_end().strip_suffix([')', ']']).and_then(|n| n.rsplit_once(['(', '[']));
+    match cut {
+        // Nur bekannte Einheiten: „Kraft (gefiltert)“ bleibt ganz.
+        Some((n, u)) if !u.trim().is_empty() && !n.trim().is_empty() && looks_like_unit(u.trim().as_bytes()) => (n.trim().into(), u.trim().into()),
+        _ => (name.to_owned(), String::new()),
     }
 }
 
@@ -420,6 +439,20 @@ mod tests {
         assert_eq!((f.header_row, f.data_start), (Some(0), 1), "eine fehlerhafte Zeile verschiebt den Beginn nicht");
     }
 
+    /// Je Kanal eine Zeit- und eine Wertspalte, der Kanalname steht in der Zeile „Name“.
+    #[test]
+    fn twincat_scope() {
+        let mut s = String::from("Name\tversuch\t\r\nFile\t./a.csv\t\r\n\r\n");
+        for (a, b) in [("Name", "dms"), ("SymbolComment", ""), ("SampleTime[ms]", "1"), ("Port", "851"), ("Unit", "(None)"), ("Unit Offset", "0")] {
+            let n = |k: u32| if a == "Name" { format!("{b}{k}") } else { b.to_owned() };
+            s += &format!("{a}\t{}\t{a}\t{}\r\n", n(1), n(2));
+        }
+        s += "\r\n";
+        (0..50).for_each(|i| s += &format!("{i}\t{}\t{i}\t-{}\r\n", i * 3, i + 7));
+        let f = d(&(s + "EOF\r\n")).format;
+        assert_eq!((f.header_row, f.unit_row, f.data_start), (Some(3), Some(7), 10));
+    }
+
     #[test]
     fn englisch_und_tab() {
         let r = d("time,a,b\n2026-01-01 10:00:00,1.5,2\n2026-01-01 10:00:01,1.6,3\n2026-01-01 10:00:02,1.7,4\n");
@@ -428,6 +461,15 @@ mod tests {
         let r = d("1,5\t2,5\t3\n1,6\t2,6\t4\n1,7\t2,7\t5\n");
         assert_eq!((r.format.delim, r.format.decimal), (b'\t', b','));
         assert_eq!((r.format.header_row, r.format.data_start), (None, 0));
+    }
+
+    #[test]
+    fn einheit_im_namen() {
+        assert_eq!(split_unit("Entfernung (mm)"), ("Entfernung".into(), "mm".into()));
+        assert_eq!(split_unit("Last [N] "), ("Last".into(), "N".into()));
+        for n in ["Kraft (gefiltert)", "(mm)", "Weg", "Weg ()"] {
+            assert_eq!(split_unit(n), (n.to_owned(), String::new()));
+        }
     }
 
     #[test]

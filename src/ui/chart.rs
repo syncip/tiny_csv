@@ -126,8 +126,8 @@ fn extremes(y: &[f64], off: usize) -> Option<(usize, usize)> {
 }
 
 type GeoKey = (usize, [u64; 4], [u64; 4], u32, u32, Form);
-/// Kurve nach der Vorverarbeitung, dieselbe mit Faktor und Neigung, und ein Fehler
-type Processed = (Arc<Curve>, Arc<Curve>, Option<String>);
+/// Kurve nach der Vorverarbeitung, dieselbe mit Faktor und Neigung, X ihres Nullabgleichs und ein Fehler
+type Processed = (Arc<Curve>, Arc<Curve>, Option<f64>, Option<String>);
 
 pub struct Series {
     id: u64,
@@ -169,6 +169,14 @@ pub struct Series {
     hold: Option<usize>,
     /// Nur Faktor oder Neigung haben sich geändert.
     bent: bool,
+    /// Wo in X die Werte des letzten Nullabgleichs liegen
+    zero_at: Option<f64>,
+    /// Nullabgleich, nach dem sich die Höhe im Diagramm schon richtet
+    zeroed: Option<ZeroRef>,
+    /// Was der angewendete Best-Fit an der Lage geändert hat
+    fitted: Option<bestfit::Fitted>,
+    /// Die Werte sind neu, die Ansicht muss vielleicht nachrücken.
+    fresh: bool,
     geo: Option<(GeoKey, Arc<Vec<Vec<[f64; 2]>>>)>,
 }
 
@@ -223,6 +231,14 @@ pub struct Chart {
     axes: axes::Axes,
     /// Höhe anpassen, sobald alle Kurven fertig sind
     refit_y: bool,
+    /// Kurven haben sich bewegt: einpassen, aber nicht, wenn jemand einen Ausschnitt gewählt hat.
+    adapt: bool,
+    /// Eben hinzugefügte Kurven, die zu sehen sein sollen
+    added: Vec<u64>,
+    /// Ein selbst gewählter Ausschnitt ist zu sehen.
+    zoomed: bool,
+    /// Zuletzt sichtbarer Bereich je Diagramm
+    seen: HashMap<String, [f64; 4]>,
     pub(super) fit_opts: crate::fit::Options,
     /// Nach einem Abbruch startet nichts von selbst neu.
     paused: bool,
@@ -273,6 +289,10 @@ impl Default for Chart {
             files: HashMap::new(),
             axes: Default::default(),
             refit_y: false,
+            adapt: false,
+            added: vec![],
+            zoomed: false,
+            seen: HashMap::new(),
             fit_opts: Default::default(),
             paused: false,
             free: [0.0; 2],
@@ -298,12 +318,32 @@ impl Default for Chart {
 }
 
 /// Was die Anwendung nach dem Zeichnen erledigen soll.
-pub enum Request {
-    /// Verarbeitete Kurve als neue Spalte in ihre Datei übernehmen
-    AddColumn { doc: u64, name: String, unit: String, vals: Vec<f64> },
+/// Sichtbare Kurve mit verarbeiteten Werten, für Auswertungen
+pub struct Sample {
+    pub id: u64,
+    pub doc: u64,
+    pub col: ColSrc,
+    pub name: String,
+    pub file: String,
+    /// Beschriftung mit Einheit
+    pub x_name: String,
+    pub y_name: String,
+    pub x_kind: Kind,
+    pub x: Col,
+    pub y: Col,
+    pub sorted: bool,
+    pub dx: f64,
+    pub dy: f64,
+    /// Die Werte stehen genau so in der Datei.
+    pub plain: bool,
 }
 
-fn fmt_num(v: f64) -> String {
+pub enum Request {
+    /// Verarbeitete Kurve als neue Spalte in ihre Datei übernehmen
+    AddColumn { doc: u64, name: String, unit: String, vals: Vec<f64>, note: String },
+}
+
+pub(super) fn fmt_num(v: f64) -> String {
     if v == 0.0 {
         return "0".into();
     }
@@ -494,13 +534,18 @@ impl Chart {
             stale: false,
             hold: None,
             bent: false,
+            zero_at: None,
+            zeroed: None,
+            fitted: None,
+            fresh: false,
             geo: None,
         };
         s.update_x(doc);
         self.paused = false;
         self.next_id += 1;
+        self.added.push(s.id);
         self.series.push(s);
-        self.fit = true;
+        (self.adapt, self.refit_y) = (true, true);
     }
 
     /// Vorverarbeitung auf die gleiche Spalte der anderen angehakten Dateien übertragen.
@@ -567,6 +612,7 @@ impl Chart {
                                 if shown {
                                     self.hidden.insert(d.id)
                                 } else {
+                                    self.adapt = true;
                                     self.hidden.remove(&d.id)
                                 };
                             }
@@ -653,6 +699,58 @@ impl Chart {
         missing
     }
 
+    /// Sichtbare Kurven, deren Werte fertig gerechnet sind
+    pub fn samples(&self, docs: &[&Document]) -> Vec<Sample> {
+        let file = |id: u64| docs.iter().find(|d| d.id == id).map_or(String::new(), |d| d.name.clone());
+        let ready = self.series.iter().filter(|s| self.visible(s) && !s.unsettled(Form::Line));
+        ready
+            .filter_map(|s| {
+                let c = s.curve.as_ref()?;
+                Some(Sample {
+                    id: s.id,
+                    doc: s.doc,
+                    col: s.col,
+                    name: s.name.clone(),
+                    file: file(s.doc),
+                    x_name: if s.x == Axis::Row { "Zeilennummer".into() } else { s.x_name.clone() },
+                    y_name: if s.unit.is_empty() { s.name.clone() } else { format!("{} [{}]", s.name, s.unit) },
+                    x_kind: s.x_kind,
+                    x: c.x.clone(),
+                    y: c.y.clone(),
+                    sorted: c.sorted,
+                    dx: s.dx,
+                    dy: s.dy,
+                    plain: s.work().is_empty(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn chosen(&self) -> Option<u64> {
+        self.selected
+    }
+
+    /// Beschreibt jede Kurve mit allem, was an ihr verändert ist.
+    pub fn describe(&self, docs: &[&Document]) -> Vec<String> {
+        let file = |id: u64| docs.iter().find(|d| d.id == id).map_or("", |d| d.name.as_str());
+        let x = |s: &Series| if s.x == Axis::Row { "Zeilennummer".to_owned() } else { s.x_name.clone() };
+        self.series.iter().map(|s| format!("„{}“ aus {} über {}{}", s.name, file(s.doc), x(s), s.work())).collect()
+    }
+
+    /// Zeichnet `y` einer Datei über der neuen Achse `x`, die aus der Datei `source` stammt. Andere Dateien
+    /// behalten ihre Achse. Kurven der Quelle entfallen: Sie hätten ein anderes X, und ihre Werte stehen jetzt in `id`.
+    pub fn show_linked(&mut self, docs: &[&Document], id: u64, source: u64, x: Axis, y: usize) {
+        self.refresh(docs);
+        let Some(d) = docs.iter().find(|d| d.id == id) else { return };
+        self.series.retain(|s| s.doc != source);
+        self.put_x(d, x);
+        if let Some(key) = self.names.get(&id).and_then(|k| k.names.keys.get(y)).cloned() {
+            self.add(docs, d, y, &key);
+        }
+        let src = d.view.col_src(y);
+        self.selected = self.series.iter().find(|s| s.doc == id && s.col == src).map(|s| s.id);
+    }
+
     fn put_x(&mut self, doc: &Document, x: Axis) {
         self.paused = false;
         // Für eine andere Größe passt die Lage der eigenen X-Achse nicht mehr.
@@ -721,8 +819,11 @@ impl Chart {
 
     /// Voreinstellungen für automatische Bildschirmfotos.
     pub fn demo(&mut self, mode: &str) {
-        if mode == "bestfit" {
-            self.fit_opts.scale = true;
+        if mode.starts_with("bestfit") {
+            self.fit_opts.scale = mode == "bestfit";
+            if mode != "bestfit" {
+                self.series.iter_mut().for_each(|s| s.steps = vec![Step::Zero(ZeroRef::FirstN(100))]);
+            }
             self.open_fit();
         }
         self.stack = (mode == "getrennt").then_some(Stack::Unit);
@@ -864,6 +965,7 @@ impl Chart {
         self.series.retain(|s| docs.iter().find(|d| d.id == s.doc).is_some_and(|d| (0..d.view.n_cols()).any(|c| d.view.col_src(c) == s.col)));
         self.series.iter_mut().for_each(Series::collect);
         self.sync_picking();
+        self.sync_zero();
         self.sync_marks();
         if self.paused {
             return;
@@ -906,8 +1008,8 @@ impl Chart {
 
     // ---- Bedienfelder ----------------------------------------------------------------
 
-    /// Gruppen im Menüband für Diagramme
-    pub fn ribbon(&mut self, ui: &mut Ui, table: &mut bool, docs: &[&Document]) {
+    /// Gruppen im Menüband für Diagramme; `true` verlangt das Fenster zum Auswerten der Kurven.
+    pub fn ribbon(&mut self, ui: &mut Ui, table: &mut bool, docs: &[&Document]) -> bool {
         kit::group(ui, "Diagrammtyp", |ui| {
             let form = self.form;
             let mut pick = |ui: &mut Ui, list: &[(Form, icons::Icon, &str)]| {
@@ -1002,7 +1104,7 @@ impl Chart {
                     }
                 }
                 let hint = "Werte auswählen, die im Mittel Null sein sollen: Rahmen ziehen oder Punkte anklicken. Gilt für die gewählte Kurve.";
-                let can = at.is_some() && self.can_pick();
+                let can = at.is_some() && self.can_pick() && self.best.is_none();
                 let b = ui.add_enabled_ui(can, |ui| kit::small(ui, icons::ZERO, "Nullabgleich", self.picking())).inner;
                 if b.on_hover_text(hint).clicked() {
                     match at {
@@ -1022,19 +1124,21 @@ impl Chart {
                     if kit::small(ui, icons::MOVE, "Verschieben", self.moving).on_hover_text(hint).clicked() {
                         self.moving = !self.moving;
                         self.marks = None;
+                        self.stop_picking();
                     }
-                    let hint = "Nimmt die letzte Verschiebung zurück, auch eine aus dem Best-Fit";
-                    let b = ui.add_enabled_ui(self.can_take_back(), |ui| kit::small(ui, icons::UNDO, "Rückgängig", false)).inner;
+                    let hint = "Macht alle Verschiebungen auf einmal rückgängig, auch die aus dem Best-Fit: Jede Kurve und Achse liegt \
+                                wieder an ihrem Platz. Der Nullabgleich bleibt. Strg+Z holt die Verschiebungen zurück.";
+                    let b = ui.add_enabled_ui(self.displaced(), |ui| kit::small(ui, icons::UNDO, "Rückgängig", false)).inner;
                     if b.on_hover_text(hint).on_disabled_hover_text("Es ist nichts verschoben.").clicked() {
-                        self.undo_move();
+                        self.reset_moves();
                     }
                     let special = self.lock != Lock::Free;
-                    let b = kit::small(ui, icons::SNAP, "Optionen ⏷", special).on_hover_text("Richtung, Einrasten und alles zurücksetzen");
+                    let b = kit::small(ui, icons::SNAP, "Optionen ⏷", special).on_hover_text("Richtung, Einrasten und einzelne Schritte");
                     kit::panel(&b, "einrasten", |ui| self.move_menu(ui, docs));
                 });
             });
         });
-        kit::group(ui, "Auswählen", |ui| self.tools_ribbon(ui));
+        kit::group(ui, "Auswerten", |ui| self.tools_ribbon(ui))
     }
 
     /// Alles, was zum Verschieben gehört
@@ -1045,14 +1149,12 @@ impl Chart {
         kit::choice(ui, &mut self.lock, &ways);
         ui.add_space(4.0);
         let items = [
-            ("Rückgängig", "Nimmt die letzte Verschiebung zurück", self.can_take_back()),
-            ("Wiederholen", "Stellt eine zurückgenommene Verschiebung wieder her", self.can_redo_move()),
-            ("Alle zurück", "Legt alle Kurven und Achsen wieder an ihren Platz. Lässt sich rückgängig machen.", self.best.is_none()),
+            ("Schritt zurück", "Nimmt nur die letzte Verschiebung zurück", self.can_take_back()),
+            ("Schritt vor", "Stellt eine zurückgenommene Verschiebung wieder her", self.can_redo_move()),
         ];
         match kit::buttons(ui, &items) {
             Some(0) => self.undo_move(),
-            Some(1) => self.redo_move(docs),
-            Some(_) => self.reset_moves(),
+            Some(_) => self.redo_move(docs),
             None => {}
         }
         ui.add_space(2.0);
@@ -1152,10 +1254,18 @@ impl Chart {
                         let eye = if s.visible { icons::EYE } else { icons::EYE_OFF };
                         if kit::icon(ui, eye, false).on_hover_text("Kurve ein- oder ausblenden").clicked() {
                             s.visible = !s.visible;
+                            self.adapt |= s.visible;
                         }
                         let busy = s.job.is_some() || (s.curve.is_none() && !self.paused);
-                        if kit::entry(ui, label, self.selected == Some(s.id), if busy { 50.0 } else { 28.0 }).clicked() {
+                        let room = 28.0 + if busy { 22.0 } else { 0.0 } + if s.fitted.is_some() { 28.0 } else { 0.0 };
+                        if kit::entry(ui, label, self.selected == Some(s.id), room).clicked() {
                             self.selected = Some(s.id);
+                        }
+                        if let Some(f) = &s.fitted {
+                            let hint = format!("Best-Fit auf {}. Ein Klick zeigt ihn unter „Vorverarbeitung“, dort lässt er sich löschen.", f.to);
+                            if kit::icon(ui, icons::BEST_FIT, false).on_hover_text(hint).clicked() {
+                                self.selected = Some(s.id);
+                            }
                         }
                         if busy {
                             ui.add(egui::Spinner::new().size(14.0));
@@ -1204,7 +1314,10 @@ impl Chart {
                 self.spectrum_ui(ui, i);
             }
             let active = self.picking.as_ref().map(|p| p.step);
-            let mut pick = Picker { active, time: self.series[i].x_kind.is_time(), can: self.can_pick() };
+            let mut pick = Picker { active, time: self.series[i].x_kind.is_time(), can: self.can_pick() && self.best.is_none() };
+            let fits = self.series.iter().filter(|s| s.fitted.is_some()).count();
+            let calm = self.best.is_none();
+            let mut unfit = None;
             kit::section(ui, "vorverarbeitung", "Vorverarbeitung", true, |ui| {
                 let s = &mut self.series[i];
                 if twins[i] {
@@ -1217,13 +1330,20 @@ impl Chart {
                         },
                     );
                 }
-                if steps_ui(ui, &mut s.steps, s.auto_rate, Some(&mut pick)) {
+                let (fitted, y_unit) = (s.fitted.clone(), s.unit.clone());
+                let x_unit = if s.x_kind.is_time() { "s" } else { "" };
+                let tail = |ui: &mut Ui| {
+                    if let Some(f) = &fitted {
+                        unfit = ui.add_enabled_ui(calm, |ui| f.card(ui, fits, x_unit, &y_unit)).inner;
+                    }
+                };
+                if steps_ui(ui, &mut s.steps, s.auto_rate, Some(&mut pick), tail) {
                     s.stale = true;
                 }
                 if s.steps.iter().any(Step::needs_rate) && self.form != Form::Spectrum {
                     kit::prop(ui, "Abtastrate", "Werte je X-Einheit, bei Zeitachsen in Hz", |ui| {
                         let mut auto = s.rate.is_none();
-                        if ui.checkbox(&mut auto, "aus X").changed() {
+                        if kit::check(ui, &mut auto, "aus X", "Berechnet die Abtastrate aus den Abständen der X-Werte. Ausschalten, um sie selbst einzutragen.").changed() {
                             s.rate = if auto { None } else { Some(s.auto_rate.unwrap_or(1000.0)) };
                             s.stale = true;
                         }
@@ -1258,17 +1378,28 @@ impl Chart {
                             name: format!("{} (bearbeitet)", s.name),
                             unit: s.unit.clone(),
                             vals: c.y.iter().map(|v| v + s.dy).collect(),
+                            note: format!("aus „{}“{}", s.name, s.work()),
                         });
                     }
                 }
             });
+            match unfit {
+                Some(bestfit::Drop::One) => self.drop_fit(Some(self.series[i].id)),
+                Some(bestfit::Drop::All) => self.drop_fit(None),
+                None => {}
+            }
             if pick.active != active {
                 self.picking = pick.active.map(|k| Picking::new(self.series[i].id, k));
                 self.marks = None;
                 self.paused = false;
             }
             kit::section(ui, "lage", "Verschiebung", false, |ui| {
+                if self.best.is_some() {
+                    kit::note(ui, "Solange das Best-Fit-Fenster offen ist, bestimmt es die Lage.");
+                    return;
+                }
                 let s = &mut self.series[i];
+                let was = s.place();
                 let (wx, wy) = s.curve.as_ref().and_then(|c| c.bounds).map_or((1.0, 1.0), |b| (b[1] - b[0], b[3] - b[2]));
                 let first = |v: &Col| -v.iter().copied().find(|v| v.is_finite()).unwrap_or(0.0);
                 let start = s.curve.as_ref().map(|c| [first(&c.x), first(&c.y)]);
@@ -1302,6 +1433,11 @@ impl Chart {
                     });
                     s.set_place(p);
                 }
+                // Ein zurückgesetzter Wert enthält auch keinen Best-Fit mehr.
+                let now = s.place();
+                if let Some(f) = &mut s.fitted {
+                    (0..4).filter(|&k| now[k] != was[k] && now[k] == bestfit::NEUTRAL[k]).for_each(|k| f.by[k] = bestfit::NEUTRAL[k]);
+                }
                 let own = [self.x_key(&self.series[i]), self.y_key(&self.series[i])].map(|k| k.is_some());
                 if own != [false; 2] {
                     let what = if own == [true; 2] { "Achsen" } else if own[0] { "X-Achse" } else { "Y-Achse" };
@@ -1309,7 +1445,7 @@ impl Chart {
                 }
                 let items = [
                     ("Best-Fit …", "Findet die Lage, in der sich beliebig viele Kurven am besten decken.", self.fittable()),
-                    ("Alle zurücksetzen", "Legt alle Kurven und Achsen wieder an ihren Platz. Lässt sich rückgängig machen.", true),
+                    ("Alle zurücksetzen", "Legt alle Kurven und Achsen wieder an ihren Platz. Lässt sich rückgängig machen.", self.displaced()),
                 ];
                 match kit::buttons(ui, &items) {
                     Some(0) => self.open_fit(),
@@ -1384,28 +1520,66 @@ impl Chart {
         }
         let n = groups.len().max(1);
         let h = (ui.available_height() - 4.0 * (n - 1) as f32) / n as f32;
+        let keys: Vec<String> = groups
+            .iter()
+            .map(|g| match stack {
+                _ if self.form == Form::Histogram => format!("Histogramm {}", self.series[g[0]].id),
+                Stack::Together => "alle".into(),
+                Stack::Unit => format!("Einheit {}", self.series[g[0]].unit),
+                Stack::Column => format!("Spalte {}", self.series[g[0]].key),
+            })
+            .collect();
+        self.seen.retain(|k, _| keys.contains(k));
+        let settled = !self.series.iter().any(|s| self.visible(s) && s.unsettled(self.form));
+        if settled && std::mem::take(&mut self.adapt) {
+            self.fit |= !self.zoomed || !self.in_view(&groups, &keys);
+            self.added.clear();
+        }
         let fit = std::mem::take(&mut self.fit);
         // Weiter einpassen, bis alle Kurven auf dem neuesten Stand sind: Eine eben geänderte X-Achse
         // zeigt bis dahin noch die alten Werte.
-        let form = self.form;
-        if fit && self.series.iter().any(|s| self.visible(s) && s.unsettled(form)) {
+        if fit && !settled {
             self.fit = true;
         }
         let many_docs = self.many_docs();
-        if self.refit_y && !self.series.iter().any(|s| self.visible(s) && s.unsettled(form)) {
+        if self.refit_y && settled {
             (self.fit_y, self.refit_y) = (true, false);
+        }
+        let check = settled && self.series.iter_mut().fold(false, |a, s| std::mem::take(&mut s.fresh) || a);
+        if fit {
+            self.zoomed = false;
         }
         let (zoom, fit_y) = (std::mem::replace(&mut self.zoom, 1.0), std::mem::take(&mut self.fit_y));
         self.counts = [0; 3];
         // Gleich viel Platz in allen Diagrammen, damit die X-Achsen untereinander stehen
         let axes = groups.iter().map(|g| self.lines(g, false, docs, dark).len()).max().unwrap_or(0);
         for (k, g) in groups.iter().enumerate() {
-            self.plot(ui, docs, dark, g, k, n, h, View { fit, fit_y, zoom, axes }, many_docs);
+            self.plot(ui, docs, dark, g, &keys[k], k, n, h, View { fit, fit_y, check, zoom, axes }, many_docs);
         }
     }
 
+    /// Ist im gewählten Ausschnitt noch etwas zu sehen, auch von jeder neuen Kurve?
+    fn in_view(&self, groups: &[Vec<usize>], keys: &[String]) -> bool {
+        let [a, b, ..] = self.last_bounds;
+        let there = |i: usize, b: &[f64; 4]| self.series[i].y_range(b[0], b[1], self.form).is_some_and(|(lo, hi)| lo <= b[3] && hi >= b[2]);
+        let any = groups.iter().zip(keys).any(|(g, k)| self.seen.get(k).is_some_and(|b| g.iter().any(|&i| there(i, b))));
+        any && groups.iter().flatten().all(|&i| !self.added.contains(&self.series[i].id) || self.series[i].y_range(a, b, self.form).is_some())
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn plot(&mut self, ui: &mut Ui, docs: &[&Document], dark: bool, group: &[usize], k: usize, n: usize, h: f32, view: View, many_docs: bool) {
+    fn plot(
+        &mut self,
+        ui: &mut Ui,
+        docs: &[&Document],
+        dark: bool,
+        group: &[usize],
+        key: &str,
+        k: usize,
+        n: usize,
+        h: f32,
+        view: View,
+        many_docs: bool,
+    ) {
         let form = self.form;
         let hist = form == Form::Histogram;
         let spec = form == Form::Spectrum;
@@ -1413,7 +1587,7 @@ impl Chart {
         let shift = ui.input(|i| i.modifiers.shift);
         let picking = self.picking.as_ref().and_then(|p| group.iter().copied().find(|&i| self.series[i].id == p.series));
         let marking = self.marks.is_some() && !hist && !spec;
-        let moving = (self.moving || shift) && !hist && !spec && picking.is_none() && !marking;
+        let moving = (self.moving || shift) && !hist && !spec && picking.is_none() && !marking && self.best.is_none();
         let box_zoom = self.box_zoom && !moving && picking.is_none() && !marking;
         let first = &self.series[group[0]];
         let same = |f: &dyn Fn(&Series) -> &str| {
@@ -1448,7 +1622,7 @@ impl Chart {
         let lead_x = self.lines(&[me], true, docs, dark).pop();
         let lead = [&lead_x, &lead_y].map(|l| l.as_ref().map_or(Place::ONE, |l| l.place));
 
-        let id = ui.scope_id().with(("diagramm", k, hist));
+        let id = ui.scope_id().with(("diagramm", key));
         let kind = if time { first.x_kind } else { Kind::Number };
         let plain = if log { |v: f64| fmt_num(10f64.powf(v)) } else { fmt_num };
         let fmt_x = move |v: f64, step: f64| if time { super::fmt_time(v, step) } else { plain(v) };
@@ -1460,6 +1634,7 @@ impl Chart {
             .allow_drag(!moving && !box_zoom && picking.is_none() && !marking)
             .allow_scroll(false)
             .allow_zoom(false)
+            .allow_double_click_reset(false)
             .boxed_zoom_pointer_button(if box_zoom { egui::PointerButton::Primary } else { egui::PointerButton::Secondary })
             .allow_axis_zoom_drag(true)
             .x_axis_label(if hist {
@@ -1524,6 +1699,11 @@ impl Chart {
         let selected = self.selected;
         let series = &mut self.series;
         let mut counts = [0u64; 3];
+        // Ein neues Diagramm kennt seinen Bereich noch nicht.
+        let known = self.seen.get(key).copied();
+        let (zoomed, last) = (self.zoomed && !self.seen.is_empty(), self.last_bounds);
+        let fit = fit || known.is_none() && (hist || !zoomed);
+        let mut set = fit;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
         let out = plot.show(&mut child, |pui| {
             let px = pui.transform().frame().size();
@@ -1546,10 +1726,14 @@ impl Chart {
                     }
                 }
             }
-            if view.fit_y && !hist {
-                let (a, b) = (bounds.min()[0], bounds.max()[0]);
+            let new = known.is_none() && !fit;
+            if (view.fit_y || view.check && !fit || new) && !hist {
+                let (a, b) = if new { (last[0], last[1]) } else { (bounds.min()[0], bounds.max()[0]) };
                 let y = group.iter().filter_map(|&i| series[i].y_range(a, b, form));
-                if let Some((lo, hi)) = y.reduce(|p, q| (p.0.min(q.0), p.1.max(q.1))) {
+                let all = y.reduce(|p, q| (p.0.min(q.0), p.1.max(q.1)));
+                let must = view.fit_y || new;
+                if let Some((lo, hi)) = all.filter(|y| must || !fits(*y, (bounds.min()[1], bounds.max()[1]), zoomed)) {
+                    set = true;
                     let pad = if hi > lo { (hi - lo) * 0.06 } else { lo.abs().max(1.0) * 0.5 };
                     bounds = PlotBounds::from_min_max([a, lo - pad], [b, hi + pad]);
                     pui.set_plot_bounds(bounds);
@@ -1622,9 +1806,18 @@ impl Chart {
             self.axis_ui(ui, l, Rect::from_x_y_ranges(out.transform.frame().x_range(), y + 2.0..=y + axes::HEIGHT - 2.0), &out.transform);
         }
         self.counts = std::array::from_fn(|i| self.counts[i] + counts[i]);
+        let b = out.transform.bounds();
+        let now = [b.min()[0], b.max()[0], b.min()[1], b.max()[1]];
         if k == 0 {
-            let b = out.transform.bounds();
-            self.last_bounds = [b.min()[0], b.max()[0], b.min()[1], b.max()[1]];
+            self.last_bounds = now;
+        }
+        if hist {
+            self.seen.insert(key.to_owned(), now);
+        } else {
+            // Was nicht das Programm eingestellt hat, hat jemand so gewählt.
+            let moved = |b: [f64; 4]| (0..4).any(|i| (b[i] - now[i]).abs() > 1e-6 * (now[i | 1] - now[i & 2]).abs());
+            self.zoomed |= view.zoom != 1.0 || !set && known.is_some_and(moved);
+            self.seen.insert(key.to_owned(), now);
         }
         if out.response.double_clicked() && !moving && picking.is_none() && !marking {
             self.fit = true;
@@ -1706,6 +1899,17 @@ impl Chart {
 }
 
 impl Series {
+    /// Verarbeitung und Lage in Worten, mit Doppelpunkt davor; leer bei unveränderten Werten
+    fn work(&self) -> String {
+        let mut w: Vec<String> = self.steps.iter().map(Step::describe).collect();
+        for (n, v, none) in [("Faktor", self.factor, 1.0), ("Neigung", self.tilt, 0.0), ("Versatz in X", self.dx, 0.0), ("Versatz in Y", self.dy, 0.0)] {
+            if v != none {
+                w.push(format!("{n} {v}"));
+            }
+        }
+        if w.is_empty() { String::new() } else { format!(": {}", w.join(", ")) }
+    }
+
     #[cfg(test)]
     pub fn curve_x(&self) -> Option<Col> {
         self.curve.as_ref().map(|c| c.x.clone())
@@ -1750,7 +1954,9 @@ impl Series {
         if let Some(j) = &self.job {
             match j.poll() {
                 Poll::Pending => {}
-                Poll::Ready((plain, c, e)) => {
+                Poll::Ready((plain, c, zero, e)) => {
+                    self.fresh |= self.curve.is_some();
+                    self.zero_at = zero;
                     (self.plain, self.curve) = (Some(plain), Some(c));
                     (self.spec, self.spec_job, self.spec_info) = (None, None, None);
                     self.error = e;
@@ -1808,23 +2014,23 @@ impl Series {
                 let rate = self.rate.or(self.auto_rate).unwrap_or(f64::NAN);
                 self.job = Some(Job::spawn("Kurve berechnen", move |p| {
                     let mut v = y.clone();
-                    let mut error = None;
+                    let (mut error, mut zero) = (None, None);
                     if !steps.is_empty() {
                         let mut own = (*y).clone();
-                        match dsp::apply_in(&x, &mut own, &steps, rate, p) {
-                            Ok(()) => v = Arc::new(own),
+                        match dsp::apply_zero(&x, &mut own, &steps, rate, p) {
+                            Ok(z) => (v, zero) = (Arc::new(own), z),
                             Err(e) => error = Some(e),
                         }
                     }
                     let plain = Arc::new(Curve::new(x, v));
-                    (plain.clone(), bend(plain), error)
+                    (plain.clone(), bend(plain), zero, error)
                 }));
             }
         } else if self.bent && self.job.is_none() {
             if let Some(plain) = self.plain.clone() {
                 self.bent = false;
-                let error = self.error.clone();
-                self.job = Some(Job::spawn("Kurve berechnen", move |_| (plain.clone(), bend(plain), error)));
+                let (zero, error) = (self.zero_at, self.error.clone());
+                self.job = Some(Job::spawn("Kurve berechnen", move |_| (plain.clone(), bend(plain), zero, error)));
             }
         }
     }
@@ -1857,9 +2063,21 @@ impl Series {
 struct View {
     fit: bool,
     fit_y: bool,
+    /// Kurven haben neue Werte: Höhe anpassen, falls sie nicht mehr in den Ausschnitt passen
+    check: bool,
     zoom: f32,
     /// Zahl der eigenen Y-Achsen, für die Platz bleibt
     axes: usize,
+}
+
+/// Passt der Wertebereich `y` noch in die sichtbare Höhe? Ein selbst gewählter Ausschnitt darf weniger zeigen.
+fn fits(y: (f64, f64), view: (f64, f64), zoomed: bool) -> bool {
+    let (span, height) = (y.1 - y.0, view.1 - view.0);
+    if !zoomed {
+        return y.0 >= view.0 && y.1 <= view.1 && span >= height / 3.0;
+    }
+    let both = y.1.min(view.1) - y.0.max(view.0);
+    both >= 0.0 && both >= 0.5 * span.min(height)
 }
 
 /// Reduziert eine Kurve auf das, was am Bildschirm unterscheidbar ist. Extremwerte bleiben erhalten.
@@ -2007,7 +2225,14 @@ fn step_menu(ui: &mut Ui, rate: Option<f64>) -> Option<Step> {
     pick
 }
 
-pub fn steps_ui(ui: &mut Ui, steps: &mut Vec<Step>, rate: Option<f64>, mut picker: Option<&mut Picker>) -> bool {
+/// Liste der Schritte. `tail` zeichnet, was danach noch mit der Kurve geschieht.
+pub fn steps_ui(
+    ui: &mut Ui,
+    steps: &mut Vec<Step>,
+    rate: Option<f64>,
+    mut picker: Option<&mut Picker>,
+    tail: impl FnOnce(&mut Ui),
+) -> bool {
     const L: f32 = 104.0;
     let mut changed = false;
     let mut act = None;
@@ -2075,6 +2300,7 @@ pub fn steps_ui(ui: &mut Ui, steps: &mut Vec<Step>, rate: Option<f64>, mut picke
             act = Some((i, a));
         }
     }
+    tail(ui);
     // Danach stimmen die Nummern der Schritte nicht mehr.
     if let (Some(_), Some(p)) = (&act, picker) {
         p.active = None;

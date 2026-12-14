@@ -318,7 +318,7 @@ impl AxisView {
     }
 }
 
-fn num(v: f64) -> String {
+pub(super) fn num(v: f64) -> String {
     let d = if v == 0.0 { 0 } else { (4 - v.abs().log10().floor() as i32).clamp(0, 6) as usize };
     let s = format!("{v:.d$}");
     let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_owned() } else { s };
@@ -763,7 +763,7 @@ impl Surface {
                     ("Schräg", icons::VIEW_3D, d.yaw, d.pitch),
                     ("Oben", icons::VIEW_TOP, 0.0, 1.57),
                     ("Vorne", icons::VIEW_FRONT, 0.0, 0.0),
-                    ("Seite", icons::VIEW_SIDE, 1.5708, 0.0),
+                    ("Seite", icons::VIEW_SIDE, std::f32::consts::FRAC_PI_2, 0.0),
                 ] {
                     let on = (self.camera.yaw - yaw).abs() < 0.01 && (self.camera.pitch - pitch).abs() < 0.01;
                     if kit::big(ui, icon, n, on).clicked() {
@@ -1052,6 +1052,10 @@ impl Surface {
         self.cover(false).map(|c| (c.rows.seen, c.rows.read, c.rows.all - c.rows.seen, c.rows.per())).unwrap()
     }
     #[cfg(test)]
+    pub fn covered(&self) -> bool {
+        self.cover(false).is_some() && self.progress().is_none()
+    }
+    #[cfg(test)]
     pub fn lost(&self) -> u64 {
         self.cover(false).unwrap().lost
     }
@@ -1164,7 +1168,7 @@ impl Surface {
                     }
                 }
                 let hint = "Blendet alles außerhalb des Bereichs aus, z. B. −999 bei Aussetzern des Sensors";
-                kit::check_row(ui, &mut self.use_valid, "Nur gültige Werte").on_hover_text(hint);
+                kit::check_row(ui, &mut self.use_valid, "Nur gültige Werte", hint);
                 if self.use_valid {
                     let (mut a, mut b) = self.valid;
                     kit::prop(ui, "Gültig von", hint, |ui| {
@@ -1205,9 +1209,10 @@ impl Surface {
                         }
                     });
                 });
-                kit::check_row(ui, &mut self.reverse, "Farben umkehren");
+                kit::check_row(ui, &mut self.reverse, "Farben umkehren", "Vertauscht die Farben für hohe und niedrige Werte.");
                 let lim = self.limits();
-                if kit::check_row(ui, &mut self.auto_range, "Farbbereich automatisch").changed() && !self.auto_range {
+                let hint = "Verteilt die Farben über die Werte der Messung. Ausschalten, um Anfang und Ende selbst festzulegen, etwa zum Vergleich zweier Dateien.";
+                if kit::check_row(ui, &mut self.auto_range, "Farbbereich automatisch", hint).changed() && !self.auto_range {
                     self.range = lim;
                 }
                 let (mut a, mut b) = if self.auto_range { lim } else { self.range };
@@ -1232,8 +1237,8 @@ impl Surface {
                         });
                     });
                     let hint = "X, Y und Z im selben Maßstab. Dafür müssen Abstand X und Y in der Einheit der Z-Werte angegeben sein.";
-                    kit::check_row(ui, &mut self.true_scale, "Maßstäblich").on_hover_text(hint);
-                    kit::check_row(ui, &mut self.shade, "Schattierung");
+                    kit::check_row(ui, &mut self.true_scale, "Maßstäblich", hint);
+                    kit::check_row(ui, &mut self.shade, "Schattierung", "Beleuchtet die Fläche von der Seite, damit Kanten und kleine Unebenheiten hervortreten.");
                     ui.add_enabled_ui(!self.all, |ui| {
                         kit::prop(ui, "Netz", "Beim Heranzoomen wird das Netz von selbst feiner.", |ui| {
                             kit::choice(ui, &mut self.quality, &[(400, "schnell", ""), (700, "mittel", ""), (1400, "fein", "")])
@@ -1619,6 +1624,7 @@ impl Surface {
         let [ax, ay] = self.axes(&o.layout);
         let (kx, ky) = (ax.kind, ay.kind);
         let mut plot = Plot::new(("heatmap", doc.id))
+            .allow_double_click_reset(false)
             .x_axis_label(ax.name.clone())
             .y_axis_label(ay.name.clone())
             .x_axis_formatter(move |m, r| super::fmt_mark(m, r, kx, num))

@@ -79,7 +79,7 @@ impl Choice {
                 let r = ui.add_enabled_ui(p.problem.is_none(), |ui| {
                     kit::row(ui, |ui| {
                         let w = ui.available_width();
-                        ui.allocate_ui(vec2(w - 180.0, 20.0), |ui| kit::check_row(ui, on, &p.name));
+                        ui.allocate_ui(vec2(w - 180.0, 20.0), |ui| kit::check_row(ui, on, &p.name, p.problem.as_deref().unwrap_or("Angehakt: Dieser Teil der Datei wird geöffnet.")));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let text = p.problem.as_ref().map_or(p.info.as_str(), |e| if e == "Leer" { "leer" } else { "nicht lesbar" });
                             ui.add(egui::Label::new(RichText::new(text).weak()).truncate());
@@ -92,7 +92,8 @@ impl Choice {
             }
         });
         if vars {
-            ui.checkbox(&mut self.apart, "Jede Variable in einen eigenen Reiter");
+            let hint = "Ausgeschaltet stehen Variablen gleicher Länge gemeinsam in einer Tabelle.";
+            kit::check(ui, &mut self.apart, "Jede Variable in einen eigenen Reiter", hint);
         }
         let (n, tabs) = (self.picked().len(), self.origins().len());
         if n > 0 {
@@ -222,7 +223,8 @@ impl Build {
         }
         let ext = extension(&self.path);
         let what = if ext.is_empty() { "Dateien ohne Endung".to_owned() } else { format!(".{ext}-Dateien") };
-        ui.checkbox(&mut self.remember, format!("Für {what} merken")).on_hover_text("Passt der Aufbau genau auf, öffnen sich solche Dateien künftig ohne Rückfrage.");
+        let hint = "Passt der Aufbau genau auf, öffnen sich solche Dateien künftig ohne Rückfrage.";
+        kit::check(ui, &mut self.remember, &format!("Für {what} merken"), hint);
         let foot = kit::footer(ui, "Öffnen", check.is_ok());
         kit::stretched(ui, "rohdaten", raw);
         foot

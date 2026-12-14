@@ -55,7 +55,7 @@ impl Chart {
             let hint = "Wie viele Werte je Sekunde aufgezeichnet wurden. Davon hängt ab, wo die Frequenzen liegen.";
             kit::prop(ui, "Abtastrate", hint, |ui| {
                 let mut auto = s.rate.is_none();
-                if ui.checkbox(&mut auto, "aus X").on_hover_text("Ausschalten, um die Aufzeichnungsfrequenz selbst einzutragen").changed() {
+                if kit::check(ui, &mut auto, "aus X", "Berechnet die Aufzeichnungsfrequenz aus den X-Werten. Ausschalten, um sie selbst einzutragen.").changed() {
                     s.rate = if auto { None } else { Some(s.auto_rate.unwrap_or(1000.0)) };
                     s.stale = true;
                 }
@@ -125,7 +125,8 @@ impl Chart {
 
             let top = s.rate.or(s.auto_rate).unwrap_or(2.0) / 2.0;
             let mut on = o.band.is_some();
-            if kit::check_row(ui, &mut on, "Nur diese Frequenzen zeigen").changed() {
+            let hint = "Begrenzt Diagramm und Liste der stärksten Frequenzen auf einen Bereich.";
+            if kit::check_row(ui, &mut on, "Nur diese Frequenzen zeigen", hint).changed() {
                 o.band = on.then_some([0.0, top]);
             }
             if let Some(b) = &mut o.band {
@@ -133,7 +134,7 @@ impl Chart {
             }
             let mut on = o.part.is_some();
             let hint = "Nur ein Stück der Messung auswerten. Gezählt wird ab dem ersten X, bei Uhrzeiten in Sekunden.";
-            if kit::check_row(ui, &mut on, "Nur ein Teil der Messung").on_hover_text(hint).changed() {
+            if kit::check_row(ui, &mut on, "Nur ein Teil der Messung", hint).changed() {
                 let len = s.curve.as_ref().and_then(|c| c.bounds).map_or(1.0, |b| b[1] - b[0]);
                 o.part = on.then_some([0.0, len]);
             }

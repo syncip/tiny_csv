@@ -3,8 +3,11 @@
 use super::chart::{Chart, Erase, MeasureOpts, Request, SnapOpts};
 use super::gpu::Renderer;
 use super::import::{self, Import, Profile, ReadAs};
+use super::link::{Done, Link};
 use super::monitor::Monitor;
+use super::report::{self, Report};
 use super::source::{self as files, Build, Choice};
+use super::study::{Act, Inspect, Tab, Trials};
 use super::surface::Surface;
 use super::table::{self, Action, TableState};
 use super::{icons, kit};
@@ -193,6 +196,8 @@ struct Computing {
     replace: bool,
     name: String,
     unit: String,
+    /// Wie die Spalte entsteht, fürs Protokoll
+    note: String,
     job: Job<Option<Result<Vec<f64>, String>>>,
 }
 
@@ -248,6 +253,10 @@ pub struct App {
     export: Option<ExportDialog>,
     formula: Option<FormulaDialog>,
     filter: Option<FilterDialog>,
+    link: Option<Link>,
+    inspect: Option<Inspect>,
+    trials: Option<Trials>,
+    report: Option<Report>,
     bar: FormulaBar,
     import: Option<Import>,
     find: FindBar,
@@ -288,7 +297,7 @@ pub struct Script {
     pub frames: u32,
 }
 
-fn delim_name(d: u8) -> &'static str {
+pub(super) fn delim_name(d: u8) -> &'static str {
     match d {
         b';' => "Semikolon ;",
         b',' => "Komma ,",
@@ -382,6 +391,10 @@ impl App {
             export: None,
             formula: None,
             filter: None,
+            link: None,
+            inspect: None,
+            trials: None,
+            report: None,
             bar: FormulaBar::default(),
             import: None,
             find: FindBar::default(),
@@ -661,6 +674,7 @@ impl App {
                 Some(Err(e)) => self.fail(format!("{file}: {e}")),
                 Some(Ok(v)) if self.open[i].doc.revision == c.rev => {
                     self.open[i].doc.put_column(c.at, c.replace, &c.name, &c.unit, Some(&v));
+                    self.open[i].doc.note_last(1, &c.note);
                     if !c.replace {
                         let t = &mut self.open[i].table;
                         t.go_to((t.cursor.0, c.at));
@@ -1066,8 +1080,13 @@ impl App {
                     }
                     kit::column(ui, |ui| {
                         let recent = self.settings.recent.clone();
-                        let b = kit::small(ui, icons::RECENT, "Mehr ⏷", false).on_hover_text("Zuletzt geöffnete Dateien und Binärdateien");
+                        let b = kit::small(ui, icons::RECENT, "Mehr ⏷", false).on_hover_text("Zuletzt geöffnete Dateien, Binärdateien und Protokoll");
                         kit::menu(&b, |ui| {
+                            let hint = "Herkunft, Prüfsumme und alle Bearbeitungsschritte der offenen Dateien festhalten";
+                            if ui.add_enabled(cur.is_some(), egui::Button::new("Protokoll …")).on_hover_text(hint).clicked() {
+                                self.report = Some(Report::new());
+                            }
+                            ui.separator();
                             if ui.button("Binärdatei öffnen …").on_hover_text("Du legst selbst fest, wie die Datei aufgebaut ist.").clicked() {
                                 self.pick_binary();
                             }
@@ -1078,6 +1097,7 @@ impl App {
                             }
                             if !recent.is_empty() {
                                 ui.separator();
+                                ui.label(RichText::new("Zuletzt geöffnet").weak());
                             }
                             for p in recent {
                                 let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -1120,7 +1140,10 @@ impl App {
                     Mode::Table => self.table_ribbon(ui, i),
                     Mode::Chart => {
                         let Self { chart, split, open, .. } = self;
-                        chart.ribbon(ui, split, &open.iter().map(|o| &o.doc).collect::<Vec<_>>());
+                        let docs: Vec<&Document> = open.iter().map(|o| &o.doc).collect();
+                        if chart.ribbon(ui, split, &docs) {
+                            self.trials = Some(Trials::new(&chart.samples(&docs), chart.chosen()));
+                        }
                     }
                     Mode::Heatmap | Mode::Solid => {
                         let o = &mut self.open[i];
@@ -1136,7 +1159,7 @@ impl App {
         let (id, col, (rows, cols)) = (o.doc.id, o.table.cursor.1, o.table.selection());
         let some = o.doc.view.n_cols() > 0 && o.doc.view.n_rows() > 0;
         ui.add_enabled_ui(some, |ui| {
-            kit::group(ui, "Berechnen", |ui| {
+            kit::group(ui, "Spalten", |ui| {
                 if kit::big(ui, icons::FORMULA, "Berechnete\nSpalte", false)
                     .on_hover_text("Neue Spalte aus einer Formel, z. B. [Kraft] * 2")
                     .clicked()
@@ -1146,6 +1169,18 @@ impl App {
                 if kit::big(ui, icons::FILTER, "Spalte\nfiltern", false).on_hover_text("Glättet oder filtert die Spalte der aktiven Zelle").clicked()
                 {
                     self.filter = Some(FilterDialog::new(id, col, self.chart.targets(id), self.settings.at_end));
+                }
+                let hint = "Holt Spalten einer anderen Datei in diese, auch bei anderer Abtastrate und ohne gemeinsame Zeit";
+                let two = self.open.len() > 1;
+                let b = ui.add_enabled_ui(two, |ui| kit::big(ui, icons::LINK, "Dateien\nverknüpfen", false)).inner;
+                if b.on_hover_text(hint).on_disabled_hover_text("Öffne dafür mindestens zwei Dateien.").clicked() {
+                    self.open_link();
+                }
+            });
+            kit::group(ui, "Auswerten", |ui| {
+                let hint = "Sucht in allen Zahlenspalten nach fehlenden Werten, hängenden Sensoren, Übersteuerung und Lücken in der Zeit";
+                if kit::big(ui, icons::CHECK, "Daten\nprüfen", false).on_hover_text(hint).clicked() {
+                    self.inspect = Some(Inspect::new(id));
                 }
                 let hint = "Fügt direkt über den Daten eine Zeile ein, die den Kennwert je Spalte berechnet.";
                 let b = kit::big(ui, icons::SUM, "Kennwert-\nzeile ⏷", false).on_hover_text(hint);
@@ -1166,7 +1201,7 @@ impl App {
                     self.add_summary(i, f, n, all);
                 }
             });
-            kit::group(ui, "Auswerten", |ui| {
+            kit::group(ui, "Zeichnen", |ui| {
                 if kit::big(ui, icons::LINE, "Als\nDiagramm", false).on_hover_text("Zeichnet die markierten Spalten über der X-Achse").clicked() {
                     self.act(i, Action::PlotY(cols.clone()));
                 }
@@ -1252,15 +1287,16 @@ impl App {
             if self.find.job.is_some() {
                 ui.spinner();
             }
-            ui.checkbox(&mut self.find.case, "Groß/klein");
+            kit::check(ui, &mut self.find.case, "Groß/klein", "Unterscheidet beim Suchen und Ersetzen zwischen großen und kleinen Buchstaben.");
             ui.separator();
             ui.label("Ersetzen durch");
             ui.add(egui::TextEdit::singleline(&mut self.find.replace).desired_width(130.0));
-            ui.checkbox(&mut self.find.whole, "nur ganze Zelle");
+            kit::check(ui, &mut self.find.whole, "nur ganze Zelle", "Ersetzt nur Zellen, deren ganzer Inhalt dem Suchtext entspricht, nicht einzelne Teile darin.");
             let col = self.open[i].table.cursor.1;
             let name = self.open[i].doc.view.col_name(col);
             let short = kit::clip(ui, &name, 140.0, egui::FontId::proportional(13.0), true);
-            ui.checkbox(&mut self.find.only_col, format!("nur in „{short}“")).on_hover_text(name);
+            let hint = format!("Ersetzt nur in der Spalte der aktiven Zelle: „{name}“. Sonst gilt es für alle Spalten.");
+            kit::check(ui, &mut self.find.only_col, &format!("nur in „{short}“"), &hint);
             let can = self.open[i].doc.ready() && (!self.find.text.is_empty() || self.find.whole);
             let hint = "Ersetzt in allen Datenzeilen der Datei. Metadaten und Kopfzeile bleiben unverändert.";
             if ui.add_enabled(can, egui::Button::new("Alle ersetzen")).on_hover_text(hint).clicked() {
@@ -1488,6 +1524,7 @@ impl App {
             self.active = id;
         }
         let mut missing = vec![];
+        let mut link = false;
         let n = d.view.n_cols();
         // Breite Dateien: Namen nur für sichtbare Einträge bilden.
         let name = |c: usize| {
@@ -1500,6 +1537,8 @@ impl App {
                 if super::axis_picker(ui, "Spalte", &d.view, &mut x, "Zeilennummer") {
                     missing = self.chart.set_x(&docs, d.id, x);
                 }
+                let hint = "X aus einer anderen Datei, zum Beispiel der Weg einer Prüfmaschine zu den Werten eines Sensors";
+                link = docs.len() > 1 && kit::buttons(ui, &[("Aus anderer Datei …", hint, true)]).is_some();
             }
         });
         let mut toggle = None;
@@ -1512,7 +1551,7 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, kit::ROW - 2.0, list.len(), |ui, r| {
                 for &c in &list[r] {
                     let mut on = self.chart.has(d.id, d.view.col_src(c));
-                    if kit::check_row(ui, &mut on, &name(c)).changed() {
+                    if kit::check_row(ui, &mut on, &name(c), "Zeichnet diese Spalte als Kurve, auch für die anderen angehakten Dateien.").changed() {
                         toggle = Some(c);
                     }
                 }
@@ -1523,6 +1562,9 @@ impl App {
         }
         if !missing.is_empty() {
             self.say(format!("Diese Spalte fehlt in: {}", missing.join(", ")));
+        }
+        if link {
+            self.open_link();
         }
     }
 
@@ -1669,6 +1711,8 @@ impl App {
         self.export_dialog(ctx);
         self.formula_dialog(ctx);
         self.filter_dialog(ctx);
+        self.link_dialog(ctx);
+        self.study_dialogs(ctx);
         self.import_dialog(ctx);
         self.about_dialog(ctx);
         self.confirm_dialog(ctx);
@@ -1713,12 +1757,14 @@ impl App {
             kit::prop_w(ui, w, "Dezimaltrenner", "", |ui| decimal_combo(ui, "ez", &mut o.decimal));
             kit::prop_w(ui, w, "Kodierung", "", |ui| enc_combo(ui, "ek", &mut o.enc));
             kit::prop_w(ui, w, "", "", |ui| {
-                ui.add_enabled(o.enc == Enc::Utf8, egui::Checkbox::new(&mut o.bom, "Für Excel kennzeichnen (BOM)"));
+                let hint = "Schreibt eine unsichtbare Kennung an den Dateianfang, damit Excel Umlaute und Sonderzeichen richtig anzeigt. Nur bei UTF-8 nötig.";
+                ui.add_enabled_ui(o.enc == Enc::Utf8, |ui| kit::check(ui, &mut o.bom, "Für Excel kennzeichnen (BOM)", hint));
             });
-            kit::prop_w(ui, w, "Metadaten", "", |ui| ui.checkbox(&mut o.meta, "Zeilen vor der Tabelle mitschreiben"));
+            let hint = "Übernimmt die Angaben über der Tabelle, zum Beispiel Datum, Prüfer und Parameter. Ausgeschaltet beginnt die Datei mit der Kopfzeile.";
+            kit::prop_w(ui, w, "Metadaten", "", |ui| kit::check(ui, &mut o.meta, "Zeilen vor der Tabelle mitschreiben", hint));
             for (n, all, (a, b), max) in [("Datenzeilen", &mut e.all_rows, (&mut e.rows.0, &mut e.rows.1), nr)] {
                 kit::prop_w(ui, w, n, "", |ui| {
-                    ui.checkbox(all, "alle");
+                    kit::check(ui, all, "alle", "Exportiert alle Datenzeilen. Ausschalten, um einen Bereich von Zeilen anzugeben.");
                     ui.add_enabled_ui(!*all, |ui| {
                         let low = *a;
                         kit::span(ui, |ui, k| if k == 0 { ui.add(super::num(a).range(1..=max)) } else { ui.add(super::num(b).range(low..=max)) })
@@ -1726,7 +1772,7 @@ impl App {
                 });
             }
             kit::prop_w(ui, w, "Spalten", "", |ui| {
-                ui.checkbox(&mut e.all_cols, "alle");
+                kit::check(ui, &mut e.all_cols, "alle", "Exportiert alle Spalten. Ausschalten, um einen Bereich von Spalten anzugeben.");
                 ui.add_enabled_ui(!e.all_cols, |ui| {
                     let (a, b) = (&mut e.cols.0, &mut e.cols.1);
                     let low = *a;
@@ -1866,6 +1912,7 @@ impl App {
                 replace: true,
                 name: d.view.col_name(at),
                 unit: d.view.col_unit(at),
+                note: format!("berechnet mit {text}"),
                 job: Job::spawn("Spalte berechnen", move |p| calc::column_values(&view, &text, p)),
             });
         }
@@ -1883,10 +1930,11 @@ impl App {
         let files = self.file_items(f.doc);
         kit::window(ctx, "Spalte filtern", 500.0).open(&mut keep).show(ctx, |ui| {
             ui.add(egui::Label::new(RichText::new(&name).font(kit::bold(13.0))).truncate());
-            super::chart::steps_ui(ui, &mut f.steps, f.rate, None);
+            super::chart::steps_ui(ui, &mut f.steps, f.rate, None, |_| {});
             if f.steps.iter().any(Step::needs_rate) {
                 let mut auto = f.rate.is_none();
-                if kit::check_row(ui, &mut auto, "Abtastrate aus der X-Achse des Diagramms").changed() {
+                let hint = "Berechnet die Abtastrate aus den Abständen der X-Werte. Ausschalten, um sie selbst einzutragen.";
+                if kit::check_row(ui, &mut auto, "Abtastrate aus der X-Achse des Diagramms", hint).changed() {
                     f.rate = (!auto).then_some(1000.0);
                 }
                 if let Some(r) = &mut f.rate {
@@ -1926,6 +1974,7 @@ impl App {
                     replace: f.place == Place::Replace,
                     unit: d.view.col_unit(at),
                     name: if f.place == Place::Replace { name.clone() } else { format!("{name} (gefiltert)") },
+                    note: format!("aus „{name}“: {}", f.steps.iter().map(Step::describe).collect::<Vec<_>>().join(", ")),
                     job: Job::spawn("Spalte filtern", move |p| {
                         let mut v = view.axis_values(&axes, p)?;
                         let (mut y, x) = (v.pop()?, v.pop()?);
@@ -1942,6 +1991,110 @@ impl App {
             }
         } else if keep {
             self.filter = Some(f);
+        }
+    }
+
+    fn open_link(&mut self) {
+        let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+        self.link = Link::new(&docs, self.active);
+        if self.link.is_none() {
+            self.fail("Öffne zuerst beide Dateien, die du verknüpfen willst.");
+        }
+    }
+
+    fn link_dialog(&mut self, ctx: &Context) {
+        let Some(mut l) = self.link.take() else { return };
+        let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+        let Some(done) = l.show(ctx, &docs) else {
+            self.link = Some(l);
+            return;
+        };
+        let (Done::Columns(list, show, note), Some(i)) = (done, self.pos(l.target)) else { return };
+        let made = self.open[i].doc.put_columns(&list);
+        self.open[i].doc.note_last(list.len(), &note);
+        self.active = l.target;
+        let v = &self.open[i].doc.view;
+        if let Some((x, y)) = show.and_then(|(k, y)| Some((*made.get(k)?, v.col_pos(y)?))) {
+            let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+            self.chart.show_linked(&docs, l.target, l.source, Axis::Col(x), y);
+            self.mode = Mode::Chart;
+        }
+        let names: Vec<String> = list.iter().map(|c| format!("„{}“", c.0)).collect();
+        self.say(format!("{} in „{}“ übernommen.", names.join(", "), self.open[i].doc.name));
+    }
+
+    fn study_dialogs(&mut self, ctx: &Context) {
+        let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+        let mut acts = vec![];
+        if let Some(mut w) = self.inspect.take() {
+            let act = w.show(ctx, &docs);
+            // Nach „Zeigen“ soll die Tabelle frei liegen.
+            self.inspect = act.is_none().then_some(w);
+            acts.extend(act);
+        }
+        if let Some(mut w) = self.trials.take() {
+            let act = w.show(ctx, &self.chart.samples(&docs), &docs);
+            self.trials = act.is_none().then_some(w);
+            acts.extend(act);
+        }
+        let mut save = None;
+        if let Some(mut w) = self.report.take() {
+            match w.show(ctx, &docs, &self.chart.describe(&docs)) {
+                Some(report::Done::Save(t)) => save = Some(t),
+                Some(report::Done::Close) => {}
+                None => self.report = Some(w),
+            }
+        }
+        for a in acts {
+            self.study(a);
+        }
+        if let Some(t) = save {
+            let near = self.pos(self.active).map(|i| self.open[i].doc.path.clone()).unwrap_or_default();
+            let name = format!("{} Protokoll.md", near.file_stem().unwrap_or_default().to_string_lossy());
+            let dlg = rfd::FileDialog::new().add_filter("Markdown", &["md"]).add_filter("Text", &["txt"]);
+            if let Some(p) = dlg.set_directory(near.parent().unwrap_or(Path::new(""))).set_file_name(name).save_file() {
+                match std::fs::write(&p, t) {
+                    Ok(()) => self.say(format!("Protokoll gespeichert: {}", p.display())),
+                    Err(e) => self.fail(format!("Das Protokoll ließ sich nicht speichern: {e}")),
+                }
+            }
+        }
+    }
+
+    fn study(&mut self, a: Act) {
+        match a {
+            Act::Close => {}
+            Act::Open(name, text) => {
+                let near = self.pos(self.active).map(|i| self.open[i].doc.path.clone()).unwrap_or_default();
+                // Aus einem Namen mit Zeichen wie „/“ würde sonst ein Ordner.
+                let name: String = name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+                let d = Document::from_text(&near, &name, text);
+                self.active = d.id;
+                self.open.push(Open::new(d));
+                self.mode = Mode::Table;
+                self.say(format!("„{name}“ ist eine neue Tabelle und noch nicht gespeichert."));
+            }
+            Act::Column(doc, row, col) => {
+                if let Some(i) = self.pos(doc) {
+                    self.open[i].table.go_to((row, col));
+                    (self.active, self.mode) = (doc, Mode::Table);
+                }
+            }
+            Act::Formula(doc, name, unit, text) => {
+                let Some(i) = self.pos(doc) else { return };
+                let d = &mut self.open[i].doc;
+                let n = d.view.n_cols();
+                let title = d.titled(&name, &unit);
+                match d.add_formula_col(n, &title, &unit, &text) {
+                    Ok(()) => {
+                        let top = self.open[i].doc.view.fmt.data_start;
+                        self.open[i].table.go_to((top, n));
+                        (self.active, self.mode) = (doc, Mode::Table);
+                        self.say(format!("Spalte „{name}“ mit der Umrechnungsformel angefügt."));
+                    }
+                    Err(e) => self.fail(e),
+                }
+            }
         }
     }
 
@@ -2005,7 +2158,8 @@ impl App {
             kit::prop(ui, "Projektseite", "", |ui| ui.hyperlink_to("GitHub", env!("CARGO_PKG_REPOSITORY")));
             ui.separator();
             restart = self.updater.ui(ui);
-            ui.checkbox(&mut self.settings.auto_update, "Beim Start nach Updates suchen (Anfrage an GitHub)");
+            let hint = "Fragt bei jedem Start auf GitHub nach einer neueren Version. Messdaten werden dabei nicht übertragen.";
+            kit::check(ui, &mut self.settings.auto_update, "Beim Start nach Updates suchen (Anfrage an GitHub)", hint);
         });
         self.about = open;
         if restart {
@@ -2232,7 +2386,7 @@ impl App {
                 if matches!(mode.as_str(), "getrennt" | "spalten") {
                     self.chart.toggle(&docs, self.active, first + 1);
                 }
-                if matches!(mode.as_str(), "bestfit" | "einrasten") {
+                if mode.starts_with("bestfit") || mode == "einrasten" {
                     self.chart.toggle(&docs, self.active, first + 1);
                 }
                 self.chart.demo(&mode);
@@ -2256,6 +2410,35 @@ impl App {
                 None
             });
             self.find.job = Some((self.active, job));
+        }
+        if frames == 60 && mode == "bestfit-fertig" {
+            self.chart.close_fit(true);
+        }
+        if frames == 2 && mode.starts_with("verknuepf") {
+            self.open_link();
+        }
+        if frames == 2 && mode == "pruefen" {
+            self.inspect = Some(Inspect::new(self.open[0].doc.id));
+        }
+        if frames == 2 && mode == "protokoll" {
+            self.report = Some(Report::new());
+        }
+        if frames == 2 && (mode == "mittel" || mode == "kennlinie") {
+            let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+            docs.iter().for_each(|d| drop(self.chart.set_x(&docs, d.id, Axis::Col(ColSrc::Orig(0)))));
+        }
+        if frames == 40 && (mode == "mittel" || mode == "kennlinie") {
+            let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+            let mut t = Trials::new(&self.chart.samples(&docs), self.chart.chosen());
+            if mode == "kennlinie" {
+                t.tab = Tab::Line;
+            }
+            self.trials = Some(t);
+        }
+        if mode == "verknuepft" && frames > 20 {
+            if let Some(l) = &mut self.link {
+                l.confirm = !l.busy();
+            }
         }
         if frames == 2 && mode == "zeitformat" {
             self.open_import(Some(0));
@@ -2289,7 +2472,12 @@ impl App {
                 }
             }
         }
-        let busy = self.chart.busy() || self.open.iter().any(|o| o.surface.as_ref().is_some_and(|s| s.progress().is_some()));
+        let busy = self.chart.busy()
+            || self.link.as_ref().is_some_and(Link::busy)
+            || self.inspect.as_ref().is_some_and(Inspect::busy)
+            || self.trials.as_ref().is_some_and(Trials::busy)
+            || self.report.as_ref().is_some_and(Report::busy)
+            || self.open.iter().any(|o| o.surface.as_ref().is_some_and(|s| s.progress().is_some()));
         if frames >= 90 && (!busy || mode == "beschaeftigt") && frames % 60 == 30 {
             self.request_image(ctx);
         }
@@ -2404,11 +2592,12 @@ impl eframe::App for App {
                 let Self { chart, open, .. } = self;
                 chart.side_panel(ui, &open.iter().map(|o| &o.doc).collect::<Vec<_>>(), dark)
             });
-            if let Some(Request::AddColumn { doc, name, unit, vals }) = req.inner {
+            if let Some(Request::AddColumn { doc, name, unit, vals, note }) = req.inner {
                 if let Some(i) = self.pos(doc) {
                     let d = &mut self.open[i].doc;
                     let n = d.view.n_cols();
                     d.put_column(n, false, &name, &unit, Some(&vals));
+                    d.note_last(1, &note);
                     self.say(format!("Spalte „{name}“ am Tabellenende angefügt. Speichern nicht vergessen."));
                 }
             }
@@ -2541,6 +2730,7 @@ mod tests {
         frame: eframe::Frame,
         time: f64,
         texts: Vec<(String, egui::Rect)>,
+        shapes: Vec<String>,
     }
 
     impl Run {
@@ -2549,7 +2739,7 @@ mod tests {
             files.iter().for_each(|f| app.open_path(f));
             let ctx = Context::default();
             kit::style(&ctx);
-            let mut r = Self { app, ctx, frame: eframe::Frame::_new_kittest(), time: 0.0, texts: vec![] };
+            let mut r = Self { app, ctx, frame: eframe::Frame::_new_kittest(), time: 0.0, texts: vec![], shapes: vec![] };
             let n = files.len();
             r.until(|a| a.open.len() == n && a.open.iter().all(|o| o.doc.ready()));
             r
@@ -2567,6 +2757,8 @@ mod tests {
             let Self { app, ctx, frame, .. } = self;
             let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
             out.textures_delta.clear();
+            let above = |s: &&egui::epaint::ClippedShape| s.shape.visual_bounding_rect().max.y < 770.0;
+            self.shapes = out.shapes.iter().filter(above).map(|s| format!("{:?}", s.shape)).collect();
             self.texts = out
                 .shapes
                 .iter()
@@ -2607,6 +2799,37 @@ mod tests {
             self.draw(vec![]);
         }
 
+        /// Alles Gezeichnete über der Statusleiste, ohne Maus darüber
+        fn picture(&mut self) -> Vec<String> {
+            self.draw(vec![egui::Event::PointerMoved(egui::pos2(640.0, 790.0))]);
+            self.until(|a| !a.chart.busy() && !a.open.iter().any(|o| o.surface.as_ref().is_some_and(|s| s.progress().is_some())));
+            // Einblendungen sind nach einer Sekunde fertig.
+            (0..20).for_each(|_| self.draw(vec![]));
+            self.shapes.clone()
+        }
+
+        /// Drückt auf eine Beschriftung und verlangt, dass danach etwas anders aussieht.
+        fn works(&mut self, text: &str) {
+            let before = self.picture();
+            self.press_seen(text);
+            assert!(self.picture() != before, "„{text}“ ändert nichts");
+        }
+
+        /// Öffnet ein Menü des Menübands und wählt einen Eintrag.
+        fn pick(&mut self, menu: &str, item: &str) {
+            let before = self.picture();
+            self.press_seen(menu);
+            self.press(item);
+            self.press_key(egui::Key::Escape);
+            assert!(self.picture() != before, "„{menu}“ → „{item}“ ändert nichts");
+        }
+
+        fn press_key(&mut self, key: egui::Key) {
+            let modifiers = Modifiers::NONE;
+            self.draw(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+            self.draw(vec![]);
+        }
+
         fn cell(&self, i: usize, r: u64, c: usize) -> String {
             self.app.open[i].doc.view.cell(r, c)
         }
@@ -2623,6 +2846,328 @@ mod tests {
         (t, files.to_vec())
     }
 
+    /// Ein Sensor mit 100 Hz und Zeit, eine Prüfmaschine mit 40 Hz ohne Zeit, 5 s später gestartet
+    fn sensor_and_machine() -> (tempfile::TempDir, Vec<PathBuf>) {
+        let t = tempfile::tempdir().unwrap();
+        let load = |t: f64| ((t - 10.0) / 30.0).clamp(0.0, 1.0).powf(1.5) - ((t - 50.0) / 12.0).clamp(0.0, 1.0);
+        let sensor = (0..8000).fold(String::from("Zeit;Dehnung\ns;\n"), |s, i| {
+            let t = f64::from(i) / 100.0;
+            s + &format!("{t:.2};{:.5}\n", 7.0 - 3.0 * load(t)).replace('.', ",")
+        });
+        let machine = (0..2600).fold(String::from("Last (N);Weg (mm)\n"), |s, i| {
+            let t = f64::from(i) / 40.0 + 5.0;
+            s + &format!("{:.4};{:.4}\n", 400.0 * load(t), t * 0.1).replace('.', ",")
+        });
+        let files = [("sensor.csv", sensor), ("maschine.csv", machine)].map(|(n, text)| {
+            let p = t.path().join(n);
+            std::fs::write(&p, text).unwrap();
+            p
+        });
+        (t, files.to_vec())
+    }
+
+    #[test]
+    fn dateien_verknuepfen() {
+        let (_t, files) = sensor_and_machine();
+        let mut r = Run::new(&files);
+        let at = |r: &Run, n: &str| r.app.open.iter().position(|o| o.doc.name == n).unwrap();
+        let (s, m) = (at(&r, "sensor.csv"), at(&r, "maschine.csv"));
+        let (sensor, machine) = (r.app.open[s].doc.id, r.app.open[m].doc.id);
+        // Auch von der Maschine aus ist die Datei mit Zeit das Ziel.
+        r.app.active = machine;
+        r.app.mode = Mode::Table;
+        r.press("Dateien\nverknüpfen");
+        assert_eq!(r.app.link.as_ref().map(|l| (l.target, l.source)), Some((sensor, machine)));
+        r.until(|a| a.link.as_ref().is_some_and(|l| l.hit.is_some() && !l.busy()));
+        let l = r.app.link.as_ref().unwrap();
+        assert!((1.0 / l.map.step - 40.0).abs() < 0.02 && (l.map.start - 5.0).abs() < 0.03, "{:?}", l.map);
+        assert!(l.hit.unwrap().r < -0.999);
+        let found = l.map;
+        // Jede Art der Zuordnung, dann zurück
+        r.press("Gleiche Dauer");
+        r.press("Ähnliches Signal");
+        r.until(|a| a.link.as_ref().is_some_and(|l| !l.busy()));
+        assert_eq!(r.app.link.as_ref().unwrap().map, found);
+        r.press("Extrapolieren");
+        r.press("Übernehmen");
+        r.until(|a| a.link.is_none());
+        r.until(|a| !a.chart.busy());
+        let d = &r.app.open[s].doc;
+        assert_eq!((d.view.n_cols(), d.view.col_name(2), d.view.col_unit(2)), (4, "Last".into(), "N".into()));
+        assert_eq!((d.view.col_name(3), d.view.col_unit(3)), ("Weg".into(), "mm".into()));
+        // Der Weg folgt der Zeit des Sensors, über die Maschine hinaus verlängert.
+        for row in [2, 1002, 4002, 7902] {
+            let v = d.view.cell_number(row, 3).unwrap();
+            assert!((v - (row - 2) as f64 / 1000.0).abs() < 0.02, "{row}: {v}");
+        }
+        let docs: Vec<&Document> = r.app.open.iter().map(|o| &o.doc).collect();
+        assert!(r.app.mode == Mode::Chart && r.app.chart.x_of(&docs, d) == Axis::Col(d.view.col_src(3)) && r.app.chart.has(sensor, d.view.col_src(1)));
+        assert!(!(0..2).any(|c| r.app.chart.has(machine, ColSrc::Orig(c))));
+        // Noch einmal ersetzt die Spalten, und ein Schritt nimmt beide zurück.
+        r.press("Aus anderer Datei …");
+        r.until(|a| a.link.as_ref().is_some_and(|l| l.hit.is_some() && !l.busy()));
+        r.press("Gleiche Dauer");
+        r.press("Übernehmen");
+        r.until(|a| a.link.is_none());
+        let d = &mut r.app.open[s].doc;
+        assert_eq!(d.view.n_cols(), 4);
+        d.undo();
+        d.undo();
+        assert_eq!(d.view.n_cols(), 2);
+        r.until(|a| !a.chart.busy());
+    }
+
+    /// Zwei Belastungen eines Sensors: Kraft auf und ab, Signal mit Hysterese
+    fn loads() -> (tempfile::TempDir, Run) {
+        let t = tempfile::tempdir().unwrap();
+        let files = [0.0, 0.5].map(|off| {
+            let p = t.path().join(format!("lauf{off}.csv"));
+            let text = (0..=1000).fold(String::from("Kraft [N];Signal [mV]\n"), |s, i| {
+                let x = f64::from(if i <= 500 { i } else { 1000 - i }) / 5.0;
+                let back = if i > 500 { 4.0 * (1.0 - ((x - 50.0) / 50.0).powi(2)) } else { 0.0 };
+                s + &format!("{x};{}\n", 10.0 + 2.0 * x + back + off).replace('.', ",")
+            });
+            std::fs::write(&p, text).unwrap();
+            p
+        });
+        let mut r = Run::new(&files);
+        let App { chart, open, .. } = &mut r.app;
+        let docs: Vec<&Document> = open.iter().map(|o| &o.doc).collect();
+        for d in &docs {
+            chart.set_x(&docs, d.id, Axis::Col(ColSrc::Orig(0)));
+            if !chart.has(d.id, ColSrc::Orig(1)) {
+                chart.toggle(&docs, d.id, 1);
+            }
+        }
+        r.app.mode = Mode::Chart;
+        r.until(|a| !a.chart.busy());
+        (t, r)
+    }
+
+    #[test]
+    fn kennlinie_und_mittelkurve() {
+        let (_t, mut r) = loads();
+        r.press("Mittel, Kennlinie");
+        r.until(|a| a.trials.as_ref().is_some_and(|t| !t.busy()));
+        r.press("Kennlinie");
+        r.until(|a| a.trials.as_ref().is_some_and(|t| t.line().is_some()));
+        let c = r.app.trials.as_ref().unwrap().line().unwrap().clone();
+        assert!(c.mean.curves == 2 && (c.slope - 2.0).abs() < 0.02 && (c.hysteresis.unwrap() - 2.0).abs() < 0.1, "{c:?}");
+        // Die Umrechnung kommt als Formel in die Tabelle und trifft die Kraft.
+        r.press("Umgerechnete Spalte anlegen");
+        assert!(r.app.mode == Mode::Table && r.app.trials.is_none());
+        let i = r.app.pos(r.app.active).unwrap();
+        r.until(|a| !a.open[i].doc.calc_pending() && a.open[i].calc.is_none());
+        let v = &r.app.open[i].doc.view;
+        assert_eq!((v.n_cols(), v.col_name(2)), (3, "Kraft aus Signal [N]".into()), "{}", v.col_name(2));
+        for row in [1, 251, 501, 900] {
+            let (x, y) = (v.cell_number(row, 0).unwrap(), v.cell_number(row, 2).unwrap());
+            assert!((x - y).abs() < 2.5, "{row}: {x} {y}");
+        }
+        // Die Mittelkurve wird eine eigene, ungespeicherte Tabelle.
+        r.app.mode = Mode::Chart;
+        r.until(|a| !a.chart.busy());
+        r.press("Mittel, Kennlinie");
+        r.until(|a| a.trials.as_ref().is_some_and(|t| !t.busy()));
+        r.press("Mittelkurve als Tabelle öffnen");
+        r.until(|a| a.open.iter().all(|o| o.doc.ready()));
+        let d = &r.app.open[2].doc;
+        assert!(r.app.open.len() == 3 && d.dirty() && d.made());
+        assert_eq!((d.view.n_data_rows(), d.view.n_cols(), d.view.col_name(5)), (500, 9, "Signal Rückweg [mV]".into()));
+        assert!((d.view.cell_number(250, 1).unwrap() - 110.0).abs() < 0.8, "{}", d.view.cell(250, 1));
+    }
+
+    #[test]
+    fn daten_pruefen_und_protokoll() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("sensor.csv");
+        let text = (0..2000).filter(|i| !(700..720).contains(i)).fold(String::from("Zeit [s];Gut;Haengt\n"), |s, i| {
+            let y = (f64::from(i) * 0.01).sin();
+            let h = if (1000..1300).contains(&i) { 0.5 } else { y };
+            s + &format!("{};{y};{h}\n", f64::from(i) / 100.0).replace('.', ",")
+        });
+        std::fs::write(&p, text).unwrap();
+        let mut r = Run::new(&[p]);
+        r.app.mode = Mode::Table;
+        r.press("Daten\nprüfen");
+        r.until(|a| a.inspect.as_ref().is_some_and(|w| w.result().is_some()));
+        assert_eq!(r.app.inspect.as_ref().unwrap().result(), Some((3, 1, 1)));
+        r.press("Zeigen");
+        assert!(r.app.inspect.is_none() && r.app.open[0].table.cursor == (700, 0), "{:?}", r.app.open[0].table.cursor);
+        r.press("Daten\nprüfen");
+        r.until(|a| a.inspect.as_ref().is_some_and(|w| w.result().is_some()));
+        r.press("Befund als Tabelle öffnen");
+        r.until(|a| a.open.len() == 2 && a.open[1].doc.ready());
+        assert_eq!((r.app.open[1].doc.view.n_data_rows(), r.cell(1, 3, 0)), (3, "Haengt".into()));
+        // Das Protokoll nennt Prüfsumme und jeden Schritt.
+        r.app.open[0].doc.add_formula_col(3, "Doppelt", "", "[Gut] * 2").unwrap();
+        r.app.report = Some(Report::new());
+        r.draw(vec![]);
+        r.until(|a| a.report.as_ref().is_some_and(|w| !w.busy()));
+        let docs: Vec<&Document> = r.app.open.iter().map(|o| &o.doc).collect();
+        let text = r.app.report.as_ref().unwrap().text(&docs, &r.app.chart.describe(&docs));
+        let sum = text.lines().find_map(|l| l.strip_prefix("- SHA-256: ")).unwrap();
+        assert!(sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()), "{sum}");
+        assert!(text.contains("Spalte D „Doppelt“: Formel") && text.contains("Ergebnis einer Auswertung"), "{text}");
+    }
+
+    /// Auch lange Zeitangaben machen das Fenster nicht breiter als den Bildschirm.
+    #[test]
+    fn einlesen_passt_auf_den_bildschirm() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("zeit.csv");
+        let text = (0..50).fold(String::from("Ein ziemlich langer Name für die Zeit;Wert\n"), |s, i| s + &format!("12.12.2026 08:00:{:02},000;{i}\n", i % 60));
+        std::fs::write(&p, text).unwrap();
+        let mut r = Run::new(&[p]);
+        r.app.mode = Mode::Table;
+        r.press("Einlesen");
+        for _ in 0..8 {
+            r.draw(vec![]);
+        }
+        r.picture();
+        let b = r.texts.iter().rfind(|t| t.0 == "Anwenden").expect("Anwenden fehlt").1;
+        let c = r.texts.iter().find(|t| t.0.starts_with("Trennzeichen")).expect("Trennzeichen fehlt").1;
+        assert!(b.right() < 1280.0 && c.left() > 0.0, "{b:?} {c:?}");
+    }
+
+    /// Jedes Ankreuzfeld erklärt sich beim Überfahren, auch ein gesperrtes.
+    #[test]
+    fn ankreuzfelder_erklaeren_sich() {
+        let (_t, mut r) = drawn();
+        let hover = |r: &mut Run, text: &str, hint: &str| {
+            (0..3).for_each(|_| r.draw(vec![]));
+            let at = r.texts.iter().filter(|t| t.0 == text).min_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x)).unwrap_or_else(|| panic!("„{text}“ fehlt")).1.center();
+            (0..30).for_each(|k| r.draw(if k < 2 { vec![egui::Event::PointerMoved(at + egui::vec2(k as f32, 0.0))] } else { vec![] }));
+            assert!(r.texts.iter().any(|t| t.0.contains(hint)), "„{text}“ ohne Erklärung");
+        };
+        hover(&mut r, "Kraft", "Zeichnet diese Spalte als Kurve");
+        r.app.mode = Mode::Table;
+        r.app.open_export();
+        hover(&mut r, "Zeilen vor der Tabelle mitschreiben", "Angaben über der Tabelle");
+        r.app.export.as_mut().unwrap().opts.enc = Enc::Cp1252;
+        hover(&mut r, "Für Excel kennzeichnen (BOM)", "Nur bei UTF-8 nötig");
+        // Kein Feld umgeht den Hinweis.
+        for f in std::fs::read_dir("src/ui").unwrap().chain(std::fs::read_dir("src/ui/chart").unwrap()).chain(std::fs::read_dir("src/ui/surface").unwrap()) {
+            let p = f.unwrap().path();
+            if p.extension().is_some_and(|e| e == "rs") && !p.ends_with("kit.rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                assert!(!text.contains(concat!("ui.check", "box(")) && !text.contains(concat!("Checkbox::", "new(")), "{p:?}");
+            }
+        }
+    }
+
+    /// Tauschen, andere Datei schließen und von Hand eintragen, ohne dass etwas hängen bleibt
+    #[test]
+    fn verknuepfen_tauschen_und_abbrechen() {
+        let (_t, files) = sensor_and_machine();
+        let mut r = Run::new(&files);
+        r.app.mode = Mode::Table;
+        r.press("Dateien\nverknüpfen");
+        let (a, b) = r.app.link.as_ref().map(|l| (l.target, l.source)).unwrap();
+        r.press("⇄  Ziel und Quelle tauschen");
+        let l = r.app.link.as_ref().unwrap();
+        assert!((l.target, l.source) == (b, a) && !l.search);
+        r.until(|a| a.link.as_ref().is_some_and(|l| !l.busy()));
+        r.press("Von Hand");
+        r.app.close(a);
+        (0..3).for_each(|_| r.draw(vec![]));
+        assert!(r.app.link.is_none() && r.app.open.len() == 1);
+    }
+
+    /// Zeichnet die Spalte „Kraft“ beider Dateien.
+    fn drawn() -> (tempfile::TempDir, Run) {
+        let (t, files) = two_files();
+        let mut r = Run::new(&files);
+        r.app.mode = Mode::Chart;
+        let App { chart, open, .. } = &mut r.app;
+        let docs: Vec<&Document> = open.iter().map(|o| &o.doc).collect();
+        docs.iter().for_each(|d| drop(chart.toggle(&docs, d.id, 1)));
+        r.until(|a| !a.chart.busy());
+        (t, r)
+    }
+
+    /// Jeder Befehl im Menüband des Diagramms bewirkt etwas.
+    #[test]
+    fn menueband_diagramm() {
+        let (_t, mut r) = drawn();
+        for t in ["Punkte", "Balken", "Histogramm", "Spektrum", "Linie", "Messpunkte", "Je Einheit", "Je Spalte", "Ein Bild"] {
+            // Beide Kurven haben dieselbe Spalte und Einheit: Hier ändert sich nur der Schalter.
+            r.works(t);
+        }
+        for (menu, item) in [("Achsen\n⏷", "Je Kurve"), ("Achsen\n⏷", "Je Datei"), ("Achsen\n⏷", "Je Einheit"), ("Optionen ⏷", "Nur X"), ("Optionen ⏷", "Frei")] {
+            r.pick(menu, item);
+        }
+        for t in ["Ausschnitt", "Ausschnitt", "Tabelle", "Verschieben", "Verschieben", "Messen", "Punkte löschen"] {
+            // „Tabelle“ heißt auch der Reiter; gemeint ist der Befehl, der zuletzt gezeichnet ist.
+            r.works(t);
+        }
+        // So heißt auch der Bereich in der Seitenleiste; gemeint ist der Befehl.
+        r.picture();
+        r.texts.retain(|t| t.1.bottom() < 130.0);
+        r.press_seen("Punkte löschen");
+        assert!(r.app.chart.tool().is_none());
+        // Das geteilte Fenster wieder schließen
+        r.app.split = false;
+        for t in ["Nullabgleich", "Nullabgleich", "Best-Fit …", "Abbrechen"] {
+            r.works(t);
+        }
+        r.app.chart.series.iter_mut().for_each(|s| s.steps.clear());
+        for (name, _) in crate::dsp::Step::ALL {
+            let n = r.app.chart.series[0].steps.len();
+            r.picture();
+            r.press_seen("Filter ⏷");
+            r.press(name);
+            assert!(r.app.chart.series.iter().any(|s| s.steps.len() == n + 1), "{name}");
+            r.app.chart.series.iter_mut().for_each(|s| s.steps.clear());
+        }
+    }
+
+    #[test]
+    fn best_fit_im_fenster_und_zurueck() {
+        let (_t, mut r) = drawn();
+        r.app.chart.fit_opts.scale = true;
+        r.works("Best-Fit …");
+        r.until(|a| !a.chart.busy());
+        r.press("Anwenden");
+        // Welche Datei zuerst geladen und damit Bezug ist, steht nicht fest.
+        let fitted = r.app.chart.series[1].factor;
+        assert!((fitted - 0.5).abs() < 0.01 || (fitted - 2.0).abs() < 0.01, "{fitted}");
+        // Im Menüband gibt es zwei: Der linke geht schrittweise, der rechte nimmt alles zurück.
+        r.picture();
+        r.texts.retain(|t| t.1.left() > 600.0);
+        r.press_seen("Rückgängig");
+        assert_eq!(r.app.chart.series[1].factor, 1.0);
+        assert!(!r.app.chart.displaced());
+        r.picture();
+        r.texts.retain(|t| t.1.left() < 600.0);
+        r.press_seen("Rückgängig");
+        assert_eq!(r.app.chart.series[1].factor, fitted);
+    }
+
+    #[test]
+    fn menueband_tabelle_und_heatmap() {
+        let (_t, files) = two_files();
+        let mut r = Run::new(&files);
+        for t in ["Einlesen", "Abbrechen", "Export", "Abbrechen", "Suchen", "Berechnete\nSpalte", "Abbrechen", "Spalte\nfiltern", "Abbrechen"] {
+            r.works(t);
+        }
+        r.app.find.open = false;
+        for (_, n) in SUMMARIES {
+            r.pick("Kennwert-\nzeile ⏷", n);
+        }
+        r.works("Als\nDiagramm");
+        for mode in [Mode::Heatmap, Mode::Solid] {
+            r.app.mode = mode;
+            r.until(|a| a.open.iter().any(|o| o.surface.is_some()));
+            let own: &[&str] = if mode == Mode::Solid { &["Oben", "Vorne", "Seite", "Schräg"] } else { &["Gleicher\nMaßstab", "Gleicher\nMaßstab"] };
+            for t in own.iter().copied().chain(["Alle Profile\nladen", "Minimum", "Maximum", "Abweichung", "Ebene", "Aus", "Ausreißer\nentfernen"]) {
+                r.works(t);
+            }
+            r.press_key(egui::Key::Escape);
+            r.app.open.iter_mut().for_each(|o| o.surface = None);
+        }
+    }
+
     /// Im Diagramm markierte Punkte verschwinden aus beiden Tabellen und kommen gemeinsam zurück.
     #[test]
     fn punkte_in_zwei_dateien_loeschen() {
@@ -2637,7 +3182,7 @@ mod tests {
         r.until(|a| !a.chart.busy());
         r.press("Punkte");
         r.until(|a| !a.chart.busy());
-        r.press("Punkte\nlöschen");
+        r.press("Punkte löschen");
         assert_eq!(r.app.chart.tool(), Some(super::super::chart::Tool::Erase));
         for rows in [false, true] {
             r.app.chart.mark_rows(&[3, 4, 9]);
@@ -2839,7 +3384,7 @@ mod abort_tests {
 
         // Die vorderste Arbeit endet zuerst, die übrige läuft weiter.
         let job = endless(None);
-        app.computing.push(Computing { doc: id, rev: 0, at: 0, replace: false, name: "N".into(), unit: String::new(), job });
+        app.computing.push(Computing { doc: id, rev: 0, at: 0, replace: false, name: "N".into(), unit: String::new(), note: String::new(), job });
         run(&mut app, &ctx, true, |_| true);
         assert!(app.computing.is_empty() && app.find.job.is_some());
         run(&mut app, &ctx, true, |_| true);

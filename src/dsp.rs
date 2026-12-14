@@ -38,6 +38,11 @@ impl Area {
 
 /// Anzahl und Mittelwert der ausgewählten Messwerte. Mehrfach gewählte zählen einmal.
 pub fn picked(x: &[f64], y: &[f64], areas: &[Area]) -> Option<(usize, f64)> {
+    picked_at(x, y, areas).map(|(n, [_, m])| (n, m))
+}
+
+/// Wie `picked`, mit den Mittelwerten in X und Y
+fn picked_at(x: &[f64], y: &[f64], areas: &[Area]) -> Option<(usize, [f64; 2])> {
     let ok = |i: &usize| x[*i].is_finite() && y[*i].is_finite();
     let len = x.len().min(y.len());
     let (points, frames): (Vec<&Area>, Vec<&Area>) = areas.iter().partition(|a| a.is_point());
@@ -56,10 +61,16 @@ pub fn picked(x: &[f64], y: &[f64], areas: &[Area]) -> Option<(usize, f64)> {
             x[i] >= lo && x[i] <= hi && a.y.is_none_or(|[p, q]| y[i] >= p && y[i] <= q)
         })
     };
-    // Laufender Mittelwert, damit große Nullpunkte keine Stellen kosten
-    let mean = |(n, m): (usize, f64), i: usize| (n + 1, m + (y[i] - m) / (n + 1) as f64);
-    let (n, m) = (0..len).filter(ok).filter(|&i| inside(i) || single.contains(&i)).fold((0, 0.0), mean);
+    let (n, m) = mean_at(x, y, (0..len).filter(ok).filter(|&i| inside(i) || single.contains(&i)));
     (n > 0).then_some((n, m))
+}
+
+/// Anzahl und laufender Mittelwert in X und Y, damit große Nullpunkte keine Stellen kosten
+fn mean_at(x: &[f64], y: &[f64], at: impl Iterator<Item = usize>) -> (usize, [f64; 2]) {
+    at.fold((0, [0.0; 2]), |(n, m), i| {
+        let k = (n + 1) as f64;
+        (n + 1, [m[0] + (x[i] - m[0]) / k, m[1] + (y[i] - m[1]) / k])
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -167,6 +178,26 @@ impl Step {
         Self::ALL.iter().find(|(_, s)| same(s)).map_or("", |(n, _)| n)
     }
 
+    /// Name mit allen Einstellungen, fürs Protokoll
+    pub fn describe(&self) -> String {
+        let with = match self {
+            Step::Zero(ZeroRef::FirstN(n)) => format!("Mittel der ersten {n} Werte"),
+            Step::Zero(ZeroRef::Areas(l)) => format!("Mittel aus {} ausgewählten Bereichen", l.len()),
+            Step::Zero(ZeroRef::Mean) => "Mittelwert".into(),
+            Step::Zero(ZeroRef::Min) => "Minimum".into(),
+            Step::MovingAvg(n) | Step::Median(n) | Step::Rms(n) => format!("Fenster {n} Werte"),
+            Step::SavGol { window, order } => format!("Fenster {window} Werte, Ordnung {order}"),
+            Step::Lowpass { hz, order } | Step::Highpass { hz, order } => format!("{hz} Hz, Ordnung {order}"),
+            Step::Bandpass { lo, hi, order } | Step::Bandstop { lo, hi, order } => format!("{lo} bis {hi} Hz, Ordnung {order}"),
+            Step::Exponential(a) => format!("Gewicht {a}"),
+            Step::Hampel { window, sigma } => format!("Fenster {window} Werte, Schwelle {sigma} Streuungen"),
+            Step::Scale { factor, offset } => format!("Faktor {factor}, Versatz {offset}"),
+            Step::Connect(n) => format!("bis {n} Werte"),
+            Step::Abs | Step::Normalize | Step::Detrend | Step::Derivative | Step::Integral => return self.name().into(),
+        };
+        format!("{} ({with})", self.name())
+    }
+
     pub fn needs_rate(&self) -> bool {
         matches!(self, Step::Lowpass { .. } | Step::Highpass { .. } | Step::Bandpass { .. } | Step::Bandstop { .. })
     }
@@ -191,10 +222,25 @@ pub fn apply(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64) -> Result<(
 
 /// Wie `apply`, meldet aber jeden fertigen Schritt.
 pub fn apply_in(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64, p: &Progress) -> Result<(), String> {
+    apply_zero(x, y, steps, rate, p).map(|_| ())
+}
+
+/// Der letzte Nullabgleich, der wirkt; ohne gewählte Werte wirkt er nicht.
+pub fn last_zero(steps: &[Step]) -> Option<&ZeroRef> {
+    steps.iter().rev().find_map(|s| match s {
+        Step::Zero(ZeroRef::Areas(a)) if a.is_empty() => None,
+        Step::Zero(z) => Some(z),
+        _ => None,
+    })
+}
+
+/// Wie `apply_in`. Liefert, wo in X der letzte Nullabgleich seine Werte hat: Dort liegt die Null der Kurve.
+pub fn apply_zero(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64, p: &Progress) -> Result<Option<f64>, String> {
+    let mut zero = None;
     p.total.fetch_add(steps.len() as u64, Relaxed);
     let mut gaps: Vec<bool> = y.iter().map(|v| !v.is_finite()).collect();
     if steps.is_empty() || !fill_gaps(y) {
-        return Ok(());
+        return Ok(None);
     }
     for s in steps {
         if p.cancelled() {
@@ -202,24 +248,34 @@ pub fn apply_in(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64, p: &Prog
         }
         match s.clone() {
             Step::Zero(r) => {
+                // Für die Höhe zählt auch ein Wert ohne lesbares X, für den Ort der Null nicht.
                 let pick = |sel: &dyn Fn(usize) -> bool| {
-                    let (s, n) = y.iter().enumerate().filter(|(i, _)| !gaps[*i] && sel(*i)).fold((0.0, 0usize), |(s, n), (_, v)| (s + v, n + 1));
-                    if n > 0 { Ok(s / n as f64) } else { Err("Nullabgleich: keine Werte im Bereich".to_owned()) }
+                    let at = || (0..y.len()).filter(|i| !gaps[*i] && sel(*i));
+                    let (n, m) = mean_at(y, y, at());
+                    let place = mean_at(x, y, at().filter(|i| x.get(*i).is_some_and(|x| x.is_finite())));
+                    if n > 0 { Ok([if place.0 > 0 { place.1[0] } else { f64::NAN }, m[1]]) } else { Err("Nullabgleich: keine Werte im Bereich".to_owned()) }
                 };
-                let z = match r {
+                let none = matches!(&r, ZeroRef::Areas(a) if a.is_empty());
+                let [at, z] = match r {
                     ZeroRef::FirstN(n) => {
                         let first = gaps.iter().position(|g| !g).unwrap_or(0);
                         pick(&|i| i < first + n.max(1))?
                     }
-                    ZeroRef::Areas(list) if list.is_empty() => 0.0,
+                    ZeroRef::Areas(list) if list.is_empty() => [0.0; 2],
                     ZeroRef::Areas(list) => {
                         // Überbrückte Lücken sind keine Messwerte.
                         let real: Vec<f64> = y.iter().zip(&gaps).map(|(v, g)| if *g { f64::NAN } else { *v }).collect();
-                        picked(x, &real, &list).ok_or("Nullabgleich: In den gewählten Bereichen liegen keine Messwerte")?.1
+                        picked_at(x, &real, &list).ok_or("Nullabgleich: In den gewählten Bereichen liegen keine Messwerte")?.1
                     }
                     ZeroRef::Mean => pick(&|_| true)?,
-                    ZeroRef::Min => y.iter().copied().fold(f64::INFINITY, f64::min),
+                    ZeroRef::Min => {
+                        let low = (0..y.len()).min_by(|a, b| y[*a].total_cmp(&y[*b])).unwrap_or(0);
+                        [x.get(low).copied().unwrap_or(f64::NAN), y[low]]
+                    }
                 };
+                if !none {
+                    zero = Some(at).filter(|x| x.is_finite());
+                }
                 y.iter_mut().for_each(|v| *v -= z);
             }
             Step::MovingAvg(n) => *y = moving_avg(y, n),
@@ -307,7 +363,7 @@ pub fn apply_in(x: &[f64], y: &mut Vec<f64>, steps: &[Step], rate: f64, p: &Prog
             *v = f64::NAN;
         }
     }
-    Ok(())
+    Ok(zero)
 }
 
 /// Fensterfunktion: blendet die Enden jedes Abschnitts aus, damit Frequenzen nicht verschmieren.

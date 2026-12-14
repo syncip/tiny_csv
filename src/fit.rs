@@ -107,6 +107,8 @@ struct Pair {
     /// Rauschen von `a` als Varianz
     noise: f64,
     window: (f64, f64),
+    /// Um diesen Abstand von `x0` dreht die Neigung, wenn die Höhe fest ist.
+    pivot: f64,
     /// Mindestzahl gemeinsamer Punkte je Punkt von `b`
     share: f64,
 }
@@ -119,7 +121,11 @@ struct Common {
     a: Vec<f64>,
     /// Um so viel dämpft das Interpolieren das Rauschen; ohne Ausgleich lägen halbe Schritte scheinbar besser.
     damp: f64,
+    pivot: f64,
 }
+
+/// Festgehaltene Höhe: Bei diesem X von `b` liegt die Null der Kurve auf dieser Höhe im Diagramm.
+pub type Hold = Option<(f64, f64)>;
 
 type Line = [f64; 3];
 
@@ -129,7 +135,7 @@ impl Pair {
         let sorted = self.bx.windows(2).all(|w| w[0] <= w[1]);
         let range = if sorted { self.bx.partition_point(|x| x + dx < lo)..self.bx.partition_point(|x| x + dx <= hi) } else { 0..self.bx.len() };
         let step = (range.len() / most).max(1);
-        let mut c = Common::default();
+        let mut c = Common { pivot: self.pivot, ..Default::default() };
         for i in range.step_by(step) {
             let at = self.bx[i] + dx;
             if !(at >= lo && at <= hi) {
@@ -229,8 +235,8 @@ impl Common {
     fn weighted(&self, o: &Options, dy: f64, w: &[f64]) -> Line {
         let sum: f64 = w.iter().sum::<f64>().max(1e-300);
         let mean = |v: &dyn Fn(usize) -> f64| (0..w.len()).map(|i| w[i] * v(i)).sum::<f64>() / sum;
-        // Ohne freie Höhe geht die Gerade durch den festen Versatz statt durch den Schwerpunkt.
-        let (mb, mx, ma) = if o.y { (mean(&|i| self.b[i]), mean(&|i| self.x[i]), mean(&|i| self.a[i])) } else { (0.0, 0.0, dy) };
+        // Ohne freie Höhe geht die Gerade am Drehpunkt durch den festen Versatz statt durch den Schwerpunkt.
+        let (mb, mx, ma) = if o.y { (mean(&|i| self.b[i]), mean(&|i| self.x[i]), mean(&|i| self.a[i])) } else { (0.0, self.pivot, dy) };
         let (b, x, a) = (|i: usize| self.b[i] - mb, |i: usize| self.x[i] - mx, |i: usize| self.a[i] - ma);
         let (bb, xx, bx) = (mean(&|i| b(i) * b(i)), mean(&|i| x(i) * x(i)), mean(&|i| b(i) * x(i)));
         let (ab, ax) = (mean(&|i| a(i) * b(i)), mean(&|i| a(i) * x(i)));
@@ -243,7 +249,7 @@ impl Common {
         } else if o.tilt && xx > 0.0 {
             m = (ax - bx) / xx;
         }
-        [f, if o.y { ma - f * mb - m * mx } else { dy }, m]
+        [f, ma - f * mb - m * mx, m]
     }
 }
 
@@ -264,6 +270,20 @@ fn correlation(a: &[f64], b: &[f64]) -> f64 {
 
 /// Legt `b` auf `a`. `start` ist die jetzige Verschiebung von `b`, `window` der X-Bereich von `a`, der zählt.
 pub fn fit(a: (&[f64], &[f64]), b: (&[f64], &[f64]), start: [f64; 2], window: Option<(f64, f64)>, o: &Options) -> Result<Fit, String> {
+    fit_held(a, b, start, window, o, None)
+}
+
+/// Wie `fit`, mit `hold` bleibt aber die Null von `b` auf fester Höhe: Nur X, Faktor und Neigung sind frei.
+pub fn fit_held(
+    a: (&[f64], &[f64]),
+    b: (&[f64], &[f64]),
+    start: [f64; 2],
+    window: Option<(f64, f64)>,
+    o: &Options,
+    hold: Hold,
+) -> Result<Fit, String> {
+    let o = &Options { y: o.y && hold.is_none(), ..*o };
+    let height = hold.map_or(start[1], |h| h.1);
     let clean = |(x, y): (&[f64], &[f64])| -> (Vec<f64>, Vec<f64>) {
         x.iter().zip(y).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (*x, *y)).unzip()
     };
@@ -292,15 +312,16 @@ pub fn fit(a: (&[f64], &[f64]), b: (&[f64], &[f64]), start: [f64; 2], window: Op
     let mut bend: Vec<f64> = ay.windows(3).step_by((ay.len() / 20_000).max(1)).map(|w| (w[0] - 2.0 * w[1] + w[2]).abs()).collect();
     let k = bend.len() / 2;
     let noise = (*bend.select_nth_unstable_by(k, f64::total_cmp).1 * 1.4826).powi(2) / 6.0;
-    let p = Pair { x0: origin(b.0), ax, ay, bx, by, noise, window, share };
+    let x0 = origin(b.0);
+    let p = Pair { x0, ax, ay, bx, by, noise, window, share, pivot: hold.map_or(0.0, |h| h.0 - x0) };
 
     let mut dx = start[0];
     if o.x {
         let short = la.min(lb);
-        let mut best = p.search(start[0], short * 0.05, o, start[1]);
+        let mut best = p.search(start[0], short * 0.05, o, height);
         if o.wide {
             if let Some(far) = align_x(&p.ax[inside.clone()], &p.ay[inside], &p.bx, &p.by) {
-                let other = p.search(far, short * 0.02, o, start[1]);
+                let other = p.search(far, short * 0.02, o, height);
                 if other.0 < best.0 {
                     best = other;
                 }
@@ -315,14 +336,14 @@ pub fn fit(a: (&[f64], &[f64]), b: (&[f64], &[f64]), start: [f64; 2], window: Op
     if c.x.is_empty() {
         return Err("Die Kurven überlappen sich in X nicht.".into());
     }
-    let mut l = c.solve(o, start[1]);
+    let mut l = c.solve(o, height);
     let weak = o.scale && (!l[0].is_finite() || l[0] == 0.0 || correlation(&c.a, &c.b).abs() < 0.3);
     if weak {
         // Bei reinem Rauschen ginge der Faktor gegen null und die Kurve würde flach.
-        return fit(a, b, start, Some(window), &Options { scale: false, ..*o }).map(|f| Fit { weak: true, ..f });
+        return fit_held(a, b, start, Some(window), &Options { scale: false, ..*o }, hold).map(|f| Fit { weak: true, ..f });
     }
     if !o.y && !o.scale && !o.tilt {
-        l = [1.0, start[1], 0.0];
+        l = [1.0, height, 0.0];
     }
     let was = p.common(start[0], 200_000);
     let model: Vec<f64> = (0..c.x.len()).map(|i| l[0] * c.b[i] + l[1] + l[2] * c.x[i]).collect();
@@ -375,9 +396,11 @@ fn middle(curves: &[(Vec<f64>, Vec<f64>)], window: (f64, f64), median: bool) -> 
 
 /// Legt beliebig viele Kurven aufeinander, ohne dass eine als Bezug liegen bleibt: Alle rücken an ihren
 /// gemeinsamen Verlauf. Im Mittel bleiben Lage, Höhe, Faktor und Neigung unverändert.
+/// Kurven mit `zeros` (X ihrer Null) bleiben mit ihrer Null auf der Höhe 0, und die übrigen richten sich danach.
 pub fn together(
     curves: &[(&[f64], &[f64])],
     start: &[[f64; 2]],
+    zeros: &[Option<f64>],
     window: Option<(f64, f64)>,
     o: &Options,
     p: &Progress,
@@ -393,7 +416,8 @@ pub fn together(
         let pieces: Vec<_> = curves.iter().zip(start).map(piece).collect();
         let part: Vec<(&[f64], &[f64])> = pieces.iter().flatten().map(|c| (&c.0[..], &c.1[..])).collect();
         let at: Vec<[f64; 2]> = pieces.iter().zip(start).filter(|p| p.0.is_some()).map(|p| *p.1).collect();
-        let mut found = together(&part, &at, window, o, p).into_iter();
+        let held: Vec<Option<f64>> = pieces.iter().zip(zeros).filter(|p| p.0.is_some()).map(|p| *p.1).collect();
+        let mut found = together(&part, &at, &held, window, o, p).into_iter();
         let back = |(c, piece): (&(&[f64], &[f64]), &Option<(Vec<f64>, Vec<f64>)>)| {
             let Some(q) = piece else { return Some(Err(NO_PASS.to_owned())) };
             // Die Neigung dreht um das erste X; das ist beim Stück ein anderes.
@@ -401,7 +425,6 @@ pub fn together(
         };
         return curves.iter().zip(&pieces).map_while(back).collect();
     }
-    type Item<'a> = ((&'a [f64], &'a [f64]), [f64; 2], Result<Fit, String>);
     let win = window.unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
     let still = Options { x: false, y: false, scale: false, tilt: false, robust: false, wide: false };
     let here = |s: [f64; 2]| Fit { dx: s[0], dy: s[1], factor: 1.0, tilt: 0.0, before: None, after: 0.0, r: 0.0, n: 0, weak: false, cut: false };
@@ -413,12 +436,13 @@ pub fn together(
         let y = bent(c, f);
         c.0.iter().zip(&y).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (x + f.dx, y + f.dy)).unzip()
     };
-    let mut list: Vec<Item<'_>> = curves.iter().zip(start).map(|(c, s)| (*c, *s, Ok(here(*s)))).collect();
+    let mut list: Vec<Item<'_>> =
+        curves.iter().zip(start).zip(zeros).map(|((c, s), z)| (*c, *s, *z, Ok(here([s[0], if z.is_some() { 0.0 } else { s[1] }])))).collect();
     p.total.store((list.len() * (ROUNDS + 1)) as u64, std::sync::atomic::Ordering::Relaxed);
     // Zuerst grob auf die erste Kurve, danach mehrfach an den gemeinsamen Verlauf
-    let mut target = list.first().map(|l| placed(l.0, &here(l.1))).unwrap_or_default();
+    let mut target = list.first().and_then(|l| Some(placed(l.0, l.3.as_ref().ok()?))).unwrap_or_default();
     for round in 0..=ROUNDS {
-        for (k, (c, _, f)) in list.iter_mut().enumerate() {
+        for (k, (c, _, z, f)) in list.iter_mut().enumerate() {
             if p.cancelled() {
                 return vec![];
             }
@@ -429,22 +453,22 @@ pub fn together(
             if let Ok(at) = f {
                 // Nach der ersten Runde liegen alle schon fast richtig.
                 let o = Options { wide: o.wide && round == 0, ..*o };
-                *f = fit((&target.0, &target.1), *c, [at.dx, at.dy], Some(win), &o);
+                *f = fit_held((&target.0, &target.1), *c, [at.dx, at.dy], Some(win), &o, z.map(|z| (z, 0.0)));
             }
         }
         level(&mut list);
-        let all: Vec<_> = list.iter().filter_map(|l| Some(placed(l.0, l.2.as_ref().ok()?))).filter(|c| c.0.len() > 2 && rising(&c.0)).collect();
+        let all: Vec<_> = list.iter().filter_map(|l| Some(placed(l.0, l.3.as_ref().ok()?))).filter(|c| c.0.len() > 2 && rising(&c.0)).collect();
         if all.len() < 2 {
-            return list.into_iter().map(|l| l.2.and(Err("Es bleiben keine zwei Kurven, die sich überlappen.".into()))).collect();
+            return list.into_iter().map(|l| l.3.and(Err("Es bleiben keine zwei Kurven, die sich überlappen.".into()))).collect();
         }
         target = middle(&all, win, o.robust);
         if target.0.len() < 3 {
-            return list.into_iter().map(|l| l.2.and(Err("Die Kurven überlappen sich in X zu wenig.".into()))).collect();
+            return list.into_iter().map(|l| l.3.and(Err("Die Kurven überlappen sich in X zu wenig.".into()))).collect();
         }
     }
     let rest = |c: (&[f64], &[f64]), at: [f64; 2]| fit((&target.0, &target.1), c, at, Some(win), &still);
     list.into_iter()
-        .map(|(c, s, f)| {
+        .map(|(c, s, _, f)| {
             let f = f?;
             let now = rest((c.0, &bent(c, &f)), [f.dx, f.dy])?;
             Ok(Fit { before: rest(c, s).ok().map(|b| b.after), after: now.after, r: now.r, n: now.n, ..f })
@@ -452,9 +476,14 @@ pub fn together(
         .collect()
 }
 
+/// Kurve, Lage vorher, X ihrer Null, falls sie festgehalten wird, und Ergebnis
+type Item<'a> = ((&'a [f64], &'a [f64]), [f64; 2], Option<f64>, Result<Fit, String>);
+
 /// Nimmt heraus, was allen Kurven gemeinsam ist. Sonst wanderte der ganze Stapel oder schrumpfte auf null.
-fn level(list: &mut [((&[f64], &[f64]), [f64; 2], Result<Fit, String>)]) {
-    let mut on: Vec<(f64, [f64; 2], &mut Fit)> = list.iter_mut().filter_map(|(c, s, f)| Some((origin(c.0), *s, f.as_mut().ok()?))).collect();
+fn level(list: &mut [Item<'_>]) {
+    let held = list.iter().any(|l| l.2.is_some() && l.3.is_ok());
+    let zeros: Vec<Option<f64>> = list.iter().filter(|l| l.3.is_ok()).map(|l| l.2).collect();
+    let mut on: Vec<(f64, [f64; 2], &mut Fit)> = list.iter_mut().filter_map(|(c, s, _, f)| Some((origin(c.0), *s, f.as_mut().ok()?))).collect();
     let n = on.len().max(1) as f64;
     let tilt = on.iter().map(|l| l.2.tilt).sum::<f64>() / n;
     let factor = (on.iter().map(|l| l.2.factor.abs().max(1e-300).ln()).sum::<f64>() / n).exp();
@@ -465,8 +494,14 @@ fn level(list: &mut [((&[f64], &[f64]), [f64; 2], Result<Fit, String>)]) {
         f.factor /= factor;
     }
     let dx = on.iter().map(|l| l.2.dx - l.1[0]).sum::<f64>() / n;
-    let dy = on.iter().map(|l| l.2.dy - l.1[1]).sum::<f64>() / n;
+    // Festgehaltene Kurven geben die Höhe vor.
+    let dy = if held { 0.0 } else { on.iter().map(|l| l.2.dy - l.1[1]).sum::<f64>() / n };
     on.iter_mut().for_each(|l| (l.2.dx, l.2.dy) = (l.2.dx - dx, l.2.dy - dy));
+    for ((x0, _, f), z) in on.iter_mut().zip(zeros) {
+        if let Some(z) = z {
+            f.dy = -f.tilt * (z - *x0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -516,6 +551,38 @@ mod tests {
         assert_eq!(f.dy, 0.0);
     }
 
+    /// Abgeglichene Kurven bleiben auf ihrer Null, auch wenn eine andere Höhe besser passte.
+    #[test]
+    fn null_bleibt_liegen() {
+        let x: Vec<f64> = (0..1500).map(|i| i as f64 * 0.013).collect();
+        let a: Vec<f64> = x.iter().map(|x| shape(*x)).collect();
+        let b: Vec<f64> = x.iter().map(|x| shape(x + 1.5) / 1.3 + 0.8 + 0.05 * x).collect();
+        let free = fit((&x, &a), (&x, &b), [0.0; 2], None, &Options::default()).unwrap();
+        assert!(free.dy.abs() > 0.3, "{free:?}");
+        for (scale, tilt) in [(false, false), (true, false), (false, true), (true, true)] {
+            let o = Options { scale, tilt, ..Default::default() };
+            let f = fit_held((&x, &a), (&x, &b), [0.0, 9.0], None, &o, Some((6.0, 2.0))).unwrap();
+            near(f.dy + f.tilt * 6.0, 2.0, 1e-9);
+            assert!(f.weak || (f.factor != 1.0, f.tilt != 0.0) == (scale, tilt), "{f:?}");
+            // Auch ohne Bezugskurve: Zwei sind abgeglichen, die dritte richtet ihre Höhe danach.
+            let c: Vec<f64> = a.iter().map(|y| y + 7.0).collect();
+            let curves: [(&[f64], &[f64]); 3] = [(&x, &a), (&x, &b), (&x, &c)];
+            let zeros = [Some(3.0), Some(6.0), None];
+            let r: Vec<Fit> = together(&curves, &[[0.0, 4.0]; 3], &zeros, None, &o, &Progress::default()).into_iter().map(Result::unwrap).collect();
+            near(r[0].dy + r[0].tilt * 3.0, 0.0, 1e-9);
+            near(r[1].dy + r[1].tilt * 6.0, 0.0, 1e-9);
+            assert!(r[2].dy < -5.0, "{r:?}");
+        }
+        // Mit passender Null findet der Best-Fit dieselbe Lage wie ohne sie.
+        let b: Vec<f64> = x.iter().map(|x| shape(x + 1.5)).collect();
+        near(fit_held((&x, &a), (&x, &b), [0.0, 5.0], None, &Options::default(), Some((0.0, 0.0))).unwrap().dx, 1.5, 2e-3);
+        let b: Vec<f64> = b.iter().map(|y| y / 1.3).collect();
+        let f = fit_held((&x, &a), (&x, &b), [0.0, 5.0], None, &Options { scale: true, ..Default::default() }, Some((0.0, 0.0))).unwrap();
+        near(f.dx, 1.5, 2e-3);
+        near(f.factor, 1.3, 2e-3);
+        assert_eq!(f.dy, 0.0);
+    }
+
     #[test]
     fn ausreisser_und_rauschen() {
         let mut s = 7;
@@ -549,7 +616,7 @@ mod tests {
             let y: Vec<Vec<f64>> = form.iter().map(|(d, h, f)| x.iter().map(|x| (shape(x + d) - h) / if scale { *f } else { 1.0 }).collect()).collect();
             let curves: Vec<(&[f64], &[f64])> = y.iter().map(|y| (&x[..], &y[..])).collect();
             let o = Options { scale, ..Default::default() };
-            let r: Vec<Fit> = together(&curves, &[[0.0; 2]; 5], None, &o, &Progress::default()).into_iter().map(Result::unwrap).collect();
+            let r: Vec<Fit> = together(&curves, &[[0.0; 2]; 5], &[None; 5], None, &o, &Progress::default()).into_iter().map(Result::unwrap).collect();
             for (f, g) in r.iter().zip(&form).skip(1) {
                 near(f.dx - r[0].dx, g.0, 0.01);
                 assert!(f.after < 0.05 && f.r > 0.999 && f.before.unwrap() > f.after, "{f:?}");
@@ -568,9 +635,9 @@ mod tests {
         let far: Vec<f64> = x.iter().map(|x| x + 1e6).collect();
         let mut more = curves.clone();
         more.push((&far, &y[0]));
-        let r = together(&more, &[[0.0; 2]; 6], None, &Options { x: false, ..Default::default() }, &Progress::default());
+        let r = together(&more, &[[0.0; 2]; 6], &[None; 6], None, &Options { x: false, ..Default::default() }, &Progress::default());
         assert!(r[5].is_err() && r[..5].iter().all(Result::is_ok), "{r:?}");
-        assert!(together(&curves[..1], &[[0.0; 2]], None, &Options::default(), &Progress::default())[0].is_err());
+        assert!(together(&curves[..1], &[[0.0; 2]], &[None], None, &Options::default(), &Progress::default())[0].is_err());
     }
 
     /// Weg als X-Achse: vorn ein Block mit Nullen, dann der Hub, am Ende zurück auf null
@@ -599,7 +666,7 @@ mod tests {
         }
         for tilt in [false, true] {
             let o = Options { tilt, ..Default::default() };
-            let r: Vec<Fit> = together(&[of(&a), of(&b), of(&c)], &[[0.0; 2]; 3], None, &o, &Progress::default()).into_iter().map(Result::unwrap).collect();
+            let r: Vec<Fit> = together(&[of(&a), of(&b), of(&c)], &[[0.0; 2]; 3], &[None; 3], None, &o, &Progress::default()).into_iter().map(Result::unwrap).collect();
             near(r[1].dx - r[0].dx, 1.5, 0.05);
             near(r[2].dx - r[0].dx, -0.8, 0.05);
             let at = |f: &Fit| f.dy + f.tilt * 80.0;

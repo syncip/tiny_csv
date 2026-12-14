@@ -3,6 +3,7 @@
 //! Eine eigene Achse bildet ihre Werte linear auf das Diagramm ab. Wer sie verschiebt oder streckt,
 //! ändert nur diese Abbildung: An der Achse und am Zeiger stehen weiterhin die Messwerte.
 
+use super::bestfit::{Fitted, NEUTRAL};
 use super::{Chart, Form, Series, fmt_num};
 use crate::core::detect::Kind;
 use crate::core::doc::Document;
@@ -59,7 +60,7 @@ pub enum OwnY {
 /// Lage aller Kurven und Achsen
 #[derive(Clone, PartialEq)]
 struct Layout {
-    shifts: Vec<(u64, [f64; 4])>,
+    shifts: Vec<(u64, [f64; 4], Option<Fitted>)>,
     places: HashMap<Key, Place>,
     own: (OwnY, bool),
 }
@@ -68,7 +69,7 @@ impl Layout {
     /// Hat sich etwas bewegt? Neue und entfernte Kurven zählen nicht.
     fn moved(&self, o: &Layout) -> bool {
         self.own != o.own
-            || self.shifts.iter().any(|(id, p)| o.shifts.iter().any(|(i, q)| i == id && p != q))
+            || self.shifts.iter().any(|a| o.shifts.iter().any(|b| a.0 == b.0 && a != b))
             || self.places.iter().any(|(k, p)| o.places.get(k).is_some_and(|q| p != q))
     }
 }
@@ -84,6 +85,8 @@ pub(super) struct Axes {
     /// Jede Datei hat ihre eigene X-Achse.
     pub own_x: bool,
     places: HashMap<Key, Place>,
+    /// Wohin die Achsen ausgerichtet waren, bevor jemand sie verschoben hat
+    homes: HashMap<Key, Place>,
     last: Option<Layout>,
     undo: Vec<Step>,
     redo: Vec<Layout>,
@@ -91,7 +94,7 @@ pub(super) struct Axes {
 
 impl Default for Axes {
     fn default() -> Self {
-        Self { own_y: OwnY::Shared, own_x: false, places: HashMap::new(), last: None, undo: vec![], redo: vec![] }
+        Self { own_y: OwnY::Shared, own_x: false, places: HashMap::new(), homes: HashMap::new(), last: None, undo: vec![], redo: vec![] }
     }
 }
 
@@ -108,6 +111,7 @@ pub(super) struct AxisLine {
 impl Axes {
     pub fn forget_file(&mut self, doc: u64) {
         self.places.remove(&Key::File(doc));
+        self.homes.remove(&Key::File(doc));
     }
 
     /// Nach dem Speichern hat die Datei eine neue Nummer.
@@ -118,6 +122,7 @@ impl Axes {
             }
         };
         swap(&mut self.places);
+        swap(&mut self.homes);
         self.last.iter_mut().chain(&mut self.redo).chain(self.undo.iter_mut().map(|s| &mut s.layout)).for_each(|l| swap(&mut l.places));
     }
 }
@@ -182,13 +187,20 @@ impl Chart {
         let keys: Vec<Key> = self.series.iter().filter(|s| self.visible(s)).flat_map(|s| [self.x_key(s), self.y_key(s)]).flatten().collect();
         for k in keys {
             if !self.axes.places.contains_key(&k) && !self.series.iter().any(|s| self.visible(s) && s.unsettled(self.form)) {
-                if let Some(p) = self.default_place(&k) {
-                    self.axes.places.insert(k, p);
-                    self.fit = true;
+                if self.align(k) {
+                    (self.adapt, self.refit_y) = (true, true);
                 }
             }
         }
         self.sync_maps();
+    }
+
+    /// Richtet eine Achse neu aus.
+    fn align(&mut self, k: Key) -> bool {
+        let Some(p) = self.default_place(&k) else { return false };
+        self.axes.homes.insert(k.clone(), p);
+        self.axes.places.insert(k, p);
+        true
     }
 
     fn sync_maps(&mut self) {
@@ -224,7 +236,7 @@ impl Chart {
     pub fn set_axes(&mut self, y: OwnY, x: bool) {
         if (y, x) != (self.axes.own_y, self.axes.own_x) {
             (self.axes.own_y, self.axes.own_x) = (y, x);
-            self.fit = true;
+            (self.adapt, self.refit_y) = (true, true);
         }
     }
 
@@ -325,9 +337,8 @@ impl Chart {
             }
         }
         if resp.double_clicked() {
-            p = self.default_place(&l.key).unwrap_or(p);
-        }
-        if p != l.place && p.k.is_finite() && p.k > 0.0 && p.b.is_finite() {
+            self.align(l.key.clone());
+        } else if p != l.place && p.k.is_finite() && p.k > 0.0 && p.b.is_finite() {
             self.axes.places.insert(l.key.clone(), p);
             ui.ctx().request_repaint();
         }
@@ -350,10 +361,8 @@ impl Chart {
         if kit::buttons(ui, &[("Achsen neu ausrichten", "Streckt alle eigenen Achsen wieder auf die volle Höhe", own)]).is_some() {
             let keys: Vec<Key> = self.axes.places.keys().cloned().collect();
             for k in keys {
-                if let Some(p) = self.default_place(&k) {
-                    self.axes.places.insert(k, p);
-                }
-            }
+            self.align(k);
+        }
             self.fit = true;
         }
         let text = "Auf eigenen Achsen verschiebt „Verschieben“ nur die Achse, die Messwerte bleiben gleich. \
@@ -365,7 +374,7 @@ impl Chart {
 
     fn layout(&self) -> Layout {
         Layout {
-            shifts: self.series.iter().map(|s| (s.id, s.place())).collect(),
+            shifts: self.series.iter().map(|s| (s.id, s.place(), s.fitted.clone())).collect(),
             places: self.axes.places.clone(),
             own: (self.axes.own_y, self.axes.own_x),
         }
@@ -400,14 +409,17 @@ impl Chart {
     fn apply(&mut self, l: Layout) -> Layout {
         let old = self.layout();
         for s in &mut self.series {
-            if let Some((_, p)) = l.shifts.iter().find(|(id, _)| *id == s.id) {
+            if let Some((_, p, f)) = l.shifts.iter().find(|l| l.0 == s.id) {
                 s.set_place(*p);
+                s.fitted = f.clone();
             }
         }
         self.axes.places.extend(l.places);
+        self.refit_y |= l.own != (self.axes.own_y, self.axes.own_x);
         (self.axes.own_y, self.axes.own_x) = l.own;
         self.axes.last = Some(self.layout());
         self.sync_maps();
+        self.adapt = true;
         old
     }
 
@@ -440,16 +452,23 @@ impl Chart {
         }
     }
 
+    /// Liegt irgendeine Kurve oder Achse nicht an ihrem Platz?
+    pub fn displaced(&self) -> bool {
+        let moved = |(k, p): (&Key, &Place)| self.axes.homes.get(k).is_some_and(|h| h != p);
+        self.best.is_none() && (self.series.iter().any(|s| s.place() != NEUTRAL || s.fitted.is_some()) || self.axes.places.iter().any(moved))
+    }
+
     /// Alle Kurven und Achsen wieder an ihren Platz
     pub(super) fn reset_moves(&mut self) {
-        self.series.iter_mut().for_each(|s| s.set_place([0.0, 0.0, 1.0, 0.0]));
+        for s in &mut self.series {
+            s.set_place(NEUTRAL);
+            s.fitted = None;
+        }
         let keys: Vec<Key> = self.axes.places.keys().cloned().collect();
         for k in keys {
-            if let Some(p) = self.default_place(&k) {
-                self.axes.places.insert(k, p);
-            }
+            self.align(k);
         }
-        self.fit = true;
+        self.adapt = true;
     }
 }
 

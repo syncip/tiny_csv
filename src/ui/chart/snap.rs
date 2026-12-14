@@ -33,7 +33,7 @@ impl Default for SnapOpts {
 impl SnapOpts {
     pub fn ui(&mut self, ui: &mut Ui) {
         ui.set_width(310.0);
-        kit::check_row(ui, &mut self.on, "Beim Verschieben einrasten");
+        kit::check_row(ui, &mut self.on, "Beim Verschieben einrasten", "Gezogene Kurven springen auf passende Stellen der anderen Kurven. Ausgeschaltet bewegen sie sich frei.");
         ui.separator();
         ui.add_enabled_ui(self.on, |ui| {
             let what = [
@@ -46,7 +46,7 @@ impl SnapOpts {
                 (&mut self.shape, "Spitzen, Täler und Knicke", "Rastet ein, wenn zwei markante Stellen ähnlich aussehen."),
             ];
             for (v, text, hint) in what {
-                kit::check_row(ui, v, text).on_hover_text(hint);
+                kit::check_row(ui, v, text, hint);
             }
             ui.add_space(4.0);
             let mut slide = |label: &str, hint: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, unit: &str| {

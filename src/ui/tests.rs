@@ -357,7 +357,13 @@ fn ausreisser_nach_abbruch_wieder_anwenden() {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    wait(&mut b, &mut s);
+    // Auf ausgelasteten Rechnern dauert das erste Bild länger.
+    for _ in 0..40 {
+        wait(&mut b, &mut s);
+        if s.shown_max().is_some() {
+            break;
+        }
+    }
     assert!(s.shown_max().unwrap() > 10.0);
     // Abbruch im selben Bild, in dem das Rechnen beginnt
     s.set_clean(Default::default());
@@ -366,7 +372,12 @@ fn ausreisser_nach_abbruch_wieder_anwenden() {
     wait(&mut b, &mut s);
     assert!(!s.is_complete());
     b.click(b.text("Anwenden"), &mut |ui| show(&mut s, ui));
-    wait(&mut b, &mut s);
+    for _ in 0..40 {
+        wait(&mut b, &mut s);
+        if s.is_complete() {
+            break;
+        }
+    }
     assert!(s.is_complete() && s.shown_max().unwrap() < 10.0);
 }
 
@@ -437,8 +448,11 @@ fn profile_ohne_uhrzeit_werden_gemeldet() {
     let mut b = Bench::new();
     let mut s = Surface::new(&d);
     (s.spec.x, s.spec.y) = (d.view.date_clock().unwrap(), Axis::Row);
-    for _ in 0..60 {
+    for k in 0..2000 {
         b.frame(vec![], Modifiers::NONE, &mut |ui| s.heatmap(ui, &d, 1_000_000));
+        if k > 5 && s.covered() {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(3));
     }
     assert_eq!((s.counts().0, s.lost()), (3600, 100));
@@ -666,6 +680,218 @@ fn best_fit_mit_vorschau() {
     }
 }
 
+/// Wartet mit offenem Best-Fit-Fenster, bis alles gerechnet ist.
+fn settle_fit(b: &mut Bench, c: &mut Chart, d: &Document) {
+    for _ in 0..40 {
+        c.update(&[d]);
+        b.frame(vec![], Modifiers::NONE, &mut |ui| {
+            c.show(ui, &[d], false);
+            c.windows(ui.ctx(), &[d]);
+        });
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!c.busy());
+}
+
+/// Zwei gleiche Verläufe, der zweite um 2,5 früher und um 20 höher. Vorn und hinten liegen sie ruhig.
+fn versetzt() -> (tempfile::TempDir, Document, Bench, Chart) {
+    let form = |x: f64| (-(x - 14.0).powi(2) / 9.0).exp() * 5.0;
+    let (t, d) = doc(&punkte(|i| (form(i) + 3.0, form(i + 2.5) + 20.0)));
+    let (mut c, mut b) = (Chart::default(), Bench::new());
+    c.update(&[&d]);
+    c.toggle(&[&d], d.id, 1);
+    c.toggle(&[&d], d.id, 2);
+    settle(&mut b, &mut c, &d);
+    (t, d, b, c)
+}
+
+/// Zieht mit der rechten Maustaste einen Ausschnitt auf.
+fn zoom(b: &mut Bench, c: &mut Chart, d: &Document, from: Pos2, to: Pos2) {
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    let steps = [Event::PointerMoved(from), button(from, true), Event::PointerMoved(from + (to - from) / 2.0), Event::PointerMoved(to), button(to, false)];
+    for e in steps {
+        b.frame(vec![e], Modifiers::NONE, &mut |ui| c.show(ui, &[d], false));
+    }
+    settle(b, c, d);
+}
+
+#[test]
+fn best_fit_behaelt_den_ausschnitt() {
+    let (_t, d, mut b, mut c) = versetzt();
+    let all = c.shown_bounds();
+    zoom(&mut b, &mut c, &d, pos2(250.0, 60.0), pos2(700.0, 620.0));
+    let view = c.shown_bounds();
+    assert!(view[1] - view[0] < 0.6 * (all[1] - all[0]), "{all:?} {view:?}");
+    for keep in [false, true] {
+        c.open_fit();
+        settle_fit(&mut b, &mut c, &d);
+        assert!((c.series[1].dx - 2.5).abs() < 0.1, "{}", c.series[1].dx);
+        assert_eq!(c.shown_bounds(), view, "Vorschau");
+        c.close_fit(keep);
+        settle(&mut b, &mut c, &d);
+        assert_eq!(c.shown_bounds(), view, "nach dem Schließen, angewendet: {keep}");
+    }
+    c.undo_move();
+    settle(&mut b, &mut c, &d);
+    assert_eq!(c.shown_bounds(), view);
+    // Ein Doppelklick zeigt wieder alles, und ab da folgt die Ansicht dem Best-Fit.
+    for _ in 0..2 {
+        b.click(pos2(500.0, 300.0), &mut |ui| c.show(ui, &[&d], false));
+    }
+    settle(&mut b, &mut c, &d);
+    assert_eq!(c.shown_bounds(), all);
+    c.open_fit();
+    settle_fit(&mut b, &mut c, &d);
+    let v = c.shown_bounds();
+    assert!(v[3] < 10.0, "ohne eigenen Ausschnitt passt sich die Höhe an: {v:?}");
+}
+
+/// Weder Best-Fit nach Nullabgleich noch umgekehrt schiebt die Kurve von ihrer Null.
+#[test]
+fn best_fit_und_nullabgleich() {
+    use crate::dsp::{Area, Step, ZeroRef};
+    let zero = |a: f64, b: f64| vec![Step::Zero(ZeroRef::Areas(vec![Area { x: [a, b], y: None }]))];
+    // Höhe des Anfangs im Diagramm
+    let level = |c: &Chart, i: usize| c.drawn(i)[2];
+    let (_t, d, mut b, mut c) = versetzt();
+    // Der Bezug hat seine Null vorn, die andere Kurve absichtlich daneben: am Fuß der Glocke. Frei läge sie tiefer.
+    c.set_steps(0, zero(0.0, 3.0));
+    c.set_steps(1, zero(5.0, 7.0));
+    settle(&mut b, &mut c, &d);
+    let before = [level(&c, 0), level(&c, 1)];
+    c.open_fit();
+    settle_fit(&mut b, &mut c, &d);
+    assert!((c.series[1].dx - 2.5).abs() < 0.4, "{}", c.series[1].dx);
+    c.close_fit(true);
+    settle(&mut b, &mut c, &d);
+    assert_eq!(c.series[1].dy, 0.0);
+    assert_eq!([level(&c, 0), level(&c, 1)], before);
+
+    // Andersherum: Der Best-Fit hat die Höhe angepasst, danach kommt der Nullabgleich.
+    let (_t, d, mut b, mut c) = versetzt();
+    c.open_fit();
+    settle_fit(&mut b, &mut c, &d);
+    c.close_fit(true);
+    settle(&mut b, &mut c, &d);
+    assert!((c.series[1].dy + 17.0).abs() < 0.1, "{}", c.series[1].dy);
+    c.set_steps(1, zero(0.0, 2.0));
+    settle(&mut b, &mut c, &d);
+    assert_eq!(c.series[1].dy, 0.0);
+    assert!((c.series[1].dx - 2.5).abs() < 0.1, "die Lage in X bleibt");
+    assert!(level(&c, 1).abs() < 0.05, "{}", level(&c, 1));
+}
+
+/// Das Fenster legt fehlende Nullabgleiche selbst an und nimmt sie beim Abbrechen wieder weg.
+#[test]
+fn best_fit_legt_nullabgleich_an() {
+    let (_t, d, mut b, mut c) = versetzt();
+    for keep in [false, true] {
+        c.open_fit();
+        settle_fit(&mut b, &mut c, &d);
+        assert!(!b.texts.iter().any(|t| t.0 == "Anfang auf null"));
+        let mut ui = |ui: &mut Ui| {
+            c.show(ui, &[&d], false);
+            c.windows(ui.ctx(), &[&d]);
+        };
+        for text in ["Nullabgleich halten", "Anfang auf null"] {
+            let at = b.text(text);
+            b.click(at, &mut ui);
+            // Der neue Inhalt ändert die Größe des Fensters.
+            (0..3).for_each(|_| b.frame(vec![], Modifiers::NONE, &mut ui));
+        }
+        settle_fit(&mut b, &mut c, &d);
+        let dy = [c.series[0].dy, c.series[1].dy];
+        assert!(c.series.iter().all(|s| s.steps.len() == 1) && dy == [0.0; 2], "{dy:?} {:?}", c.series[0].steps);
+        assert!((c.series[1].dx - 2.5).abs() < 0.2, "{}", c.series[1].dx);
+        c.close_fit(keep);
+        settle(&mut b, &mut c, &d);
+        assert!(c.series.iter().all(|s| s.steps.len() == usize::from(keep)));
+        assert_eq!(c.series[1].dx != 0.0, keep);
+    }
+}
+
+#[test]
+fn best_fit_in_der_liste_loeschen() {
+    let (_t, d, mut b, mut c) = versetzt();
+    c.series[1].dx = 1.0;
+    settle(&mut b, &mut c, &d);
+    c.open_fit();
+    settle_fit(&mut b, &mut c, &d);
+    c.close_fit(true);
+    settle(&mut b, &mut c, &d);
+    assert!((c.series[1].dx - 2.5).abs() < 0.1);
+    let draw = |b: &mut Bench, c: &mut Chart, at: Option<Pos2>| {
+        let mut ui = |ui: &mut Ui| _ = c.side_panel(ui, &[&d], false);
+        match at {
+            Some(p) => b.click(p, &mut ui),
+            None => b.frame(vec![], Modifiers::NONE, &mut ui),
+        }
+    };
+    draw(&mut b, &mut c, None);
+    let name = b.text("Blau");
+    draw(&mut b, &mut c, Some(name));
+    draw(&mut b, &mut c, None);
+    let card = b.text("Best-Fit auf „Rot“");
+    // Das Kreuz sitzt rechts außen in der Zeile.
+    draw(&mut b, &mut c, Some(pos2(1000.0 - 24.0, card.y)));
+    settle(&mut b, &mut c, &d);
+    assert!((c.series[1].dx - 1.0).abs() < 1e-9 && c.series[1].dy == 0.0, "{} {}", c.series[1].dx, c.series[1].dy);
+    draw(&mut b, &mut c, None);
+    assert!(!b.texts.iter().any(|t| t.0.starts_with("Best-Fit auf")));
+    // Auch das Löschen ist ein Schritt, der sich zurücknehmen lässt.
+    c.undo_move();
+    draw(&mut b, &mut c, None);
+    assert!((c.series[1].dx - 2.5).abs() < 0.1 && b.texts.iter().any(|t| t.0.starts_with("Best-Fit auf")));
+}
+
+/// „Rückgängig“ im Menüband nimmt alle Verschiebungen auf einmal zurück, Strg+Z holt sie wieder.
+#[test]
+fn alle_verschiebungen_auf_einmal_zurueck() {
+    let (_t, d, mut b, mut c) = versetzt();
+    for k in 0..3 {
+        c.series[0].dx += 1.0;
+        c.series[1].dy -= f64::from(k);
+        settle(&mut b, &mut c, &d);
+    }
+    let mut table = false;
+    let at = |c: &Chart| [c.series[0].dx, c.series[0].dy, c.series[1].dx, c.series[1].dy];
+    let moved = at(&c);
+    let mut ui = |ui: &mut Ui| _ = ui.horizontal(|ui| c.ribbon(ui, &mut table, &[&d]));
+    b.frame(vec![], Modifiers::NONE, &mut ui);
+    let p = b.text("Rückgängig");
+    b.click(p, &mut ui);
+    settle(&mut b, &mut c, &d);
+    assert_eq!(at(&c), [0.0; 4]);
+    assert!(!c.displaced());
+    c.undo_move();
+    assert_eq!(at(&c), moved);
+}
+
+/// Wer die Kurve durch einen Filter aus dem Bild schiebt, sieht sie trotzdem weiter.
+#[test]
+fn ansicht_folgt_neuen_werten() {
+    use crate::dsp::{Step, ZeroRef};
+    let (_t, d) = doc(&(0..1000).fold(String::from("Zeit;Kraft\n"), |s, i| s + &format!("{i};{}\n", 5000.0 + (i as f64 / 50.0).sin())));
+    let (mut c, mut b) = (Chart::default(), Bench::new());
+    c.toggle(&[&d], d.id, 1);
+    settle(&mut b, &mut c, &d);
+    zoom(&mut b, &mut c, &d, pos2(300.0, 40.0), pos2(600.0, 640.0));
+    let v = c.shown_bounds();
+    for steps in [vec![Step::Zero(ZeroRef::Mean)], vec![]] {
+        let up = if steps.is_empty() { 5000.0 } else { 0.0 };
+        c.set_steps(0, steps);
+        settle(&mut b, &mut c, &d);
+        let w = c.shown_bounds();
+        assert!((w[0] - v[0]).abs() < 1e-6 && (w[1] - v[1]).abs() < 1e-6, "{v:?} {w:?}");
+        assert!(w[2] > up - 2.0 && w[3] < up + 2.0, "{w:?}");
+    }
+    // Glätten verschiebt nichts, also bleibt auch die Höhe stehen.
+    let v = c.shown_bounds();
+    c.set_steps(0, vec![Step::MovingAvg(5)]);
+    settle(&mut b, &mut c, &d);
+    assert_eq!(c.shown_bounds(), v);
+}
+
 #[test]
 fn abgebrochenes_laden_wartet_auf_fortsetzen() {
     let (_t, d) = doc(&kurve());
@@ -852,7 +1078,7 @@ fn heatmap_bereich_wie_in_excel() {
         }
         std::thread::sleep(Duration::from_millis(3));
     }
-    for _ in 0..40 {
+    for _ in 0..150 {
         b.frame(vec![], Modifiers::NONE, &mut |ui| h.heatmap(ui, &d, 1 << 20));
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1024,6 +1250,35 @@ fn fenster_groesser_ziehen() {
     let big = size.get();
     assert!((big.width() - first.width() - 150.0).abs() < 12.0 && (big.height() - first.height() - 100.0).abs() < 12.0, "{first:?} {big:?}");
     assert!((list.get() - before - 100.0).abs() < 12.0, "{before} {}", list.get());
+}
+
+/// Eine Zeile, die nur während der Berechnung da ist, vergrößert das Fenster einmal, nicht jedes Mal.
+#[test]
+fn fenster_waechst_nicht_mit_jeder_berechnung() {
+    use super::kit;
+    let mut b = Bench::new();
+    let (height, busy) = (std::cell::Cell::new(0.0), std::cell::Cell::new(false));
+    let mut ui = |ui: &mut Ui| {
+        let r = kit::window(ui.ctx(), "Probe", 400.0).resizable(true).show(ui.ctx(), |ui| {
+            let h = kit::stretch(ui, "liste", 80.0);
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::hover());
+            if busy.get() {
+                ui.label("wird gerechnet …");
+            }
+            ui.label("Unten");
+            kit::stretched(ui, "liste", r.bottom());
+        });
+        height.set(r.unwrap().response.rect.height());
+    };
+    let mut seen = vec![];
+    for k in 0..12 {
+        busy.set(k % 2 == 1);
+        for _ in 0..6 {
+            b.frame(vec![], Modifiers::NONE, &mut ui);
+        }
+        seen.push(height.get());
+    }
+    assert!(seen[11] - seen[1] < 2.0, "{seen:?}");
 }
 
 /// Die Tabelle unter dem Diagramm behält die Höhe, auf die sie gezogen wurde.

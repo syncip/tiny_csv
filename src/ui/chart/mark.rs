@@ -526,15 +526,15 @@ impl Chart {
     pub(super) fn measure_ui(&mut self, ui: &mut Ui, dark: bool) {
         kit::section(ui, "messen", "Einzeichnen", true, |ui| {
             let o = &mut self.measure;
-            kit::check_row(ui, &mut o.mean, "Mittelwert");
-            kit::check_row(ui, &mut o.std, "± Standardabweichung");
-            kit::check_row(ui, &mut o.extremes, "Minimum und Maximum");
+            kit::check_row(ui, &mut o.mean, "Mittelwert", "Zeichnet den Mittelwert jedes Bereichs als waagerechte Linie.");
+            kit::check_row(ui, &mut o.std, "± Standardabweichung", "Zeichnet ein Band von einer Standardabweichung über und unter dem Mittelwert.");
+            kit::check_row(ui, &mut o.extremes, "Minimum und Maximum", "Markiert den kleinsten und den größten Wert jedes Bereichs.");
             ui.label(RichText::new("Regression").font(kit::bold(12.5)));
             for (on, (_, name, hint)) in o.models.iter_mut().zip(&Model::ALL) {
-                kit::check_row(ui, on, name).on_hover_text(*hint);
+                kit::check_row(ui, on, name, hint);
             }
             if o.models.contains(&true) {
-                kit::check_row(ui, &mut o.text, "Gleichung im Bild zeigen");
+                kit::check_row(ui, &mut o.text, "Gleichung im Bild zeigen", "Schreibt Gleichung und Bestimmtheitsmaß R² neben die Ausgleichskurve im Diagramm.");
             }
         });
         let list = self.measured();
@@ -633,18 +633,26 @@ impl Chart {
     }
 
     /// Knöpfe im Menüband
-    pub(super) fn tools_ribbon(&mut self, ui: &mut Ui) {
+    /// `true`, wenn das Fenster zum Auswerten der Kurven aufgehen soll
+    pub(super) fn tools_ribbon(&mut self, ui: &mut Ui) -> bool {
         let can = self.can_pick() && !self.series.is_empty() && self.best.is_none();
-        for (tool, icon, name, hint) in [
-            (Tool::Measure, icons::MEASURE, "Messen", "Kennwerte, Mittelwert und Regressionskurven für ganze Kurven oder markierte Bereiche"),
-            (Tool::Erase, icons::ERASE, "Punkte\nlöschen", "Ausreißer von Hand markieren, auch in mehreren Kurven und Dateien zugleich, und in der Tabelle löschen"),
-        ] {
-            let on = self.tool() == Some(tool);
-            let b = ui.add_enabled_ui(can, |ui| kit::big(ui, icon, name, on)).inner;
-            if b.on_hover_text(hint).on_disabled_hover_text("Geht mit Linien, Punkten und Balken.").clicked() {
-                self.set_tool((!on).then_some(tool));
-            }
-        }
+        let some = !self.series.is_empty();
+        kit::column(ui, |ui| {
+            let mut tool = |ui: &mut Ui, tool: Tool, icon, name: &str, hint: &str| {
+                let on = self.tool() == Some(tool);
+                let b = ui.add_enabled_ui(can, |ui| kit::small(ui, icon, name, on)).inner;
+                if b.on_hover_text(hint).on_disabled_hover_text("Geht mit Linien, Punkten und Balken.").clicked() {
+                    self.set_tool((!on).then_some(tool));
+                }
+            };
+            tool(ui, Tool::Measure, icons::MEASURE, "Messen", "Kennwerte, Mittelwert und Regressionskurven für ganze Kurven oder markierte Bereiche");
+            let hint = "Mittelkurve mit Streuband aus Wiederholungen, oder Empfindlichkeit, Linearität und Hysterese eines Sensors";
+            let b = ui.add_enabled_ui(some, |ui| kit::small(ui, icons::MEAN, "Mittel, Kennlinie", false)).inner;
+            let study = b.on_hover_text(hint).on_disabled_hover_text("Zeichne zuerst eine Kurve.").clicked();
+            let hint = "Ausreißer von Hand markieren, auch in mehreren Kurven und Dateien zugleich, und in der Tabelle löschen";
+            tool(ui, Tool::Erase, icons::ERASE, "Punkte löschen", hint);
+            study
+        })
     }
 
     /// Markiert dieselben Zeilen in allen Kurven, für Bildschirmfotos und Tests.

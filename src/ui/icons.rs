@@ -54,6 +54,8 @@ pub const EYE_OFF: Icon = "M 2 12 L 6 8 L 12 6 L 18 8 L 22 12 L 18 16 L 12 18 L 
 pub const RESET: Icon = "M 19 13 L 17.5 16.5 L 14 18.5 L 10 18.5 L 6.5 16 L 5 12 L 6.5 8 L 10 5.5 L 14.5 5.5 L 18 8.5 M 18.5 4 L 18 8.5 L 13.5 8.5";
 pub const MEASURE: Icon = "M 3 20.5 L 21 20.5 M 3 18.5 L 3 22.5 M 21 18.5 L 21 22.5 M 5 16 L 9 10 L 13 12 L 19 4 A M 3 17 L 21 3.5";
 pub const ERASE: Icon = "F C 5 17 1.5 F C 10 14 1.5 F C 15 16 1.5 F C 20 13 1.5 A R 7.5 2.5 16.5 10.5 M 10 4.5 L 14 8.5 M 14 4.5 L 10 8.5";
+pub const CHECK: Icon = "R 4 3 20 21 M 8 8 L 16 8 M 8 12 L 11 12 A M 10 16 L 13 19 L 21 10";
+pub const LINK: Icon = "R 3 3 11 11 R 13 13 21 21 A M 14 7 L 18 7 L 18 10.5 M 10 17 L 6 17 L 6 13.5";
 pub const UP: Icon = "M 12 19 L 12 5 M 6.5 10.5 L 12 5 L 17.5 10.5";
 pub const FX: Icon = "M 10 4.5 L 8.5 5.5 L 6 18.5 L 4.5 19.5 M 5 10 L 10 10 A M 12 11 L 19 19 M 19 11 L 12 19";
 

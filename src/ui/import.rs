@@ -515,7 +515,8 @@ impl Import {
             || self.invalid.iter().any(|e| e.read(n).is_err());
         let mut go = false;
         super::kit::row(ui, |ui| {
-            ui.checkbox(&mut self.remember, "Für Dateien mit diesem Aufbau merken und beim Öffnen anwenden");
+            let hint = "Dateien mit demselben Kopf öffnen sich künftig gleich mit diesen Angaben. Ausschalten löscht gemerkte Angaben.";
+            super::kit::check(ui, &mut self.remember, "Für Dateien mit diesem Aufbau merken und beim Öffnen anwenden", hint);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match super::kit::confirm(ui, "Anwenden", !bad) {
                 Some(true) => go = true,
                 Some(false) => self.cancel = true,
@@ -563,10 +564,11 @@ impl Import {
         });
         kit::prop_w(ui, W, "Dezimaltrenner", "", |ui| super::app::decimal_combo(ui, "fz", &mut f.decimal));
         kit::prop_w(ui, W, "Kodierung", "", |ui| super::app::enc_combo(ui, "fk", &mut f.enc));
-        for (label, r) in [("Kopfzeile", &mut f.header_row), ("Einheitenzeile", &mut f.unit_row)] {
+        let hints = ["Die Datei hat eine Zeile mit Spaltennamen. Ausgeschaltet heißen die Spalten „Spalte 1“, „Spalte 2“ …", "Die Datei hat eine eigene Zeile mit Einheiten wie „mm“ oder „N“."];
+        for ((label, r), hint) in [("Kopfzeile", &mut f.header_row), ("Einheitenzeile", &mut f.unit_row)].into_iter().zip(hints) {
             kit::prop_w(ui, W, label, "", |ui| {
                 let mut on = r.is_some();
-                if ui.checkbox(&mut on, "").changed() {
+                if kit::check(ui, &mut on, "", hint).changed() {
                     *r = on.then_some(0);
                 }
                 let mut n = r.map_or(1, |r| r + 1);
@@ -583,7 +585,8 @@ impl Import {
                 f.data_start = n - 1;
             }
         });
-        kit::prop_w(ui, W, "Textfelder", "", |ui| ui.checkbox(&mut f.quoted_newlines, "mit Zeilenumbrüchen"));
+        let hint = "Einschalten, wenn Text in Anführungszeichen über mehrere Zeilen geht. Sonst gilt jeder Zeilenumbruch als neue Tabellenzeile.";
+        kit::prop_w(ui, W, "Textfelder", "", |ui| kit::check(ui, &mut f.quoted_newlines, "mit Zeilenumbrüchen", hint));
         if f.delim == b',' && f.decimal == b',' {
             ui.colored_label(ui.visuals().warn_fg_color, "Komma ist Trennzeichen und Dezimaltrenner zugleich.");
         }
@@ -686,7 +689,8 @@ impl Import {
         super::kit::note(ui, text);
         let mut editor = None;
         // Was das Fenster breiter ist als nötig, bekommen die Spaltennamen.
-        let wide = (ui.available_width() - 780.0).max(180.0);
+        let wide = (ui.available_width() - 940.0).max(100.0);
+        let right = ui.max_rect().right();
         egui::ScrollArea::vertical().id_salt("formate").max_height(150.0).show(ui, |ui| {
             egui::Grid::new("zeitformate").num_columns(4).spacing(vec2(10.0, 5.0)).show(ui, |ui| {
                 for t in ["Spalte", "Typ", "Format in der Datei", "In der Datei  →  gelesen als"] {
@@ -774,16 +778,22 @@ impl Import {
                             let rows = start..(start + 100).min(v.n_rows()).max(start);
                             let sample = v.cell(start, c);
                             let kind = t.as_ref().map_or(auto, |t| t.kind);
+                            // Lange Beispiele dürfen das Fenster nicht über den Bildschirm hinaus verbreitern.
+                            let show = |ui: &mut Ui, text: String, ink| {
+                                let room = (right - ui.cursor().left() - 12.0).max(80.0);
+                                let short = super::kit::clip(ui, &text, room, FontId::proportional(13.0), false);
+                                ui.colored_label(ink, short).on_hover_text(text);
+                            };
                             if kind == Kind::Text {
-                                ui.label(RichText::new(format!("{sample}  (Text)")).weak());
+                                show(ui, format!("{sample}  (Text)"), ui.visuals().weak_text_color());
                             } else {
                                 let vals = v.cell_values(rows.clone(), c..c + 1);
                                 let bad = rows.zip(&vals).filter(|(r, x)| !x.is_finite() && !v.cell(*r, c).trim().is_empty()).count();
                                 let line = format!("{sample}  →  {}", describe(vals.first().copied().unwrap_or(f64::NAN), kind));
                                 if bad > 0 {
-                                    ui.colored_label(ui.visuals().warn_fg_color, format!("{line}   ({bad} von {} passen nicht)", vals.len()));
+                                    show(ui, format!("{bad} von {} passen nicht: {line}", vals.len()), ui.visuals().warn_fg_color);
                                 } else {
-                                    ui.label(line);
+                                    show(ui, line, ui.visuals().text_color());
                                 }
                             }
                         }

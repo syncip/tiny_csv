@@ -3,7 +3,7 @@
 use super::calc::{self, Calc, Names, Outcome, Results, Target, Tok};
 use super::detect::{self, Enc, Format};
 use super::job::{Job, Progress};
-use super::source::Origin;
+use super::source::{self, Origin};
 use super::view::{ColSrc, ColType, Data, Edit, Edits, Invalid, InvalidMap, Piece, RowMap, RowSrc, Rule, View, VirtCol, quotes_balanced};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -110,6 +110,21 @@ fn load(path: &Path, limit: u64) -> io::Result<(Data, u64)> {
 const CELLS_MAX: u64 = 5000;
 
 impl Document {
+    /// Neue Tabelle aus einer Auswertung. Sie gilt als ungespeichert; `near` gibt den Ordner zum Speichern vor.
+    pub fn from_text(near: &Path, name: &str, text: String) -> Self {
+        let size = text.len() as u64;
+        let path = near.parent().unwrap_or(Path::new("")).join(name);
+        let mut d = Self::from_data(&path, Data::Owned(text.into_bytes()), size, Shape::Detect(Some((b';', b','))));
+        d.origin = Some(Origin::Part { kind: source::Kind::Text, parts: vec![], label: false });
+        d.saved_revision = 0;
+        d
+    }
+
+    /// Ergebnis einer Auswertung statt einer Datei
+    pub fn made(&self) -> bool {
+        matches!(self.origin, Some(Origin::Part { kind: source::Kind::Text, .. }))
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         Self::open_with(path, LOAD_LIMIT)
     }
@@ -465,6 +480,42 @@ impl Document {
         self.change(|d| {
             d.add_col(at, replace, col);
         });
+    }
+
+    /// Spaltenname mit Einheit, wenn die Datei keine eigene Zeile für Einheiten hat. Sonst bliebe sie unsichtbar.
+    pub fn titled(&self, name: &str, unit: &str) -> String {
+        let f = &self.view.fmt;
+        if f.unit_row.is_none() && f.header_row.is_some() && !unit.is_empty() { format!("{name} [{unit}]") } else { name.to_owned() }
+    }
+
+    /// Hält für die zuletzt angelegten `n` Spalten fest, wie sie entstanden sind.
+    pub fn note_last(&mut self, n: usize, note: &str) {
+        for c in Arc::make_mut(&mut self.view.virt).iter_mut().rev().take(n) {
+            // Direkt nach dem Anlegen gibt es nur diesen einen Besitzer, kopiert wird also nichts.
+            if let Some(c) = Arc::get_mut(c) {
+                c.note = note.to_owned();
+            }
+        }
+    }
+
+    /// Fügt Spalten aus Name, Einheit und Werten am Ende an, gemeinsam als ein Schritt. Eingefügte Spalten
+    /// mit demselben Namen werden ersetzt. Liefert, wo sie stehen.
+    pub fn put_columns(&mut self, list: &[(String, String, Vec<f64>)]) -> Vec<ColSrc> {
+        if !self.ready() {
+            return vec![];
+        }
+        let mut out = vec![];
+        self.change(|d| {
+            for (name, unit, vals) in list {
+                let v = &d.view;
+                let shown = d.titled(name, unit);
+                let old = (0..v.n_cols()).find(|&c| matches!(v.col_src(c), ColSrc::Virt(_)) && v.col_name(c) == shown);
+                let col = calc::virt_col(v, &shown, unit, vals);
+                let at = old.unwrap_or(v.n_cols());
+                out.push(ColSrc::Virt(d.add_col(at, old.is_some(), col)));
+            }
+        });
+        out
     }
 
     fn add_col(&mut self, at: usize, replace: bool, col: VirtCol) -> u32 {

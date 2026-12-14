@@ -392,15 +392,21 @@ pub fn choice<T: PartialEq + Copy>(ui: &mut Ui, v: &mut T, items: &[(T, &str, &s
     *v != before
 }
 
-/// Kästchen über die ganze Zeile; lange Namen behalten ihr Ende, denn dort unterscheiden sie sich.
-pub fn check_row(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
+/// Ankreuzfeld in einer Zeile mit anderem. Jedes Feld erklärt beim Überfahren, was es bewirkt.
+pub fn check(ui: &mut Ui, on: &mut bool, text: &str, hint: &str) -> Response {
+    ui.checkbox(on, text).on_hover_text(hint).on_disabled_hover_text(hint)
+}
+
+/// Ankreuzfeld über die ganze Zeile. Lange Namen behalten ihr Ende, denn dort unterscheiden sie sich.
+pub fn check_row(ui: &mut Ui, on: &mut bool, text: &str, hint: &str) -> Response {
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW - 2.0));
     let font = FontId::proportional(13.0);
     let shown = clip(ui, text, rect.width() - 24.0, font, true);
     let cut = shown != text;
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
     let r = child.checkbox(on, shown);
-    if cut { r.on_hover_text(text) } else { r }
+    let hint = if cut { format!("{text}\n\n{hint}") } else { hint.to_owned() };
+    r.on_hover_text(&hint).on_disabled_hover_text(hint)
 }
 
 /// Eintrag einer Liste; rechts bleibt `reserve` für Schaltflächen frei.
@@ -601,7 +607,8 @@ pub fn window<'a>(ctx: &egui::Context, title: &'a str, width: f32) -> egui::Wind
 
 /// Wie [`window`], beim ersten Öffnen mit der Mitte an `mid`
 pub fn window_at<'a>(ctx: &egui::Context, title: &'a str, width: f32, mid: egui::Pos2) -> egui::Window<'a> {
-    let id = egui::Id::unique(("fenster", title));
+    // Größen bleiben über Neustarts erhalten. Die 3 verwirft einmalig jene, die bis 0.6.0 von selbst gewachsen waren.
+    let id = egui::Id::unique(("fenster", 3, title));
     let width = width.min(ctx.content_rect().width() - 24.0);
     let w = egui::Window::new(RichText::new(title).font(bold(14.0)))
         .id(id)
@@ -624,15 +631,22 @@ pub fn window_at<'a>(ctx: &egui::Context, title: &'a str, width: f32, mid: egui:
 /// Höhe einer Liste, die den Platz eines größer gezogenen Fensters bekommt, mindestens `least`.
 /// Gehört zu [`stretched`] und in die oberste Ebene des Fensters, das in der Höhe ziehbar sein muss.
 pub fn stretch(ui: &Ui, id: &str, least: f32) -> f32 {
-    let below: Option<f32> = ui.data(|d| d.get_temp(egui::Id::unique(("strecken", id))));
+    let below: Option<f32> = ui.data_mut(|d| d.get_persisted(egui::Id::unique(("strecken", id))));
     let room = ui.max_rect().bottom() - ui.cursor().top();
     below.map_or(least, |b| (room - b).floor().max(least))
 }
 
-/// Am Ende des Fensters: merkt sich, wie viel unter der Liste steht, deren unterer Rand `bottom` war.
+/// Am Ende des Fensters: merkt sich, wie viel unter der Liste steht, deren unterer Rand `bottom` war. Es gilt das
+/// Meiste, was dort je stand. Sonst nähme sich die Liste den Platz einer Zeile wie „wird gerechnet …“, sobald sie
+/// verschwindet, und das Fenster wüchse bei jeder Berechnung.
 pub fn stretched(ui: &Ui, id: &str, bottom: f32) {
     let below = ui.min_rect().bottom() - bottom;
-    ui.data_mut(|d| d.insert_temp(egui::Id::unique(("strecken", id)), below));
+    let id = egui::Id::unique(("strecken", id));
+    // Wie die Fenstergröße über Neustarts hinweg
+    ui.data_mut(|d| {
+        let most = d.get_persisted::<f32>(id).map_or(below, |b| b.max(below));
+        d.insert_persisted(id, most);
+    });
 }
 
 /// Breite eines einzeiligen Texts in Grundschrift

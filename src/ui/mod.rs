@@ -6,8 +6,11 @@ mod gpu;
 mod icons;
 mod import;
 mod kit;
+mod link;
 mod monitor;
+mod report;
 mod source;
+mod study;
 mod surface;
 mod table;
 #[cfg(test)]
@@ -249,7 +252,8 @@ fn pick_files(ui: &mut Ui, title: &str, files: &[FileItem], own: u64, on: &mut s
             for f in files {
                 let mut v = on.contains(&f.id);
                 let label = if f.same { f.name.clone() } else { format!("{}  (anderer Kopf)", f.name) };
-                if ui.add_enabled_ui(f.id != own, |ui| kit::check_row(ui, &mut v, &label)).inner.changed() {
+                let hint = if f.id == own { "Die gewählte Datei gehört immer dazu." } else { "Angehakt: Gilt auch für diese Datei." };
+                if ui.add_enabled_ui(f.id != own, |ui| kit::check_row(ui, &mut v, &label, hint)).inner.changed() {
                     if v { on.insert(f.id) } else { on.remove(&f.id) };
                 }
             }

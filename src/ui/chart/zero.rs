@@ -3,7 +3,7 @@
 //! Während der Auswahl erscheint die Kurve so, wie sie in den Nullabgleich hineingeht. Sonst
 //! spränge sie nach jedem Rahmen, und die Rahmen passten nicht mehr zu ihr.
 
-use super::{Chart, Curve, Form};
+use super::{Chart, Curve, Form, Series};
 use crate::dsp::{self, Area, Step, ZeroRef};
 use crate::ui::{icons, kit};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, StrokeKind, Ui, pos2};
@@ -50,6 +50,19 @@ pub(super) fn for_others(steps: &[Step]) -> Vec<Step> {
     steps
 }
 
+impl Series {
+    /// Auf welcher Höhe im Diagramm die Null des Nullabgleichs liegt
+    pub(super) fn zero_height(&self) -> Option<f64> {
+        let x = self.zero_x()?;
+        Some(self.dy + if self.tilt == 0.0 { 0.0 } else { self.tilt * (x - crate::fit::origin(&self.plain.as_ref()?.x)) })
+    }
+
+    /// Wo in X die Null des Nullabgleichs liegt, falls die Kurve einen hat
+    pub(super) fn zero_x(&self) -> Option<f64> {
+        dsp::last_zero(&self.steps).and(self.zero_at)
+    }
+}
+
 impl Chart {
     pub(super) fn can_pick(&self) -> bool {
         !matches!(self.form, Form::Histogram | Form::Spectrum)
@@ -61,6 +74,7 @@ impl Chart {
 
     /// Beginnt die Auswahl für Kurve `i` und legt den Schritt an, wenn es ihn noch nicht gibt.
     pub fn pick_zero(&mut self, i: usize) {
+        self.close_fit(false);
         let s = &mut self.series[i];
         let there = s.steps.iter().position(|s| matches!(s, Step::Zero(ZeroRef::Areas(_))));
         let k = there.unwrap_or_else(|| {
@@ -91,10 +105,31 @@ impl Chart {
             if s.hold != hold {
                 s.hold = hold;
                 s.stale = true;
-                // Vor und nach dem Abgleich liegt die Kurve auf anderer Höhe.
-                self.refit_y = true;
             }
         }
+    }
+
+    /// Nach einem neuen Nullabgleich liegt die Null der Kurve auch im Diagramm bei 0. Ein Best-Fit
+    /// oder eine Verschiebung davor hätte sie sonst auf anderer Höhe gelassen.
+    pub(super) fn sync_zero(&mut self) {
+        let mut done = vec![];
+        for s in self.series.iter_mut().filter(|s| s.hold.is_none() && !s.bent && !s.stale && s.job.is_none() && s.plain.is_some() && s.error.is_none()) {
+            let z = dsp::last_zero(&s.steps);
+            if z == s.zeroed.as_ref() {
+                continue;
+            }
+            s.zeroed = z.cloned();
+            if let (Some(x), Some(c)) = (s.zero_x(), &s.plain) {
+                done.push((s.id, x - crate::fit::origin(&c.x)));
+            }
+            if let Some(h) = s.zero_height().filter(|h| *h != 0.0) {
+                s.dy -= h;
+                if let Some(f) = &mut s.fitted {
+                    f.by[1] -= h;
+                }
+            }
+        }
+        done.into_iter().for_each(|(id, pivot)| self.zero_base(id, pivot));
     }
 
     /// Maus im Diagramm: Rahmen ziehen, Punkte anklicken. Zeichnet auch die bisherige Auswahl.

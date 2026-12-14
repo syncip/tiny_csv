@@ -32,7 +32,7 @@ On company computers a policy may block the program. The user interface is in Ge
 the settings, and the status bar describes the file.
 
 **Reading files.** Delimiter, decimal point or comma, encoding (UTF-8, ANSI, UTF-16), metadata, header row, unit row and
-the first data row are detected, even if a parameter block sits between the header and the data.
+the first data row are detected, even if a parameter block sits between the header and the data. Exports of TwinCAT Scope are recognised with their channel names.
 Everything can be corrected under "Einlesen": click the header row and the first data row in the preview, choose a
 custom delimiter, or build your own date and time format from parts (`JJJJ_MM_TT`, `hh_mm_ss`, `TT.MM.JJJJ hh:mm:ss.fff`, …)
 with the result shown next to a value from the file. The settings can be applied to any of the open files and remembered
@@ -80,6 +80,24 @@ or the whole rows; the tables follow, and one undo step restores all files.
 **Frequency spectrum (FFT).** Sampling rate from the X column or typed in, window function, peak, RMS or power density, decibels, logarithmic
 frequency axis, averaging over segments with overlap, frequency range, and only a part of the recording. The strongest frequencies are listed.
 
+**Linking files.** "Dateien verknüpfen" brings columns of one file into another, for example the travel of a testing machine into the
+recording of a sensor, so that the sensor value can be drawn over travel. The files may have different sampling rates and lengths, and the source does
+not even need a time column. If both files contain a signal that changes at the same moments (force and strain, say), start and sampling rate are found
+automatically from its jumps and kinks; otherwise match by clock time, by equal duration, or type the values in. A preview shows both signals on top of each other.
+Values between measuring points are interpolated linearly, smoothly, as a mean or as the nearest value; before and after the source they stay empty, hold the
+last value or are extrapolated. The new columns behave like any other: use them as X axis, filter, fit, save and export them.
+
+**Checking data.** "Daten prüfen" goes through every numeric column: missing values, sensors that got stuck, signals clipped at their limit, and
+for the time column the actual sampling rate, gaps and jumps backwards. A click leads to the spot in the table.
+
+**Repeated trials and sensor characteristics.** "Mittel, Kennlinie" in the chart averages repeated trials at common X positions and shows the
+standard deviation as a band, loading and unloading separately if you like. With a known quantity on X, such as the force of a testing machine, it gives
+sensitivity, zero point, linearity, hysteresis and repeatability of a sensor, and adds the calibrated quantity to the table as a formula. Results
+open as a new table.
+
+**Record of the evaluation.** "Protokoll" under "Mehr" lists, for every open file, path, SHA-256 checksum, how it was read, and each change:
+formulas, linked columns and their time mapping, replaced and deleted values, plus the preprocessing of every curve. Saved as Markdown, with room for a remark.
+
 **Finding columns.** Wherever a column is chosen, typing narrows the list: "last" shows every column with "last" in its name.
 
 **Several files at once.** Tick which of the open files belong together, or take all with the same header in one click.
@@ -96,12 +114,15 @@ that are combined into one timestamp.
 and at similar peaks, valleys and corners; what counts and from what distance is set under "Optionen" next to "Verschieben". "Best-Fit" lays any number of
 curves onto a reference curve, or all of them onto their common course so that none is favoured: shift in X and Y, optional scaling and drift removal, robust against outliers, for the whole curve or
 just the visible part. The preview is live and shows the remaining deviation. Offsets can also be typed in.
-Every move can be undone and redone (button "Rückgängig", Ctrl+Z, Ctrl+Y), and one button puts everything back in place.
+A part you have zoomed in on stays in view while you fit, zero or filter. An applied best fit is listed under "Vorverarbeitung" and can be deleted there
+without losing other moves. The button "Rückgängig" next to "Verschieben" undoes all moves at once; Ctrl+Z and Ctrl+Y go step by step.
 
 **Preprocessing.** Zero offset, moving average, median, exponential smoothing, Savitzky-Golay, outlier removal, low-pass,
 high-pass, band-pass and band-stop without phase shift, RMS, scaling, normalising, detrending, derivative, integral.
 The original values stay unchanged; the result can be added as a new column.
 For the zero offset, drag frames around the values that should average zero, or click single points in the chart.
+Zero offset and best fit work together: with "Nullabgleich halten", zeroed curves stay at their zero and only move in X.
+The best-fit window can also add the zero offset for you, at the start of each curve or at the visible part.
 
 **Heatmap and 3D.** For line scanners with one row per profile, including extra columns such as
 `Datum;Uhrzeit;Counter;Y;P0;…;P2048`: Z columns and Y are detected and uneven feed is corrected.
