@@ -71,7 +71,7 @@ A calculated or filtered column goes next to its source, to the far right end, o
 by dragging a rectangle or with the buttons, and pan with the middle mouse button at any time. Show everything in one chart, or split it by unit or by column with a shared X axis.
 
 **Measuring.** "Messen" works in charts, heatmap and 3D. In a chart, drag frames or click points on one or all curves to get count, minimum,
-maximum, mean, median, standard deviation and more. Linear, quadratic, cubic and exponential regression are drawn with equation and R².
+maximum, mean, median, standard deviation and more. Linear, quadratic, cubic and exponential regression, polynomials up to degree 9, power (y = a·x^b) and logarithmic fits are drawn with equation and R². With several files open, only the files ticked together are measured.
 In the heatmap, frames also give a fitted plane and a quadratic surface. In 3D, click single points; frames are drawn in the heatmap.
 
 **Deleting points.** "Punkte löschen" marks points in the chart, across several curves and files at once. Delete either only the values

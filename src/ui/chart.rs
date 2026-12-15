@@ -250,6 +250,8 @@ pub struct Chart {
     /// Dateien mit derselben Nummer teilen sich Auswahl, X-Achse und Vorverarbeitung.
     team: HashMap<u64, u64>,
     hidden: HashSet<u64>,
+    /// Gewählte Datei; ihre gemeinsamen Dateien bestimmen, was gemessen wird.
+    current: u64,
     doc_slots: HashMap<u64, usize>,
     names: HashMap<u64, Known>,
     /// Ausschnitt mit der linken Maustaste aufziehen
@@ -301,6 +303,7 @@ impl Default for Chart {
             bins: 80,
             team: HashMap::new(),
             hidden: HashSet::new(),
+            current: 0,
             doc_slots: HashMap::new(),
             names: HashMap::new(),
             box_zoom: false,
@@ -566,6 +569,7 @@ impl Chart {
     /// Dateiliste: Haken bestimmen, für welche Dateien die Einstellungen gelten. Liefert eine angeklickte Datei.
     pub fn files_ui(&mut self, ui: &mut Ui, docs: &[&Document], active: u64, dark: bool) -> Option<u64> {
         self.refresh(docs);
+        self.current = active;
         if docs.len() < 2 {
             return None;
         }
@@ -834,6 +838,10 @@ impl Chart {
             for s in &mut self.series {
                 s.steps = vec![Step::Zero(ZeroRef::FirstN(1000)), Step::Lowpass { hz: 5.0, order: 4 }];
             }
+        }
+        if mode == "messen-eine" {
+            self.measure = MeasureOpts { models: [true, false, false, false], poly: true, degree: 5, power: true, ..Default::default() };
+            self.set_tool(Some(Tool::Measure));
         }
         if mode == "messen" {
             self.measure = MeasureOpts { models: [true, true, false, false], std: true, ..Default::default() };

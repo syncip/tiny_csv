@@ -63,7 +63,16 @@ pub enum Model {
     Quadratic,
     Cubic,
     Exponential,
+    /// Polynom beliebigen Grades
+    Poly(u8),
+    /// y = a·x^b
+    Power,
+    /// y = a + b·ln x
+    Log,
 }
+
+/// Höchster Grad eines Polynoms. Darüber schwingen die Kurven zwischen den Punkten nur noch.
+pub const MOST_DEGREE: u8 = 9;
 
 impl Model {
     pub const ALL: [(Self, &'static str, &'static str); 4] = [
@@ -73,13 +82,35 @@ impl Model {
         (Self::Exponential, "Exponentiell", "y = a·e^(b·x). Alle Werte müssen dasselbe Vorzeichen haben."),
     ];
 
+    /// Grad eines Polynoms, sonst `None`
+    pub fn degree(self) -> Option<usize> {
+        match self {
+            Self::Linear => Some(1),
+            Self::Quadratic => Some(2),
+            Self::Cubic => Some(3),
+            Self::Poly(n) => Some(n.clamp(1, MOST_DEGREE) as usize),
+            _ => None,
+        }
+    }
+
+    /// Name zum Anzeigen
+    pub fn name(self) -> String {
+        match self {
+            Self::Poly(n) => format!("Polynom {}. Grades", n.clamp(1, MOST_DEGREE)),
+            Self::Power => "Potenz".into(),
+            Self::Log => "Logarithmisch".into(),
+            m => Self::ALL.iter().find(|a| a.0 == m).map_or(String::new(), |a| a.1.into()),
+        }
+    }
+
+    /// Rechnet mit X selbst statt ab einem Bezugspunkt
+    pub fn raw_x(self) -> bool {
+        matches!(self, Self::Power | Self::Log)
+    }
+
     /// Zahl der freien Größen
     fn terms(self) -> usize {
-        match self {
-            Self::Linear | Self::Exponential => 2,
-            Self::Quadratic => 3,
-            Self::Cubic => 4,
-        }
+        self.degree().map_or(2, |d| d + 1)
     }
 }
 
@@ -110,20 +141,28 @@ pub fn regression(points: &[[f64; 2]], model: Model) -> Result<Regression, Strin
     }
     let t = |x: f64| (x - mid) / half;
     let mut c = vec![];
-    if model == Model::Exponential {
+    if model.raw_x() && p.iter().any(|p| p[0] <= 0.0) {
+        return Err(format!("{} geht nur, wenn alle X-Werte größer als null sind.", model.name()));
+    }
+    if model == Model::Log {
+        // Gerade über ln x, dafür reichen die Normalgleichungen.
+        c = polynomial(&p.iter().map(|p| [p[0].ln(), p[1]]).collect::<Vec<_>>(), 2).ok_or(UNSTABLE)?;
+    } else if matches!(model, Model::Exponential | Model::Power) {
         let sign = p[0][1].signum();
         if p.iter().any(|p| p[1] * sign <= 0.0) {
-            return Err("Exponentiell geht nur, wenn alle Werte dasselbe Vorzeichen haben.".into());
+            return Err(format!("{} geht nur, wenn alle Werte dasselbe Vorzeichen haben.", model.name()));
         }
+        // Beide sind y = a·e^(b·g(x)): mit g = t beim Exponential, g = ln x bei der Potenz.
+        let g = |x: f64| if model == Model::Power { x.ln() } else { t(x) };
         // Anfang über den Logarithmus, dann genau auf den Werten selbst
-        let line = polynomial(&p.iter().map(|p| [t(p[0]), (p[1] * sign).ln()]).collect::<Vec<_>>(), 2).ok_or(UNSTABLE)?;
+        let line = polynomial(&p.iter().map(|p| [g(p[0]), (p[1] * sign).ln()]).collect::<Vec<_>>(), 2).ok_or(UNSTABLE)?;
         let (mut a, mut b) = (line[0].exp() * sign, line[1]);
-        let cost = |a: f64, b: f64| p.iter().map(|p| (p[1] - a * (b * t(p[0])).exp()).powi(2)).sum::<f64>();
+        let cost = |a: f64, b: f64| p.iter().map(|p| (p[1] - a * (b * g(p[0])).exp()).powi(2)).sum::<f64>();
         let mut now = cost(a, b);
         for _ in 0..50 {
             let (mut aa, mut ab, mut bb, mut ra, mut rb) = (0.0, 0.0, 0.0, 0.0, 0.0);
             for q in &p {
-                let x = t(q[0]);
+                let x = g(q[0]);
                 let e = (b * x).exp();
                 let (da, db, r) = (e, a * x * e, q[1] - a * e);
                 (aa, ab, bb, ra, rb) = (aa + da * da, ab + da * db, bb + db * db, ra + da * r, rb + db * r);
@@ -196,6 +235,11 @@ pub fn solve(mut m: Vec<Vec<f64>>) -> Option<Vec<f64>> {
 
 impl Regression {
     pub fn at(&self, x: f64) -> f64 {
+        match self.model {
+            Model::Power => return self.c[0] * x.powf(self.c[1]),
+            Model::Log => return self.c[0] + self.c[1] * x.ln(),
+            _ => {}
+        }
         let t = (x - self.mid) / self.half;
         if self.model == Model::Exponential {
             return self.c[0] * (self.c[1] * t).exp();
@@ -205,6 +249,9 @@ impl Regression {
 
     /// Vorfaktoren zu `x − x0`, aufsteigend; bei `Exponential` `a` und `b`.
     pub fn factors(&self, x0: f64) -> Vec<f64> {
+        if self.model.raw_x() {
+            return self.c.clone();
+        }
         let (m, h) = (self.mid - x0, self.half);
         if self.model == Model::Exponential {
             return vec![self.c[0] * (-self.c[1] * m / h).exp(), self.c[1] / h];
@@ -225,8 +272,12 @@ impl Regression {
     /// Gleichung zum Ablesen, `x` zählt ab `x0`.
     pub fn text(&self, x0: f64, num: fn(f64) -> String) -> String {
         let f = self.factors(x0);
-        if self.model == Model::Exponential {
-            return format!("y = {} · e^({} · x)", num(f[0]), num(f[1]));
+        let sign = |v: f64| if v < 0.0 { " − " } else { " + " };
+        match self.model {
+            Model::Exponential => return format!("y = {} · e^({} · x)", num(f[0]), num(f[1])),
+            Model::Power => return format!("y = {} · x^{}", num(f[0]), num(f[1])),
+            Model::Log => return format!("y = {}{}{} · ln(x)", num(f[0]), sign(f[1]), num(f[1].abs())),
+            _ => {}
         }
         let mut t = String::from("y =");
         for (k, v) in f.iter().enumerate().rev() {
@@ -238,9 +289,19 @@ impl Regression {
                 (false, true) => " − ",
             };
             t += &num(v.abs());
-            t += ["", " · x", " · x²", " · x³"][k];
+            t += &power(k);
         }
         t
+    }
+}
+
+/// „ · x“ mit hochgestellter Potenz
+fn power(k: usize) -> String {
+    const UP: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+    match k {
+        0 => String::new(),
+        1 => " · x".into(),
+        _ => format!(" · x{}", k.to_string().chars().map(|c| UP[c.to_digit(10).unwrap_or(0) as usize]).collect::<String>()),
     }
 }
 
@@ -391,6 +452,28 @@ mod tests {
         assert!(regression(&[[0.0, 1.0], [0.0, 2.0], [1.0, 2.0]], Model::Quadratic).is_err(), "nur zwei verschiedene X");
         let text = regression(&[[0.0, 1.0], [1.0, 0.0], [2.0, 3.0]], Model::Quadratic).unwrap().text(0.0, |v| format!("{v:.1}"));
         assert_eq!(text, "y = 2.0 · x² − 3.0 · x + 1.0");
+    }
+
+    #[test]
+    fn weitere_ausgleichskurven() {
+        let p: Vec<[f64; 2]> = (1..=40).map(|i| f64::from(i) / 4.0).map(|x| [x, 3.0 * x.powf(1.7)]).collect();
+        let f = regression(&p, Model::Power).unwrap();
+        near(f.factors(5.0)[0], 3.0);
+        near(f.factors(0.0)[1], 1.7);
+        assert!(f.r2 > 0.999999 && f.text(0.0, |v| format!("{v:.1}")) == "y = 3.0 · x^1.7");
+        let p: Vec<[f64; 2]> = (1..=40).map(|i| f64::from(i)).map(|x| [x, 2.0 - 0.5 * x.ln()]).collect();
+        let f = regression(&p, Model::Log).unwrap();
+        assert_eq!(f.text(0.0, |v| format!("{v:.1}")), "y = 2.0 − 0.5 · ln(x)");
+        assert!(regression(&[[0.0, 1.0], [1.0, 2.0]], Model::Log).is_err());
+        // Polynom fünften Grades trifft genau
+        let p: Vec<[f64; 2]> = (0..60).map(|i| f64::from(i) / 10.0 - 3.0).map(|x| [x, 1.0 - x + 0.5 * x.powi(5)]).collect();
+        let f = regression(&p, Model::Poly(5)).unwrap();
+        let k = f.factors(0.0);
+        assert_eq!(k.len(), 6);
+        near(k[5], 0.5);
+        near(k[1], -1.0);
+        assert!(f.text(0.0, |v| format!("{v:.1}")).starts_with("y = 0.5 · x⁵ "));
+        assert_eq!(Model::Poly(5).name(), "Polynom 5. Grades");
     }
 
     #[test]

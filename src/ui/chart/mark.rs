@@ -40,11 +40,38 @@ pub struct MeasureOpts {
     pub extremes: bool,
     /// Gleichungen neben die Kurven schreiben
     pub text: bool,
+    /// Polynom höheren Grades, Potenz und Logarithmus
+    pub poly: bool,
+    pub degree: u8,
+    pub power: bool,
+    pub log: bool,
 }
 
 impl Default for MeasureOpts {
     fn default() -> Self {
-        Self { models: [false; 4], mean: true, std: false, extremes: true, text: true }
+        Self { models: [false; 4], mean: true, std: false, extremes: true, text: true, poly: false, degree: 4, power: false, log: false }
+    }
+}
+
+impl MeasureOpts {
+    /// Gewählte Ausgleichskurven in fester Reihenfolge
+    pub fn chosen(&self) -> Vec<Model> {
+        let mut v: Vec<Model> = Model::ALL.iter().zip(self.models).filter(|m| m.1).map(|m| m.0.0).collect();
+        if self.poly {
+            let d = self.degree.clamp(2, crate::stats::MOST_DEGREE);
+            // Grad 2 und 3 gibt es schon als eigene Wahl.
+            let m = match d {
+                2 => Model::Quadratic,
+                3 => Model::Cubic,
+                n => Model::Poly(n),
+            };
+            if !v.contains(&m) {
+                v.insert(v.iter().position(|m| *m == Model::Exponential).unwrap_or(v.len()), m);
+            }
+        }
+        v.extend(self.power.then_some(Model::Power));
+        v.extend(self.log.then_some(Model::Log));
+        v
     }
 }
 
@@ -61,7 +88,7 @@ struct Basis {
     curve: Arc<Curve>,
     at: Option<Arc<Vec<u32>>>,
     shift: [f64; 2],
-    models: [bool; 4],
+    models: Vec<Model>,
 }
 
 impl PartialEq for Basis {
@@ -79,7 +106,7 @@ struct Measured {
     stats: Summary,
     /// Erster und letzter Punkt in der Reihenfolge der Datei
     ends: [[f64; 2]; 2],
-    fits: Vec<(&'static str, Result<Regression, String>)>,
+    fits: Vec<(String, Result<Regression, String>)>,
 }
 
 impl Basis {
@@ -92,7 +119,7 @@ impl Basis {
             None => (0..n).map(point).collect(),
         };
         p.retain(|p| p[0].is_finite() && p[1].is_finite());
-        let fits = Model::ALL.iter().zip(self.models).filter(|m| m.1).map(|((m, name, _), _)| (*name, regression(&p, *m))).collect();
+        let fits = self.models.iter().map(|m| (m.name(), regression(&p, *m))).collect();
         Some(Measured { stats: summary(&p)?, ends: [*p.first()?, *p.last()?], fits })
     }
 }
@@ -200,9 +227,28 @@ impl Chart {
     }
 
     /// Kurven, auf die das Werkzeug wirkt
+    /// Wie in der Dateiliste angehakt: nur die gemeinsamen Dateien. Zeigt die gewählte Datei keine Kurve, gelten alle.
     fn markable(&self) -> Vec<usize> {
         let only = self.marks.as_ref().and_then(|m| m.only);
-        (0..self.series.len()).filter(|&i| self.visible(&self.series[i]) && only.is_none_or(|id| id == self.series[i].id)).collect()
+        let shown = |i: &usize| self.visible(&self.series[*i]);
+        let team = self.targets(self.current);
+        let ours = (0..self.series.len()).filter(shown).any(|i| team.contains(&self.series[i].doc));
+        let mine = |i: &usize| !ours || team.contains(&self.series[*i].doc);
+        (0..self.series.len()).filter(shown).filter(mine).filter(|&i| only.is_none_or(|id| id == self.series[i].id)).collect()
+    }
+
+    /// Alle sichtbaren Kurven gehören zum Werkzeug.
+    fn everything(&self) -> bool {
+        let only = self.marks.as_ref().and_then(|m| m.only);
+        let n = self.series.iter().filter(|s| self.visible(s)).count();
+        only.is_none() && self.markable().len() == n
+    }
+
+    /// Dateien der Kurven, die gemessen werden
+    #[cfg(test)]
+    pub fn measured_docs(&mut self, current: u64) -> Vec<u64> {
+        self.current = current;
+        self.measured().into_iter().map(|i| self.series[i].doc).collect()
     }
 
     /// Gemessen wird die Auswahl, ohne Auswahl jede Kurve ganz.
@@ -234,7 +280,7 @@ impl Chart {
             return;
         }
         let list = self.measured();
-        let models = self.measure.models;
+        let models = self.measure.chosen();
         let Some(m) = &mut self.marks else { return };
         let ids: Vec<u64> = list.iter().map(|&i| self.series[i].id).collect();
         m.found.retain(|id, _| ids.contains(id));
@@ -251,7 +297,7 @@ impl Chart {
                 m.found.insert(s.id, (basis, r));
             }
             let Some(curve) = s.curve.clone().filter(|_| !s.stale && s.job.is_none()) else { continue };
-            let want = Basis { curve, at: m.sets.get(&s.id).map(|s| s.at.clone()), shift: [s.dx, s.dy], models };
+            let want = Basis { curve, at: m.sets.get(&s.id).map(|s| s.at.clone()), shift: [s.dx, s.dy], models: models.clone() };
             if m.found.get(&s.id).is_none_or(|f| f.0 != want) && m.jobs.len() < 8 {
                 let work = want.clone();
                 m.jobs.insert(s.id, (want, Job::spawn("Kennwerte", move |_| work.measure())));
@@ -409,7 +455,8 @@ impl Chart {
             let tint = color.lerp_to_gamma(ink, 0.55);
             paint.line(line, Stroke::new(2.0, tint));
             if o.text {
-                lines.push((format!("{}   R² {}", fit.text(base(s, m.x), fmt_num), percent(fit.r2)), tint));
+                let x0 = if fit.model.raw_x() { 0.0 } else { base(s, m.x) };
+                lines.push((format!("{}   R² {}", fit.text(x0, fmt_num), percent(fit.r2)), tint));
             }
         }
         if o.extremes {
@@ -448,12 +495,22 @@ impl Chart {
                 Tool::Erase => ("Punkte löschen", "Gelöscht wird erst mit einem der beiden Knöpfe."),
             };
             ui.label(RichText::new(title).font(kit::bold(13.0)));
-            let names: Vec<(u64, String)> = self.series.iter().filter(|s| self.visible(s)).map(|s| (s.id, self.short(s))).collect();
-            let now = only.and_then(|id| names.iter().find(|n| n.0 == id)).map_or("Alle Kurven", |n| &n.1);
+            // Nur die Kurven der gemeinsamen Dateien stehen zur Wahl.
+            let all = if only.is_none() && !self.everything() { "Gemeinsame Kurven" } else { "Alle Kurven" };
+            let pool: Vec<usize> = {
+                let keep = self.marks.as_mut().map(|m| m.only.take());
+                let v = self.markable();
+                if let (Some(m), Some(k)) = (self.marks.as_mut(), keep) {
+                    m.only = k;
+                }
+                v
+            };
+            let names: Vec<(u64, String)> = pool.iter().map(|&i| (self.series[i].id, self.short(&self.series[i]))).collect();
+            let now = only.and_then(|id| names.iter().find(|n| n.0 == id)).map_or(all, |n| &n.1);
             let b = ui.button(format!("{} ⏷", kit::clip(ui, now, 150.0, FontId::proportional(13.0), true)));
-            let b = b.on_hover_text("Auf welche Kurven Rahmen und Klicks wirken");
+            let b = b.on_hover_text("Auf welche Kurven Rahmen und Klicks wirken. Zur Wahl stehen die Kurven der Dateien, die in der Dateiliste gemeinsam angehakt sind.");
             let pick = kit::menu(&b, |ui| {
-                let mut pick = ui.selectable_label(only.is_none(), "Alle Kurven").clicked().then_some(None);
+                let mut pick = ui.selectable_label(only.is_none(), all).clicked().then_some(None);
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     for (id, n) in &names {
                         if ui.selectable_label(only == Some(*id), n).clicked() {
@@ -533,7 +590,15 @@ impl Chart {
             for (on, (_, name, hint)) in o.models.iter_mut().zip(&Model::ALL) {
                 kit::check_row(ui, on, name, hint);
             }
-            if o.models.contains(&true) {
+            kit::row(ui, |ui| {
+                let hint = "Polynom höheren Grades, etwa hoch 4 oder hoch 5. Hohe Grade schwingen zwischen den Punkten und taugen nicht zum Hochrechnen.";
+                kit::check(ui, &mut o.poly, "Polynom vom Grad", hint);
+                let most = crate::stats::MOST_DEGREE;
+                ui.add_enabled(o.poly, egui::DragValue::new(&mut o.degree).range(2..=most).speed(0.05)).on_hover_text(format!("Höchste Potenz von x, 2 bis {most}"));
+            });
+            kit::check_row(ui, &mut o.power, "Potenz", "y = a·xᵇ, etwa für Federn, Strömung oder Kriechen. Alle X größer als null, alle Werte mit gleichem Vorzeichen.");
+            kit::check_row(ui, &mut o.log, "Logarithmisch", "y = a + b·ln(x), für Verläufe, die immer langsamer steigen. Alle X größer als null.");
+            if !o.chosen().is_empty() {
                 kit::check_row(ui, &mut o.text, "Gleichung im Bild zeigen", "Schreibt Gleichung und Bestimmtheitsmaß R² neben die Ausgleichskurve im Diagramm.");
             }
         });
@@ -595,10 +660,10 @@ impl Chart {
                 }
                 for (name, fit) in &r.fits {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(*name).font(kit::bold(12.5)));
+                    ui.label(RichText::new(name.as_str()).font(kit::bold(12.5)));
                     match fit {
                         Ok(f) => {
-                            let x0 = base(s, t.x);
+                            let x0 = if f.model.raw_x() { 0.0 } else { base(s, t.x) };
                             ui.add(egui::Label::new(f.text(x0, fmt_num)).wrap().selectable(true));
                             if x0 != 0.0 {
                                 kit::note(ui, format!("x zählt ab {}{}", at_x(x0), if time { ", in Sekunden" } else { "" }));
@@ -620,8 +685,9 @@ impl Chart {
         if !table.is_empty() && kit::buttons(ui, &[("Werte kopieren", "Alle Kennwerte als Tabelle, zum Einfügen in Excel", true)]).is_some() {
             let first = "\nAnzahl\nMinimum\nMaximum\nSpanne\nMittelwert\nMedian\nStandardabweichung\nEffektivwert\nAbstand in X\nAbstand in Y";
             let mut names: Vec<String> = first.split('\n').map(String::from).collect();
-            for ((_, name, _), _) in Model::ALL.iter().zip(self.measure.models).filter(|m| m.1) {
-                names.extend([name.to_string(), format!("{name} R²")]);
+            for m in self.measure.chosen() {
+                let name = m.name();
+                names.extend([format!("{name} R²"), name].into_iter().rev());
             }
             let mut text = String::new();
             for (k, n) in names.iter().enumerate() {

@@ -137,7 +137,11 @@ pub fn style(ctx: &Context) {
             v.extreme_bg_color = field;
             v.faint_bg_color = c.band;
             v.selection.bg_fill = c.pick;
-            v.selection.stroke = Stroke::new(1.0, if dark { Color32::WHITE } else { rgb(0x0c3c6e) });
+            // Auch der Rahmen eines Eingabefelds, solange man darin schreibt: kräftig, damit man es sieht.
+            v.selection.stroke = Stroke::new(2.0, if dark { rgb(0x7fb8ff) } else { rgb(0x0b62c4) });
+            // Ein Cursor, der nicht blinkt, ist immer zu sehen.
+            v.text_cursor.stroke = Stroke::new(2.0, if dark { Color32::WHITE } else { rgb(0x0b3a70) });
+            v.text_cursor.blink = false;
             v.hyperlink_color = c.accent;
             v.button_frame = true;
             let w = &mut v.widgets;
@@ -380,7 +384,7 @@ pub fn choice<T: PartialEq + Copy>(ui: &mut Ui, v: &mut T, items: &[(T, &str, &s
             ui.visuals().extreme_bg_color
         };
         ui.painter().rect_filled(cell, 0.0, fill);
-        let ink = if on { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
+        let ink = if on { picked_ink(ui) } else { ui.visuals().text_color() };
         let font = FontId::proportional(12.5);
         let text = clip(ui, name, w - 4.0, font.clone(), false);
         ui.painter().text(cell.center(), Align2::CENTER_CENTER, text, font, ink);
@@ -420,7 +424,7 @@ pub fn entry(ui: &mut Ui, text: &str, on: bool, reserve: f32) -> Response {
     }
     let font = FontId::proportional(13.0);
     let shown = clip(ui, text, rect.width() - 12.0, font.clone(), true);
-    let ink = if on { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
+    let ink = if on { picked_ink(ui) } else { ui.visuals().text_color() };
     ui.painter().text(pos2(rect.min.x + 6.0, rect.center().y), Align2::LEFT_CENTER, &shown, font, ink);
     if shown != text { r.on_hover_text(text) } else { r }
 }
@@ -757,4 +761,9 @@ pub fn busy(ui: &Ui, area: Rect, b: &Busy) {
         let text = clip(ui, &text, w - 110.0, font.clone(), false);
         p.text(pos2(rect.min.x + 12.0, rect.max.y - 15.0), Align2::LEFT_CENTER, text, font, v.weak_text_color());
     }
+}
+
+/// Schrift auf einem gewählten Eintrag
+fn picked_ink(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode { Color32::WHITE } else { rgb(0x0c3c6e) }
 }

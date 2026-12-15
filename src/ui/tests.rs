@@ -1152,6 +1152,7 @@ fn punkte_markieren_und_messen() {
     let (_u, e) = doc(&(0..100).fold(String::from("Zeit;Kraft\n"), |s, i| s + &format!("{i};{}\n", i * 2 + 50)));
     let docs = [&d, &e];
     let mut b = Bench::new();
+    use crate::stats::Model;
     let mut c = Chart::default();
     c.toggle(&docs, d.id, 1);
     c.toggle(&docs, e.id, 1);
@@ -1180,6 +1181,17 @@ fn punkte_markieren_und_messen() {
     let (s, f) = c.measured_stats(0).unwrap();
     assert_eq!((s.n, s.mean, s.min[1], s.max[1]), (100, 99.0, 0.0, 198.0), "ohne Auswahl die ganze Kurve");
     assert!((f[0].factors(0.0)[1] - 2.0).abs() < 1e-9 && f.len() == 2);
+    // Ist nur die gewählte Datei angehakt, wird auch nur ihre Kurve gemessen.
+    assert_eq!(c.measured_docs(e.id), vec![e.id]);
+    assert_eq!(c.measured_docs(0), vec![d.id, e.id], "ohne gewählte Datei alle");
+    // Grad und weitere Formen lassen sich wählen.
+    c.measure.poly = true;
+    c.measure.degree = 5;
+    c.measure.log = true;
+    assert_eq!(c.measure.chosen(), [Model::Linear, Model::Quadratic, Model::Poly(5), Model::Log]);
+    c.measure.degree = 2;
+    assert_eq!(c.measure.chosen(), [Model::Linear, Model::Quadratic, Model::Log], "Grad 2 gibt es schon");
+    (c.measure.poly, c.measure.log) = (false, false);
     // Ein Rahmen trifft beide Kurven, die Ansicht bleibt stehen.
     b.drag(ort(v, 19.5, 30.0), ort(v, 30.5, 120.0), Modifiers::NONE, &mut |ui| c.show(ui, &docs, false));
     assert_eq!(c.shown_bounds(), v);
