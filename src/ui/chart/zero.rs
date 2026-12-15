@@ -110,15 +110,23 @@ impl Chart {
     }
 
     /// Nach einem neuen Nullabgleich liegt die Null der Kurve auch im Diagramm bei 0. Ein Best-Fit
-    /// oder eine Verschiebung davor hätte sie sonst auf anderer Höhe gelassen.
+    /// oder eine Verschiebung davor hätte sie sonst auf anderer Höhe gelassen. Der Abgleich geht vor:
+    /// Was von Hand verschoben war, auch in X, ist danach wieder an seinem Platz.
     pub(super) fn sync_zero(&mut self) {
         let mut done = vec![];
+        // Im Best-Fit-Fenster gilt seine Vorschau; es rechnet ohnehin neu.
+        let fitting = self.best.is_some();
         for s in self.series.iter_mut().filter(|s| s.hold.is_none() && !s.bent && !s.stale && s.job.is_none() && s.plain.is_some() && s.error.is_none()) {
             let z = dsp::last_zero(&s.steps);
             if z == s.zeroed.as_ref() {
                 continue;
             }
+            let fresh = z.is_some();
             s.zeroed = z.cloned();
+            if fresh && !fitting {
+                s.dx = s.computed_place()[0];
+                s.dy = s.computed_place()[1];
+            }
             if let (Some(x), Some(c)) = (s.zero_x(), &s.plain) {
                 done.push((s.id, x - crate::fit::origin(&c.x)));
             }

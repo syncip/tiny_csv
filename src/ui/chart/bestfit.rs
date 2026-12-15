@@ -95,6 +95,8 @@ pub(super) struct BestFit {
     pub o: Options,
     /// Der Nullabgleich bleibt erhalten.
     pub hold: bool,
+    /// Von Hand Verschobenes wurde zurückgesetzt.
+    unmoved: bool,
     /// Vorverarbeitung vor und nach dem Anlegen fehlender Nullabgleiche
     steps: Vec<(u64, Vec<Step>, Vec<Step>)>,
     /// Name des Bezugs
@@ -120,6 +122,18 @@ impl Series {
     pub(super) fn set_place(&mut self, p: [f64; 4]) {
         self.bent |= (self.factor, self.tilt) != (p[2], p[3]);
         [self.dx, self.dy, self.factor, self.tilt] = p;
+    }
+
+    /// Lage ohne die Verschiebung von Hand: nur was ein Best-Fit beigetragen hat
+    pub(super) fn computed_place(&self) -> [f64; 4] {
+        let by = self.fitted.as_ref().map_or(NEUTRAL, |f| f.by);
+        [by[0], by[1], self.factor, self.tilt]
+    }
+
+    /// Ist die Kurve von Hand verschoben?
+    pub(super) fn hand_moved(&self) -> bool {
+        let p = self.computed_place();
+        (self.dx - p[0]).abs() > 1e-12 * self.dx.abs().max(1.0) || (self.dy - p[1]).abs() > 1e-12 * self.dy.abs().max(1.0)
     }
 }
 
@@ -147,16 +161,25 @@ impl Chart {
         let axes = (self.axes.own_y, self.axes.own_x);
         self.set_axes(OwnY::Shared, false);
         let hold = self.series.iter().any(|s| ids.contains(&s.id) && dsp::last_zero(&s.steps).is_some());
+        // Best-Fit geht vor: Von Hand Verschobenes rechnet er von seinem Platz aus neu. Abbrechen holt es zurück.
+        let unmoved = self.series.iter().any(|s| ids.contains(&s.id) && s.hand_moved());
+        let old: Vec<Base> = self.series.iter().map(|s| Base { id: s.id, place: s.place(), old: (s.place(), s.fitted.clone()) }).collect();
+        for s in self.series.iter_mut().filter(|s| ids.contains(&s.id)) {
+            let p = s.computed_place();
+            s.set_place(p);
+        }
+        self.adapt = true;
         self.best = Some(BestFit {
             reference: Some(ids[0]),
             moving: ids.into_iter().collect(),
             axes,
             o: self.fit_opts,
             hold,
+            unmoved,
             steps: vec![],
             to: String::new(),
             part: None,
-            base: self.series.iter().map(|s| Base { id: s.id, place: s.place(), old: (s.place(), s.fitted.clone()) }).collect(),
+            base: old.into_iter().zip(&self.series).map(|(b, s)| Base { place: s.place(), ..b }).collect(),
             key: String::new(),
             job: None,
             results: vec![],
@@ -496,6 +519,9 @@ impl BestFit {
             });
         }
         let o = self.o;
+        if self.unmoved {
+            kit::note(ui, "Von Hand Verschobenes liegt wieder an seinem Platz; der Best-Fit rechnet von dort. Abbrechen holt die Verschiebung zurück.");
+        }
         ui.separator();
         if !(o.x || o.y || o.scale || o.tilt) {
             kit::note(ui, "Wähle aus, was angepasst werden darf.");

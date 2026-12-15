@@ -1127,7 +1127,8 @@ impl Chart {
             });
             ui.add_enabled_ui(self.can_pick(), |ui| {
                 let hint = "Kurve mit der Maus ziehen, um sie auszurichten. Geht auch ohne diesen Schalter mit gedrückter Umschalttaste. \
-                            Die mittlere Maustaste verschiebt weiterhin die Ansicht.";
+                            Die mittlere Maustaste verschiebt weiterhin die Ansicht. \
+                            Nullabgleich und Best-Fit gehen vor: Sie setzen das Verschieben von Hand zurück.";
                 kit::column(ui, |ui| {
                     if kit::small(ui, icons::MOVE, "Verschieben", self.moving).on_hover_text(hint).clicked() {
                         self.moving = !self.moving;

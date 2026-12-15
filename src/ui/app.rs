@@ -1667,7 +1667,7 @@ impl App {
         });
         let mut toggle = None;
         kit::section(ui, "y", format!("Y-Werte ({} Spalten)", thousands(n as u64)), true, |ui| {
-            kit::wide(ui, egui::TextEdit::singleline(&mut self.col_filter).hint_text("Spalte suchen …").id(egui::Id::new("spalte_suchen")));
+            kit::wide(ui, egui::TextEdit::singleline(&mut self.col_filter).hint_text("Spalte suchen …").id(egui::Id::unique("spalte_suchen")));
             let f = self.col_filter.trim();
             let list: Vec<usize> =
                 if f.is_empty() { (0..n).collect() } else { (0..n).filter(|&c| super::matches(&name(c), f)).take(5000).collect() };
@@ -2635,7 +2635,7 @@ impl App {
         self.open.iter_mut().filter_map(|o| o.surface.as_mut()).for_each(|s| s.demo(&mode, frames));
         if mode == "suchen" && frames == 30 {
             self.col_filter = "Kr".into();
-            super::complete::focus_end(ctx, egui::Id::new("spalte_suchen"), &self.col_filter);
+            super::complete::focus_end(ctx, egui::Id::unique("spalte_suchen"), &self.col_filter);
         }
         if mode == "loeschen" && frames == 40 {
             self.chart.mark_rows(&(1000..1400).chain([2500, 5200]).collect::<Vec<_>>());

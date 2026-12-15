@@ -819,7 +819,14 @@ fn best_fit_legt_nullabgleich_an() {
 fn best_fit_in_der_liste_loeschen() {
     let (_t, d, mut b, mut c) = versetzt();
     c.series[1].dx = 1.0;
+    c.series[0].dy = 0.5;
     settle(&mut b, &mut c, &d);
+    // Best-Fit geht vor: Von Hand Verschobenes rechnet er vom eigenen Platz aus, auch beim Bezug.
+    c.open_fit();
+    assert_eq!([c.series[0].dy, c.series[1].dx], [0.0; 2]);
+    c.close_fit(false);
+    assert_eq!([c.series[0].dy, c.series[1].dx], [0.5, 1.0], "Abbrechen holt die Verschiebung zurück");
+    c.series[0].dy = 0.0;
     c.open_fit();
     settle_fit(&mut b, &mut c, &d);
     c.close_fit(true);
@@ -840,7 +847,8 @@ fn best_fit_in_der_liste_loeschen() {
     // Das Kreuz sitzt rechts außen in der Zeile.
     draw(&mut b, &mut c, Some(pos2(1000.0 - 24.0, card.y)));
     settle(&mut b, &mut c, &d);
-    assert!((c.series[1].dx - 1.0).abs() < 1e-9 && c.series[1].dy == 0.0, "{} {}", c.series[1].dx, c.series[1].dy);
+    // Die Verschiebung von Hand war schon mit dem Best-Fit verschwunden.
+    assert!(c.series[1].dx == 0.0 && c.series[1].dy == 0.0, "{} {}", c.series[1].dx, c.series[1].dy);
     draw(&mut b, &mut c, None);
     assert!(!b.texts.iter().any(|t| t.0.starts_with("Best-Fit auf")));
     // Auch das Löschen ist ein Schritt, der sich zurücknehmen lässt.
@@ -1346,4 +1354,25 @@ fn heatmap_messen() {
     let f = sums.fit(3).unwrap();
     assert!((f.c[1] - 1.0).abs() < 1e-6 && (f.c[2] - 2.0).abs() < 1e-6 && f.r2 > 0.999999, "{f:?}");
     assert_eq!(s.gauge_found(1).unwrap().0.mean(), 7.0 + 66.0);
+}
+
+/// Ein Nullabgleich geht vor: Was von Hand verschoben war, liegt danach wieder an seinem Platz.
+#[test]
+fn nullabgleich_hebt_verschieben_auf() {
+    use crate::dsp::{Step, ZeroRef};
+    let (_t, d) = doc(&(0..200).fold(String::from("Zeit;Kraft\n"), |s, i| s + &format!("{};{}\n", i, 50 + i)));
+    let mut b = Bench::new();
+    let mut c = Chart::default();
+    c.toggle(&[&d], d.id, 1);
+    settle(&mut b, &mut c, &d);
+    (c.series[0].dx, c.series[0].dy) = (30.0, -12.0);
+    settle(&mut b, &mut c, &d);
+    c.set_steps(0, vec![Step::Zero(ZeroRef::FirstN(1))]);
+    settle(&mut b, &mut c, &d);
+    assert_eq!([c.series[0].dx, c.series[0].dy], [0.0; 2]);
+    assert_eq!(c.max_y(0), Some(199.0));
+    // Verschieben danach bleibt, solange kein neuer Abgleich kommt.
+    c.series[0].dy = 5.0;
+    settle(&mut b, &mut c, &d);
+    assert_eq!(c.series[0].dy, 5.0);
 }

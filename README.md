@@ -116,8 +116,8 @@ that are combined into one timestamp.
 and at similar peaks, valleys and corners; what counts and from what distance is set under "Optionen" next to "Verschieben". "Best-Fit" lays any number of
 curves onto a reference curve, or all of them onto their common course so that none is favoured: shift in X and Y, optional scaling and drift removal, robust against outliers, for the whole curve or
 just the visible part. The preview is live and shows the remaining deviation. Offsets can also be typed in.
-A part you have zoomed in on stays in view while you fit, zero or filter. An applied best fit is listed under "Vorverarbeitung" and can be deleted there
-without losing other moves. The button "Rückgängig" next to "Verschieben" undoes all moves at once; Ctrl+Z and Ctrl+Y go step by step.
+A part you have zoomed in on stays in view while you fit, zero or filter. An applied best fit is listed under "Vorverarbeitung" and can be deleted there.
+Zero offset and best fit take priority over dragging: they put a curve moved by hand back in place first (cancelling the best fit brings the move back). The button "Rückgängig" next to "Verschieben" undoes all moves at once; Ctrl+Z and Ctrl+Y go step by step.
 
 **Preprocessing.** Zero offset, moving average, median, exponential smoothing, Savitzky-Golay, outlier removal, low-pass,
 high-pass, band-pass and band-stop without phase shift, RMS, scaling, normalising, detrending, derivative, integral.
