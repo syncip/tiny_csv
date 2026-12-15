@@ -418,7 +418,12 @@ fn heatmap_mit_achsen_aus_spalten() {
             std::thread::sleep(Duration::from_millis(3));
         }
     };
-    settle(&mut b, &mut s);
+    for _ in 0..20 {
+        settle(&mut b, &mut s);
+        if s.is_complete() {
+            break;
+        }
+    }
     assert!(s.is_complete());
     assert_eq!(s.axis_texts()[1], ("Y".into(), 0.5, 1.0));
 

@@ -103,6 +103,8 @@ formulas, linked columns and their time mapping, replaced and deleted values, pl
 **Several files at once.** Tick which of the open files belong together, or take all with the same header in one click.
 Column selection, X axis and preprocessing then apply to all ticked files. Columns are matched by name.
 "Alle schließen" closes every open file, after asking whether to save changes.
+A file opened later joins in: if its header matches, it is read with the same settings as the others (header row, units, invalid values),
+gets the calculated and filtered columns that were made for all of them, and appears in the chart with the same preprocessing.
 
 **Several axes.** Under "Achsen" each unit or each curve can have its own Y axis, and each file its own X axis. Moving a curve then moves
 only its axis, so axis labels and readouts keep showing the measured values. Drag an axis to shift it, use the mouse wheel on it to stretch it.

@@ -62,6 +62,14 @@ impl ReadAs {
     }
 }
 
+#[cfg(test)]
+impl ReadAs {
+    /// Nur andere Einheiten, wie nach dem Fenster „Einlesen“
+    pub fn units_only(targets: Vec<u64>, fmt: &Format, units: Vec<(String, String)>) -> Self {
+        ReadAs { targets, base: fmt.clone(), fmt: fmt.clone(), types: vec![], units, invalid: vec![] }
+    }
+}
+
 impl Profile {
     pub fn read_as(&self, doc: u64) -> ReadAs {
         let types = self.types.iter().map(|(n, k, p)| {

@@ -85,6 +85,8 @@ struct Open {
     calc: Option<(u64, Job<Option<Results>>)>,
     /// Stand, dessen Formeln auf Wunsch nicht gerechnet werden
     calc_off: Option<u64>,
+    /// Gerade geöffnet: übernimmt, was für Dateien mit gleichem Kopf gilt, sobald sie gelesen ist.
+    fresh: bool,
 }
 
 impl Open {
@@ -99,6 +101,7 @@ impl Open {
             invalid: None,
             calc: None,
             calc_off: None,
+            fresh: true,
         }
     }
 }
@@ -188,6 +191,21 @@ struct FilterDialog {
     error: Option<String>,
 }
 
+/// Spalte, die für alle Dateien mit gleichem Kopf angelegt wurde. Neue Dateien mit diesem Kopf bekommen sie auch.
+#[derive(Clone)]
+struct Shared {
+    /// Ausgangsspalte
+    key: String,
+    files: HashSet<u64>,
+    what: Redo,
+}
+
+#[derive(Clone)]
+enum Redo {
+    Formula { text: String, name: String, place: Place },
+    Filter { steps: Vec<Step>, rate: Option<f64>, place: Place },
+}
+
 /// Läuft im Hintergrund und wird als Spalte eingesetzt.
 struct Computing {
     doc: u64,
@@ -254,6 +272,9 @@ pub struct App {
     formula: Option<FormulaDialog>,
     filter: Option<FilterDialog>,
     link: Option<Link>,
+    /// Einleseeinstellungen dieser Sitzung: Datei, Aufbau, Einstellungen. Die jüngsten stehen hinten.
+    reads: Vec<(u64, String, Profile)>,
+    shared: Vec<Shared>,
     inspect: Option<Inspect>,
     trials: Option<Trials>,
     report: Option<Report>,
@@ -295,6 +316,8 @@ pub struct Script {
     pub out: PathBuf,
     pub mode: String,
     pub frames: u32,
+    /// Wird erst später geöffnet
+    pub later: Option<PathBuf>,
 }
 
 pub(super) fn delim_name(d: u8) -> &'static str {
@@ -392,6 +415,8 @@ impl App {
             formula: None,
             filter: None,
             link: None,
+            reads: vec![],
+            shared: vec![],
             inspect: None,
             trials: None,
             report: None,
@@ -709,6 +734,8 @@ impl App {
             Some((_, Poll::Failed)) => self.find.job = None,
             _ => {}
         }
+        let first = self.open.iter().filter(|o| o.doc.ready() && o.signature.is_none());
+        let mut found: HashMap<u64, ReadAs> = first.filter_map(|o| Some((o.doc.id, self.read_for(&o.doc)?))).collect();
         for o in &mut self.open {
             if !o.doc.ready() {
                 continue;
@@ -716,8 +743,7 @@ impl App {
             o.doc.index_job = None;
             if o.signature.is_none() {
                 let sig = import::signature(&o.doc);
-                if let Some(p) = self.settings.profiles.get(&sig) {
-                    let r = p.read_as(o.doc.id);
+                if let Some(r) = found.remove(&o.doc.id) {
                     o.doc.set_format(r.format_for(&o.doc.view.fmt));
                     o.types = Some(r.types);
                     o.units = Some(r.units);
@@ -770,6 +796,11 @@ impl App {
                 o.calc = Some((o.doc.revision, Job::spawn("Formeln", move |p| heavy(|| calc::run(v, p)))));
             }
         }
+        let fresh = self.open.iter().position(|o| o.fresh && o.signature.is_some() && o.types.is_none() && o.units.is_none() && o.invalid.is_none() && o.doc.ready());
+        if let Some(i) = fresh {
+            self.open[i].fresh = false;
+            self.adopt(i);
+        }
         // Sicherungen, die beim Speichern noch gesperrt waren
         self.leftovers.retain(|p| p.exists() && std::fs::remove_file(p).is_err());
         self.updater.poll();
@@ -790,6 +821,99 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(30));
         } else if !self.leftovers.is_empty() {
             ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    /// Einleseeinstellungen für eine neu geöffnete Datei: aus dieser Sitzung, wenn eine Datei gleichen Aufbaus so gelesen
+    /// wurde, sonst gemerkte.
+    fn read_for(&self, d: &Document) -> Option<ReadAs> {
+        let sig = import::signature(d);
+        if let Some(p) = self.reads.iter().rev().find(|r| r.1 == sig) {
+            return Some(p.2.read_as(d.id));
+        }
+        // Wurde die Kopfzeile erst von Hand gefunden, hilft der Vergleich ihrer Namen.
+        let like = |a: &Document| {
+            let Some(h) = a.view.fmt.header_row.filter(|h| *h < d.view.n_rows()) else { return false };
+            let names: Vec<String> = (0..a.view.n_cols()).map(|c| a.view.cell(h, c).trim().to_owned()).filter(|n| !n.is_empty()).collect();
+            let hits = names.iter().filter(|n| (0..d.view.n_cols()).any(|c| d.view.cell(h, c).trim() == n.as_str())).count();
+            names.len() >= 2 && hits * 5 >= names.len() * 4
+        };
+        for (src, _, p) in self.reads.iter().rev() {
+            if let Some(a) = self.open.iter().map(|o| &o.doc).find(|a| a.id == *src && a.id != d.id && a.ready()) {
+                if like(a) {
+                    return Some(p.read_as(d.id));
+                }
+            }
+        }
+        self.settings.profiles.get(&sig).map(|p| p.read_as(d.id))
+    }
+
+    /// Eine neu gelesene Datei bekommt die Spalten und die Kurven der Dateien mit gleichem Kopf.
+    fn adopt(&mut self, i: usize) {
+        let id = self.open[i].doc.id;
+        let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+        self.chart.refresh(&docs);
+        let peers: Vec<u64> = self.chart.peers(id).into_iter().filter(|p| *p != id).collect();
+        if peers.is_empty() {
+            return;
+        }
+        let mut made = 0;
+        let mut failed = vec![];
+        for k in 0..self.shared.len() {
+            let s = self.shared[k].clone();
+            if !s.files.iter().any(|f| peers.contains(f)) {
+                continue;
+            }
+            let Some(i) = self.pos(id) else { return };
+            let v = &self.open[i].doc.view;
+            let at = Names::new(v).find(&s.key);
+            let exists = |n: &str| (0..v.n_cols()).any(|c| v.col_name(c) == n);
+            let r = match s.what {
+                Redo::Formula { text, name, place } => {
+                    if (place == Place::Replace && at.is_none()) || (place != Place::Replace && exists(&name)) {
+                        continue;
+                    }
+                    let f = FormulaDialog { doc: id, col: at.unwrap_or(0), text, name, place, files: HashSet::from([id]), error: None };
+                    self.add_formula(&f).map(|_| ())
+                }
+                Redo::Filter { steps, rate, place } => {
+                    let Some(at) = at else { continue };
+                    if place != Place::Replace && exists(&format!("{} (gefiltert)", v.col_name(at))) {
+                        continue;
+                    }
+                    let f = FilterDialog { doc: id, col: at, steps, rate, place, files: HashSet::from([id]), error: None };
+                    self.run_filter(&f);
+                    Ok(())
+                }
+            };
+            match r {
+                Ok(()) => {
+                    made += 1;
+                    self.shared[k].files.insert(id);
+                }
+                Err(e) => failed.push(e),
+            }
+        }
+        // Kurven wie in der gewählten Datei, sonst wie in einer anderen gezeichneten mit gleichem Kopf
+        let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
+        let drawn = |p: &u64| self.chart.series.iter().any(|s| s.doc == *p);
+        let from = peers.iter().find(|p| **p == self.active && drawn(p)).or(peers.iter().find(|p| drawn(p))).copied();
+        // Schon gezeichnet, etwa gleich beim Öffnen mehrerer Dateien: Dann ändert sich nichts.
+        let from = from.filter(|_| !drawn(&id));
+        if let Some(from) = from {
+            self.chart.join(&docs, from, id);
+        }
+        let name = self.open.iter().find(|o| o.doc.id == id).map_or(String::new(), |o| o.doc.name.clone());
+        if !failed.is_empty() {
+            self.fail(format!("{name}: {}", failed.join(", ")));
+        } else if made > 0 || from.is_some() {
+            let cols = match made {
+                0 => String::new(),
+                1 => ", eine berechnete Spalte".into(),
+                n => format!(", {n} berechnete Spalten"),
+            };
+            let curves = if from.is_some() { " und Kurven" } else { "" };
+            self.say(format!("{name} übernimmt Einstellungen{cols}{curves} der Dateien mit gleichem Kopf."));
         }
     }
 
@@ -1916,6 +2040,7 @@ impl App {
                 job: Job::spawn("Spalte berechnen", move |p| calc::column_values(&view, &text, p)),
             });
         }
+        self.share(f.doc, f.col, &f.files, Redo::Formula { text: f.text.clone(), name: f.name.clone(), place: f.place });
         Ok(places.len())
     }
 
@@ -1953,8 +2078,28 @@ impl App {
         if foot == Some(false) {
             return;
         }
-        let go = foot.is_some();
-        if go {
+        if foot.is_some() {
+            self.run_filter(&f);
+        } else if keep {
+            self.filter = Some(f);
+        }
+    }
+
+    /// Merkt sich eine Spalte, die in allen Dateien mit gleichem Kopf entstanden ist.
+    fn share(&mut self, doc: u64, col: usize, files: &HashSet<u64>, what: Redo) {
+        let Some(i) = self.pos(doc) else { return };
+        let Some(key) = Names::new(&self.open[i].doc.view).keys.get(col).cloned() else { return };
+        // Nur offene Dateien zählen, auch wenn das Diagramm von einer gerade geschlossenen noch nichts weiß.
+        if self.chart.peers(doc).iter().all(|p| files.contains(p) || self.pos(*p).is_none()) {
+            self.shared.push(Shared { key, files: files.clone(), what });
+        }
+    }
+
+    /// Berechnet gefilterte Spalten in den gewählten Dateien.
+    fn run_filter(&mut self, f: &FilterDialog) {
+        let Some(i) = self.pos(f.doc) else { return };
+        let name = self.open[i].doc.view.col_name(f.col);
+        {
             let places = self.places(f.doc, f.col, &f.files);
             let docs: Vec<&Document> = self.open.iter().map(|o| &o.doc).collect();
             let mut missing = vec![];
@@ -1989,9 +2134,8 @@ impl App {
             if !missing.is_empty() {
                 self.fail(format!("„{name}“ fehlt in: {}", missing.join(", ")));
             }
-        } else if keep {
-            self.filter = Some(f);
         }
+        self.share(f.doc, f.col, &f.files, Redo::Filter { steps: f.steps.clone(), rate: f.rate, place: f.place });
     }
 
     fn open_link(&mut self) {
@@ -2111,6 +2255,7 @@ impl App {
             }
             return;
         };
+        self.remember_read(&read);
         let o = &self.open[i];
         if let Some(sig) = o.signature.clone() {
             if m.remember {
@@ -2124,6 +2269,18 @@ impl App {
             self.confirm = Some(Confirm::Reparse(read));
         } else {
             self.apply_read(&read);
+        }
+    }
+
+    /// Neue Dateien gleichen Aufbaus werden in dieser Sitzung genauso gelesen.
+    fn remember_read(&mut self, read: &ReadAs) {
+        for t in &read.targets {
+            if let Some(o) = self.open.iter().find(|o| o.doc.id == *t) {
+                if let Some(sig) = &o.signature {
+                    self.reads.retain(|r| r.0 != *t);
+                    self.reads.push((*t, sig.clone(), read.profile(&o.doc.detected)));
+                }
+            }
         }
     }
 
@@ -2435,6 +2592,27 @@ impl App {
             }
             self.trials = Some(t);
         }
+        if mode == "dazu" && frames == 30 {
+            // Alle bis auf die letzte Datei auswerten, die letzte danach öffnen
+            let ids: Vec<u64> = self.open.iter().map(|o| o.doc.id).collect();
+            let mut f = FormulaDialog::new(&self.open[0].doc, 1, ids.clone(), false);
+            (f.text, f.name, f.place) = ("[Kraft] * 2".into(), "Kraft doppelt".into(), Place::End);
+            let last = self.open.last().map(|o| (o.doc.id, o.doc.path.clone()));
+            if let Some((id, p)) = last {
+                self.close(id);
+                f.files.remove(&id);
+                if let Some(s) = &mut self.script {
+                    s.later = Some(p);
+                }
+            }
+            let _ = self.add_formula(&f);
+            self.chart.series.iter_mut().for_each(|s| s.steps = vec![Step::MovingAvg(51)]);
+        }
+        if mode == "dazu" && frames == 60 {
+            if let Some(p) = self.script.as_mut().and_then(|s| s.later.take()) {
+                self.open_path(&p);
+            }
+        }
         if mode == "verknuepft" && frames > 20 {
             if let Some(l) = &mut self.link {
                 l.confirm = !l.busy();
@@ -2741,7 +2919,9 @@ mod tests {
             kit::style(&ctx);
             let mut r = Self { app, ctx, frame: eframe::Frame::_new_kittest(), time: 0.0, texts: vec![], shapes: vec![] };
             let n = files.len();
-            r.until(|a| a.open.len() == n && a.open.iter().all(|o| o.doc.ready()));
+            r.until(|a| a.open.len() == n && a.open.iter().all(|o| o.doc.ready() && !o.fresh));
+            // Geöffnet wird parallel; die Reihenfolge der Reiter hinge sonst vom Zufall ab.
+            r.app.open.sort_by_key(|o| files.iter().position(|f| std::path::absolute(f).ok().as_ref() == Some(&o.doc.path)));
             r
         }
 
@@ -3009,6 +3189,55 @@ mod tests {
         let sum = text.lines().find_map(|l| l.strip_prefix("- SHA-256: ")).unwrap();
         assert!(sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()), "{sum}");
         assert!(text.contains("Spalte D „Doppelt“: Formel") && text.contains("Ergebnis einer Auswertung"), "{text}");
+    }
+
+    /// Eine Datei, die zu einer laufenden Auswertung dazukommt, wird gelesen, berechnet und gezeichnet wie die anderen.
+    #[test]
+    fn neue_datei_uebernimmt_alles() {
+        let t = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = (1..=4)
+            .map(|k| {
+                let p = t.path().join(format!("probe{k}.csv"));
+                let text = (0..200).fold(String::from("Zeit;Kraft;Weg\n"), |s, i| s + &format!("{i};{};{}\n", i * k, i % 7));
+                std::fs::write(&p, text).unwrap();
+                p
+            })
+            .collect();
+        let mut r = Run::new(&files[..3]);
+        let ids: Vec<u64> = r.app.open.iter().map(|o| o.doc.id).collect();
+        r.until(|a| a.open.iter().all(|o| !o.fresh));
+        // Einheit für alle drei, wie aus dem Fenster „Einlesen“
+        let read = ReadAs::units_only(ids.clone(), &r.app.open[0].doc.view.fmt, vec![("Kraft".into(), "kN".into())]);
+        r.app.remember_read(&read);
+        r.app.apply_read(&read);
+        // Berechnete Spalte in allen dreien
+        let mut f = FormulaDialog::new(&r.app.open[0].doc, 1, ids.clone(), false);
+        (f.text, f.name, f.place) = ("[Kraft] * 2".into(), "Doppelt".into(), Place::End);
+        assert_eq!(r.app.add_formula(&f), Ok(3));
+        // Kraft in allen dreien gezeichnet, gemeinsam geglättet
+        r.app.mode = Mode::Chart;
+        {
+            let App { chart, open, .. } = &mut r.app;
+            let docs: Vec<&Document> = open.iter().map(|o| &o.doc).collect();
+            chart.join(&docs, ids[0], ids[1]);
+            chart.join(&docs, ids[0], ids[2]);
+            chart.toggle(&docs, ids[0], 1);
+            chart.series.iter_mut().for_each(|s| s.steps = vec![Step::MovingAvg(5)]);
+        }
+        r.until(|a| !a.chart.busy() && a.open.iter().all(|o| !o.doc.calc_pending()));
+        assert_eq!(r.app.chart.series.len(), 3);
+        r.app.open_path(&files[3]);
+        r.until(|a| a.open.len() == 4 && a.open.iter().all(|o| !o.fresh && o.doc.ready()) && !a.chart.busy());
+        let o = &r.app.open[3];
+        let v = &o.doc.view;
+        let names: Vec<String> = (0..v.n_cols()).map(|c| v.col_name(c)).collect();
+        assert_eq!(names, ["Zeit", "Kraft", "Weg", "Doppelt"]);
+        assert_eq!(v.col_unit(1), "kN");
+        let mine: Vec<_> = r.app.chart.series.iter().filter(|s| s.doc == o.doc.id).collect();
+        assert!(mine.len() == 1 && mine[0].name == "Kraft" && mine[0].steps == vec![Step::MovingAvg(5)], "{}", mine.len());
+        assert!(r.app.chart.targets(ids[0]).contains(&o.doc.id));
+        r.until(|a| a.open[3].calc.is_none() && !a.open[3].doc.calc_pending());
+        assert_eq!(r.app.open[3].doc.view.cell_number(5, 3), Some(32.0));
     }
 
     /// Auch lange Zeitangaben machen das Fenster nicht breiter als den Bildschirm.

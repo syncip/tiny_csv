@@ -362,7 +362,7 @@ impl Chart {
     }
 
     /// Liest die Spaltennamen neuer und geänderter Dateien und bildet Gruppen mit gleichem Kopf.
-    fn refresh(&mut self, docs: &[&Document]) {
+    pub fn refresh(&mut self, docs: &[&Document]) {
         let mut changed = self.names.len();
         self.names.retain(|id, _| docs.iter().any(|d| d.id == *id));
         changed -= self.names.len();

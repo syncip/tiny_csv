@@ -23,7 +23,7 @@ fn main() -> eframe::Result {
         if a == "--foto" {
             let mode = args.next().unwrap_or_default().to_string_lossy().into_owned();
             let out = args.next().unwrap_or_default().into();
-            script = Some(Script { out, mode, frames: 0 });
+            script = Some(Script { out, mode, frames: 0, later: None });
         } else {
             files.push(PathBuf::from(a));
         }
