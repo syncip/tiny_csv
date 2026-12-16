@@ -12,8 +12,36 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 
+/// Dateiformat beim Exportieren
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Out {
+    #[default]
+    Csv,
+    Parquet,
+    Xlsx,
+}
+
+impl Out {
+    pub fn name(self) -> &'static str {
+        match self {
+            Out::Csv => "CSV",
+            Out::Parquet => "Parquet",
+            Out::Xlsx => "Excel-Mappe (xlsx)",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Out::Csv => "csv",
+            Out::Parquet => "parquet",
+            Out::Xlsx => "xlsx",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SaveOpts {
+    pub out: Out,
     pub delim: u8,
     pub decimal: u8,
     pub enc: Enc,
@@ -30,6 +58,7 @@ pub struct SaveOpts {
 impl SaveOpts {
     pub fn like(v: &View) -> Self {
         Self {
+            out: Out::Csv,
             delim: v.fmt.delim,
             decimal: v.fmt.decimal,
             enc: v.fmt.enc,
@@ -201,7 +230,11 @@ pub fn save(v: &View, path: &Path, o: &SaveOpts, p: &Progress) -> io::Result<Opt
     let bak = sibling(path, ".tinycsv-alt");
     let written = fs::File::create(&tmp).and_then(|f| {
         let mut w = BufWriter::with_capacity(1 << 20, f);
-        write(v, o, &mut w, p)?;
+        match o.out {
+            Out::Csv => write(v, o, &mut w, p)?,
+            Out::Parquet => super::export::parquet(v, o, &mut w, p)?,
+            Out::Xlsx => super::export::xlsx(v, o, &mut w, p)?,
+        }
         w.into_inner().map_err(|e| e.into_error())?.sync_all()
     });
     let swapped = written.and_then(|()| {

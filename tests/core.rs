@@ -524,7 +524,7 @@ fn formel_bis_zur_letzten_zeile_ausfuellen() {
     d.fill_down(3..5900, 2..3).unwrap();
     d.recalc();
     assert_eq!(num(&d, 3000, 2), num(&d, 3000, 1) - num(&d, 2999, 1));
-    assert!(d.view.cell(1, 2) != "" && d.view.cell(2, 2).is_empty() && d.view.cell(5900, 2).is_empty() && !d.view.cell(5899, 2).is_empty());
+    assert!(!d.view.cell(1, 2).is_empty() && d.view.cell(2, 2).is_empty() && d.view.cell(5900, 2).is_empty() && !d.view.cell(5899, 2).is_empty());
     // Eine Spalte der Datei: Zeilen außerhalb bleiben, andere Formeln folgen der neuen Spalte.
     d.add_formula_col(13, "Folge", "", "[S3] + 1").unwrap();
     let old = d.view.cell(2, 4);

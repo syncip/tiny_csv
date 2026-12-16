@@ -319,12 +319,12 @@ pub fn fit_held(
     if o.x {
         let short = la.min(lb);
         let mut best = p.search(start[0], short * 0.05, o, height);
-        if o.wide {
-            if let Some(far) = align_x(&p.ax[inside.clone()], &p.ay[inside], &p.bx, &p.by) {
-                let other = p.search(far, short * 0.02, o, height);
-                if other.0 < best.0 {
-                    best = other;
-                }
+        if o.wide
+            && let Some(far) = align_x(&p.ax[inside.clone()], &p.ay[inside], &p.bx, &p.by)
+        {
+            let other = p.search(far, short * 0.02, o, height);
+            if other.0 < best.0 {
+                best = other;
             }
         }
         if !best.0.is_finite() {

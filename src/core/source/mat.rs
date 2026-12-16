@@ -294,9 +294,9 @@ impl<R: Read> In<'_, R> {
     fn chars(&self, ty: u32, b: &[u8]) -> Vec<char> {
         match num(ty).map(Num::size) {
             Some(1) => String::from_utf8_lossy(b).chars().collect(),
-            Some(4) => b.chunks_exact(4).map(|c| char::from_u32(self.word(c)).unwrap_or('?')).collect(),
+            Some(4) => b.as_chunks::<4>().0.iter().map(|c| char::from_u32(self.word(c)).unwrap_or('?')).collect(),
             _ => {
-                let units = b.chunks_exact(2).map(|c| if self.big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
+                let units = b.as_chunks::<2>().0.iter().map(|c| if self.big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
                 char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')).collect()
             }
         }

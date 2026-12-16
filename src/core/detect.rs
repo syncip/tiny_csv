@@ -56,7 +56,7 @@ impl Kind {
     }
 }
 
-pub const DELIMS: [u8; 5] = [b';', b'\t', b',', b'|', b' '];
+pub const DELIMS: [u8; 5] = *b";\t,| ";
 
 fn lines(bytes: &[u8], max: usize) -> Vec<&[u8]> {
     bytes

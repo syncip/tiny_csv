@@ -461,7 +461,7 @@ mod tests {
         near(f.factors(5.0)[0], 3.0);
         near(f.factors(0.0)[1], 1.7);
         assert!(f.r2 > 0.999999 && f.text(0.0, |v| format!("{v:.1}")) == "y = 3.0 · x^1.7");
-        let p: Vec<[f64; 2]> = (1..=40).map(|i| f64::from(i)).map(|x| [x, 2.0 - 0.5 * x.ln()]).collect();
+        let p: Vec<[f64; 2]> = (1..=40).map(f64::from).map(|x| [x, 2.0 - 0.5 * x.ln()]).collect();
         let f = regression(&p, Model::Log).unwrap();
         assert_eq!(f.text(0.0, |v| format!("{v:.1}")), "y = 2.0 − 0.5 · ln(x)");
         assert!(regression(&[[0.0, 1.0], [1.0, 2.0]], Model::Log).is_err());

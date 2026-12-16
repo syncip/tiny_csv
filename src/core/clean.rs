@@ -146,10 +146,10 @@ impl Clean {
                     if i + half < n {
                         put(win, z[i + half]);
                     }
-                    if let Some(old) = i.checked_sub(half + 1).map(|k| z[k]).filter(|v| v.is_finite()) {
-                        if let Some(at) = win.iter().position(|x| *x == old) {
-                            win.remove(at);
-                        }
+                    if let Some(old) = i.checked_sub(half + 1).map(|k| z[k]).filter(|v| v.is_finite())
+                        && let Some(at) = win.iter().position(|x| *x == old)
+                    {
+                        win.remove(at);
                     }
                     let free = (f32::NEG_INFINITY, f32::INFINITY);
                     if win.len() < 3 || !z[i].is_finite() {
@@ -482,7 +482,7 @@ fn savgol(r: &mut Raster, size: [f64; 2], on: [bool; 2], order: usize) {
         if window < order + 2 {
             return; // feiner als ein Bildpunkt
         }
-        let step = dsp::Step::SavGol { window: window.min(if w % 2 == 0 { w.saturating_sub(1) } else { w }), order };
+        let step = dsp::Step::SavGol { window: window.min(if w.is_multiple_of(2) { w.saturating_sub(1) } else { w }), order };
         vals.par_chunks_mut(w).for_each(|row| {
             let mut y: Vec<f64> = row.iter().map(|v| *v as f64).collect();
             if y.len() > order + 2 && dsp::apply(&[], &mut y, std::slice::from_ref(&step), f64::NAN).is_ok() {

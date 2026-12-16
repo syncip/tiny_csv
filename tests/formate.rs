@@ -268,3 +268,39 @@ fn gross() {
     }
     assert!(sums.windows(2).all(|w| w[0] == w[1]), "{sums:?}");
 }
+
+/// Öffnet eine Datei, auch wenn sie mehrere Teile hat.
+fn any(p: &Path) -> Document {
+    match probe(p, &Progress::default()).unwrap() {
+        Probe::Ready(o) => load(p, &o, 1 << 30),
+        Probe::Choose(k, l) => load(p, &arrange(k, &l, false)[0], 1 << 30),
+        _ => panic!("nicht lesbar"),
+    }
+}
+
+#[test]
+fn export_nach_parquet_und_excel() {
+    use tiny_csv::core::save::{Out, SaveOpts, save};
+    let d = direct(&file("snappy.parquet"));
+    let t = tempfile::tempdir().unwrap();
+    for out in [Out::Parquet, Out::Xlsx] {
+        let p = t.path().join(format!("aus.{}", out.ext()));
+        let o = SaveOpts { out, ..SaveOpts::like(&d.view) };
+        save(&d.view, &p, &o, &Progress::default()).unwrap();
+        let e = any(&p);
+        assert_eq!(heads(&e), heads(&d), "{out:?}");
+        assert_eq!(e.view.n_data_rows(), 100, "{out:?}");
+        assert_eq!((e.view.kind(0), e.view.kind(1), e.view.kind(5)), (K::Time, K::Number, K::Text), "{out:?}");
+        assert!(e.view.cell(2, 0).starts_with("2026-03-01"), "{out:?} {}", e.view.cell(2, 0));
+        assert_eq!((num(&e, 99, 1), num(&e, 99, 3)), (0.099, 100.0), "{out:?}");
+        assert_eq!((e.view.cell(1, 5).as_ref(), e.view.cell(3, 5).as_ref()), ("a;b", ""), "{out:?}");
+        assert!(["", "NaN"].contains(&e.view.cell(5, 6).as_ref()), "{out:?}");
+    }
+    // Ausschnitt und Ausdünnen gelten auch hier.
+    let p = t.path().join("teil.parquet");
+    let o = SaveOpts { out: Out::Parquet, rows: Some(10..30), step: 5, cols: Some(1..3), ..SaveOpts::like(&d.view) };
+    save(&d.view, &p, &o, &Progress::default()).unwrap();
+    let e = any(&p);
+    assert_eq!((heads(&e), e.view.n_data_rows()), (vec!["t".to_owned(), "Kraft".to_owned()], 4));
+    assert_eq!(num(&e, 1, 0), num(&d, 15, 1));
+}

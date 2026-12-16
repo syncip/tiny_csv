@@ -50,10 +50,10 @@ impl Stamp {
         let int = |n: Num, at: usize| if let Val::Int(i) = n.read(&b[at..], big) { i } else { 0 };
         // Werte jenseits des Jahres 9999 sind keine Zeit, sondern ein falscher Aufbau.
         let mut show = |ticks: i128, per: i64| {
-            if (-62_135_596_800..253_402_300_800).contains(&ticks.div_euclid(per as i128)) {
-                if let Ok(t) = i64::try_from(ticks) {
-                    stamp(t, per, out);
-                }
+            if (-62_135_596_800..253_402_300_800).contains(&ticks.div_euclid(per as i128))
+                && let Ok(t) = i64::try_from(ticks)
+            {
+                stamp(t, per, out);
             }
         };
         let float = |factor: f64, shift: f64| {
@@ -136,10 +136,10 @@ impl Field {
                     return v.put(out);
                 }
                 // Ganze Zahlen dezimal gerechnet: 3 · 0,1 ergibt 0,3 und nicht 0,30000000000000004.
-                if let (Val::Int(i), Some((m, o, k))) = (v, scale) {
-                    if let Some(r) = i.checked_mul(m).and_then(|r| r.checked_add(o)) {
-                        return decimal(r, k, out);
-                    }
+                if let (Val::Int(i), Some((m, o, k))) = (v, scale)
+                    && let Some(r) = i.checked_mul(m).and_then(|r| r.checked_add(o))
+                {
+                    return decimal(r, k, out);
                 }
                 let r = v.f64() * self.factor + self.offset;
                 if n == Num::F32 { Val::F32(r as f32).put(out) } else { Val::F64(r).put(out) }
@@ -205,7 +205,10 @@ impl Layout {
     pub fn fit(&self, len: u64) -> Fit {
         let body = len.saturating_sub(self.skip).saturating_sub(self.tail);
         let size = self.record();
-        if size == 0 { Fit { rows: 0, rest: body } } else { Fit { rows: body / size, rest: body % size } }
+        match body.checked_div(size) {
+            Some(rows) => Fit { rows, rest: body % size },
+            None => Fit { rows: 0, rest: body },
+        }
     }
 
     pub fn check(&self, len: u64) -> Result<(), String> {

@@ -167,13 +167,13 @@ impl Chart {
             p.from = ui.input(|i| i.pointer.press_origin()).map(at);
         }
         let frame = p.from.zip(mouse).map(|(a, m)| (a, at(m)));
-        if r.drag_stopped() && p.from.take().is_some() {
-            if let (Some((a, b)), Some(c)) = (frame, &self.series[i].curve) {
-                let new = Area::frame(a, b);
-                let hit = dsp::picked(&c.x, &c.y, std::slice::from_ref(&new)).is_some();
-                missed = Some(!hit);
-                add = hit.then_some(new);
-            }
+        if r.drag_stopped() && p.from.take().is_some()
+            && let (Some((a, b)), Some(c)) = (frame, &self.series[i].curve)
+        {
+            let new = Area::frame(a, b);
+            let hit = dsp::picked(&c.x, &c.y, std::slice::from_ref(&new)).is_some();
+            missed = Some(!hit);
+            add = hit.then_some(new);
         }
         if let Some(m) = missed {
             p.missed = m;

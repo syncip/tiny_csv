@@ -1001,11 +1001,11 @@ impl Surface {
             .iter()
             .filter_map(|(d, w)| d.filter(|d| d.merged()).map(|_| (*w).to_owned()))
             .collect();
-        if let (true, Some(full)) = (three_d, self.overview.as_ref().map(|o| o.full()).filter(|f| *f != self.region)) {
-            if kit::buttons(ui, &[("Ganze Datei zeigen", "Hebt den Ausschnitt wieder auf", true)]).is_some() {
-                self.region = full;
-                self.camera.target = Vec3::ZERO;
-            }
+        if let (true, Some(full)) = (three_d, self.overview.as_ref().map(|o| o.full()).filter(|f| *f != self.region))
+            && kit::buttons(ui, &[("Ganze Datei zeigen", "Hebt den Ausschnitt wieder auf", true)]).is_some()
+        {
+            self.region = full;
+            self.camera.target = Vec3::ZERO;
         }
         if merged.is_empty() {
             kit::note(ui, "Jeder Wert im Ausschnitt ist einzeln zu sehen.");
@@ -1548,11 +1548,11 @@ impl Surface {
                 Some(Poll::Failed) => self.seek = None,
                 None => {}
             }
-            if ui.add_enabled(self.complete, egui::Button::new("Stärkste Abweichung suchen")).on_hover_text(hint).clicked() {
-                if let Some(o) = self.overview.clone() {
-                    let v = data.clone();
-                    self.seek = Some(Job::spawn("Stärkste Abweichung suchen", move |_| o.strongest(&v)));
-                }
+            if ui.add_enabled(self.complete, egui::Button::new("Stärkste Abweichung suchen")).on_hover_text(hint).clicked()
+                && let Some(o) = self.overview.clone()
+            {
+                let v = data.clone();
+                self.seek = Some(Job::spawn("Stärkste Abweichung suchen", move |_| o.strongest(&v)));
             }
         });
         type Key = (u64, u64, Clean, (f32, f32), Range<usize>);
@@ -1869,12 +1869,12 @@ impl Surface {
             self.solid.request(ui.ctx(), want, &o, &data, self.complete);
         }
         let mut building = renderer.poll();
-        if self.solid.version != self.mesh_version && !building {
-            if let Some(r) = &self.solid.raster {
-                renderer.set_data(r.clone());
-                self.mesh_version = self.solid.version;
-                building = true;
-            }
+        if self.solid.version != self.mesh_version && !building
+            && let Some(r) = &self.solid.raster
+        {
+            renderer.set_data(r.clone());
+            self.mesh_version = self.solid.version;
+            building = true;
         }
         self.meshing = building.then(|| self.meshing.unwrap_or_else(Instant::now));
         if building {

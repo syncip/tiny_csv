@@ -84,9 +84,9 @@ pub(super) struct Axes {
     pub own_y: OwnY,
     /// Jede Datei hat ihre eigene X-Achse.
     pub own_x: bool,
-    places: HashMap<Key, Place>,
+    pub(super) places: HashMap<Key, Place>,
     /// Wohin die Achsen ausgerichtet waren, bevor jemand sie verschoben hat
-    homes: HashMap<Key, Place>,
+    pub(super) homes: HashMap<Key, Place>,
     last: Option<Layout>,
     undo: Vec<Step>,
     redo: Vec<Layout>,
@@ -186,10 +186,10 @@ impl Chart {
     pub(super) fn sync_axes(&mut self) {
         let keys: Vec<Key> = self.series.iter().filter(|s| self.visible(s)).flat_map(|s| [self.x_key(s), self.y_key(s)]).flatten().collect();
         for k in keys {
-            if !self.axes.places.contains_key(&k) && !self.series.iter().any(|s| self.visible(s) && s.unsettled(self.form)) {
-                if self.align(k) {
-                    (self.adapt, self.refit_y) = (true, true);
-                }
+            if !self.axes.places.contains_key(&k) && !self.series.iter().any(|s| self.visible(s) && s.unsettled(self.form))
+                && self.align(k)
+            {
+                (self.adapt, self.refit_y) = (true, true);
             }
         }
         self.sync_maps();

@@ -32,7 +32,7 @@ pub(super) struct Fitted {
     /// Worauf die Kurve gelegt wurde
     pub to: String,
     /// Mittlere Abweichung danach
-    after: f64,
+    pub after: f64,
 }
 
 /// Was von den Best-Fits gelöscht werden soll

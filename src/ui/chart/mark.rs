@@ -208,6 +208,7 @@ impl Chart {
         };
         self.stop_picking();
         self.moving = false;
+        self.cursors = None;
         match &mut self.marks {
             Some(m) => m.tool = tool,
             None => self.marks = Some(Marks::new(tool)),
@@ -262,6 +263,9 @@ impl Chart {
 
     /// Vergisst Auswahlen, deren Daten sich geändert haben, und rechnet, was fehlt.
     pub(super) fn sync_marks(&mut self) {
+        if !self.can_pick() {
+            self.cursors = None;
+        }
         if self.marks.is_some() && (!self.can_pick() || self.best.is_some()) {
             self.marks = None;
         }
@@ -703,7 +707,9 @@ impl Chart {
     pub(super) fn tools_ribbon(&mut self, ui: &mut Ui) -> bool {
         let can = self.can_pick() && !self.series.is_empty() && self.best.is_none();
         let some = !self.series.is_empty();
-        kit::column(ui, |ui| {
+        let cursors = self.cursors_on();
+        let mut flip = false;
+        let study = kit::column(ui, |ui| {
             let mut tool = |ui: &mut Ui, tool: Tool, icon, name: &str, hint: &str| {
                 let on = self.tool() == Some(tool);
                 let b = ui.add_enabled_ui(can, |ui| kit::small(ui, icon, name, on)).inner;
@@ -711,14 +717,23 @@ impl Chart {
                     self.set_tool((!on).then_some(tool));
                 }
             };
-            tool(ui, Tool::Measure, icons::MEASURE, "Messen", "Kennwerte, Mittelwert und Regressionskurven für ganze Kurven oder markierte Bereiche");
+            ui.horizontal(|ui| {
+                tool(ui, Tool::Measure, icons::MEASURE, "Messen", "Kennwerte, Mittelwert und Regressionskurven für ganze Kurven oder markierte Bereiche");
+                let hint = "Cursor A und B: Werte aller Kurven an zwei Stellen, ihr Abstand und bei Zeitachsen die Frequenz";
+                let b = ui.add_enabled_ui(can, |ui| kit::icon(ui, icons::CURSOR, cursors)).inner;
+                flip = b.on_hover_text(hint).on_disabled_hover_text("Geht mit Linien, Punkten und Balken.").clicked();
+            });
             let hint = "Mittelkurve mit Streuband aus Wiederholungen, oder Empfindlichkeit, Linearität und Hysterese eines Sensors";
             let b = ui.add_enabled_ui(some, |ui| kit::small(ui, icons::MEAN, "Mittel, Kennlinie", false)).inner;
             let study = b.on_hover_text(hint).on_disabled_hover_text("Zeichne zuerst eine Kurve.").clicked();
             let hint = "Ausreißer von Hand markieren, auch in mehreren Kurven und Dateien zugleich, und in der Tabelle löschen";
             tool(ui, Tool::Erase, icons::ERASE, "Punkte löschen", hint);
             study
-        })
+        });
+        if flip {
+            self.toggle_cursors();
+        }
+        study
     }
 
     /// Markiert dieselben Zeilen in allen Kurven, für Bildschirmfotos und Tests.

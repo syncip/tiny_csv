@@ -25,6 +25,7 @@ rayon = "1.12.0"
 rfd = "0.18.0"
 rustfft = "6.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.3"
 sysinfo = "0.40.5"
 tempfile = "3.27.0"
@@ -33,12 +34,19 @@ zip = { version = "8", default-features = false, features = ["deflate"] }
 zmij = "1.0.23"
 zstd = "0.14.5"
 
+[lints.clippy]
+# Typen wie `Option<(u64, Job<…>)>` sind hier lesbarer als ein eigener Name.
+type_complexity = "allow"
+# Schleifen über Indizes greifen meist auf mehrere Felder zugleich zu.
+needless_range_loop = "allow"
+# `!(a < b)` ist Absicht: NaN soll dabei durchfallen.
+neg_cmp_op_on_partial_ord = "allow"
+
 [build-dependencies]
 winresource = "0.1.34"
 
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png", "ico"] }
-serde_json = "1.0.157"
 
 [profile.release]
 lto = "thin"

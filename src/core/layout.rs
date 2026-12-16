@@ -266,7 +266,7 @@ fn grid_size(n: usize, dx: usize, dy: usize) -> (usize, usize, bool) {
 pub fn guess(v: &View) -> GridSpec {
     let n = v.n_cols();
     let number = |c: usize| v.kind(c) == Kind::Number;
-    let named = |c: usize| v.fmt.header_row.is_some().then(|| v.col_name(c)).unwrap_or_default();
+    let named = |c: usize| if v.fmt.header_row.is_some() { v.col_name(c) } else { Default::default() };
     let split = |s: &str| -> Option<(String, u64)> {
         let s = s.split(['[', '(']).next().unwrap_or("").trim();
         let digits = s.bytes().rev().take_while(u8::is_ascii_digit).count();

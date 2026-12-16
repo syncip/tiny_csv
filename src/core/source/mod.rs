@@ -26,7 +26,7 @@ pub const TEXT_EXT: [&str; 6] = ["csv", "tsv", "txt", "dat", "asc", "log"];
 pub const OTHER_EXT: [&str; 15] =
     ["gz", "zst", "zip", "xlsx", "xlsm", "xlsb", "xls", "ods", "parquet", "mat", "h5", "hdf5", "bin", "raw", "bdf"];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     Text,
     Gzip,
@@ -51,7 +51,7 @@ pub struct Part {
 }
 
 /// Woher der Inhalt eines Dokuments stammt
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Origin {
     Part { kind: Kind, parts: Vec<String>, label: bool },
     Binary(Layout),

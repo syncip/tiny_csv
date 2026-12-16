@@ -9,6 +9,10 @@ permissions:
 env:
   VPK: 1.2.161 # passend zu „velopack“ in Cargo.lock
   GH_TOKEN: ${{ github.token }}
+  # Signieren, sobald ein Zertifikat hinterlegt ist: Secret SIGN_PFX (PFX-Datei als Base64) und SIGN_PASSWORD.
+  # Ohne die beiden bleiben die Dateien wie bisher unsigniert.
+  SIGN_PFX: ${{ secrets.SIGN_PFX }}
+  SIGN_PASSWORD: ${{ secrets.SIGN_PASSWORD }}
 defaults:
   run:
     shell: pwsh
@@ -26,6 +30,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --locked
       - run: cargo build --release --locked
+      - name: Signieren
+        if: env.SIGN_PFX != ''
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "signatur.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX))
+          $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+          $params = "/f `"$pfx`" /p `"$env:SIGN_PASSWORD`" /fd sha256 /tr http://timestamp.digicert.com /td sha256"
+          & $tool.FullName sign /f $pfx /p $env:SIGN_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 target/release/tiny_csv.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "SIGN_PARAMS=$params" >> $env:GITHUB_ENV
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.x
@@ -39,7 +53,8 @@ jobs:
         run: |
           New-Item -ItemType Directory paket | Out-Null
           Copy-Item target/release/tiny_csv.exe, LICENSE paket
-          vpk pack --packId tiny_csv --packVersion $env:VERSION --packDir paket --mainExe tiny_csv.exe --packTitle tiny_csv --packAuthors syncip --icon assets/icon.ico
+          $sign = if ($env:SIGN_PARAMS) { @("--signParams", $env:SIGN_PARAMS) } else { @() }
+          vpk pack --packId tiny_csv --packVersion $env:VERSION --packDir paket --mainExe tiny_csv.exe --packTitle tiny_csv --packAuthors syncip --icon assets/icon.ico @sign
       - name: Veröffentlichen
         run: |
           vpk upload github --repoUrl "https://github.com/$env:GITHUB_REPOSITORY" --token $env:GH_TOKEN --tag $env:GITHUB_REF_NAME --releaseName "tiny_csv $env:VERSION"

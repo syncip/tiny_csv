@@ -1000,10 +1000,10 @@ impl View {
         }
         if let Some(m) = if self.edits.is_empty() { None } else { self.edits.get(&src) } {
             for c in m.keys() {
-                if let ColSrc::Orig(i) = *c {
-                    if cols.contains(&(i as usize)) {
-                        f(i as usize);
-                    }
+                if let ColSrc::Orig(i) = *c
+                    && cols.contains(&(i as usize))
+                {
+                    f(i as usize);
                 }
             }
         }

@@ -39,7 +39,7 @@ impl Updater {
         }
         self.state = State::Checking(Job::spawn("Nach Updates suchen", |_| {
             match manager()?.check_for_updates().map_err(|e| e.to_string())? {
-                UpdateCheck::UpdateAvailable(u) => Ok(Some(u.into())),
+                UpdateCheck::UpdateAvailable(u) => Ok(Some(u)),
                 _ => Ok(None),
             }
         }));

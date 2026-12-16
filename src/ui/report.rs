@@ -83,11 +83,11 @@ impl Report {
                 Poll::Pending => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
             }
         }
-        if self.job.is_none() {
-            if let Some(d) = docs.iter().find(|d| !d.made() && !self.sums.contains_key(&d.path)) {
-                let p = d.path.clone();
-                self.job = Some((p.clone(), Job::spawn("Prüfsumme berechnen", move |j| checksum(&p, j))));
-            }
+        if self.job.is_none()
+            && let Some(d) = docs.iter().find(|d| !d.made() && !self.sums.contains_key(&d.path))
+        {
+            let p = d.path.clone();
+            self.job = Some((p.clone(), Job::spawn("Prüfsumme berechnen", move |j| checksum(&p, j))));
         }
         let mut text = self.text(docs, curves);
         let (mut keep, mut foot) = (true, None);

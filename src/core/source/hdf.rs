@@ -35,7 +35,7 @@ pub fn read(path: &Path, want: Option<&Vec<String>>, p: &Progress) -> Result<Vec
         r.member(name(g.name()), Target::Group(g), sep, &mut out)?;
     }
     // MATLAB zeigt Variablen alphabetisch, ebenso HDF5-Werkzeuge.
-    out.sort_by(|a, b| a.part.name.to_lowercase().cmp(&b.part.name.to_lowercase()));
+    out.sort_by_key(|a| a.part.name.to_lowercase());
     if let Some(w) = want {
         out.retain(|v| w.contains(&v.part.name));
     }
@@ -236,16 +236,16 @@ fn numbers(d: &Dataset, load: bool) -> Result<Array, String> {
         return Ok(array(n, data()?, None));
     }
     // Komplexe Zahlen liegen als Paar aus Real- und Imaginärteil.
-    if let Datatype::Compound { fields, .. } = d.dtype() {
-        if let [a, b] = &fields[..] {
-            let pair = (a.name.starts_with('r'), b.name.starts_with('i'), scalar(&a.datatype), scalar(&b.datatype));
-            if let (true, true, Some(n), Some(m)) = pair {
-                if n == m {
-                    let (raw, step) = (data()?, d.raw_element_size().map_err(err)?.max(1));
-                    let pick = |at: u32| raw.chunks_exact(step).flat_map(|c| c[at as usize..at as usize + n.size()].iter().copied()).collect::<Vec<u8>>();
-                    return Ok(array(n, pick(a.byte_offset), Some(pick(b.byte_offset))));
-                }
-            }
+    if let Datatype::Compound { fields, .. } = d.dtype()
+        && let [a, b] = &fields[..]
+    {
+        let pair = (a.name.starts_with('r'), b.name.starts_with('i'), scalar(&a.datatype), scalar(&b.datatype));
+        if let (true, true, Some(n), Some(m)) = pair
+            && n == m
+        {
+            let (raw, step) = (data()?, d.raw_element_size().map_err(err)?.max(1));
+            let pick = |at: u32| raw.chunks_exact(step).flat_map(|c| c[at as usize..at as usize + n.size()].iter().copied()).collect::<Vec<u8>>();
+            return Ok(array(n, pick(a.byte_offset), Some(pick(b.byte_offset))));
         }
     }
     Err("Dieser Datentyp wird nicht unterstützt.".into())

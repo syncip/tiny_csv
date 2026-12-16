@@ -43,10 +43,10 @@ impl Monitor {
     /// Meldet die gezeigte Datei und die Rechenzeit des letzten Bildes.
     pub fn watch(&mut self, data: Option<&Arc<Data>>, frame: Option<f32>) {
         *self.shared.data.lock() = data.map_or(Weak::new(), Arc::downgrade);
-        if let Some(f) = frame {
-            if self.slow.is_none_or(|(s, t)| f >= s || t.elapsed() > Duration::from_secs(1)) {
-                self.slow = Some((f, Instant::now()));
-            }
+        if let Some(f) = frame
+            && self.slow.is_none_or(|(s, t)| f >= s || t.elapsed() > Duration::from_secs(1))
+        {
+            self.slow = Some((f, Instant::now()));
         }
         if !std::mem::replace(&mut self.running, true) {
             let shared = Arc::downgrade(&self.shared);

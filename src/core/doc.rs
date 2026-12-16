@@ -68,7 +68,7 @@ fn next_revision() -> u64 {
 }
 
 fn decode_utf16(b: &[u8], le: bool) -> Vec<u8> {
-    let units = b.chunks_exact(2).map(|c| {
+    let units = b.as_chunks::<2>().0.iter().map(|c| {
         if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }
     });
     char::decode_utf16(units)
@@ -660,10 +660,10 @@ impl Document {
                             _ => {}
                         };
                         for c in Arc::make_mut(&mut d.view.calcs) {
-                            if let Target::Cell(r, t) = &mut c.target {
-                                if *t == src && table(*r) {
-                                    *t = ColSrc::Virt(k);
-                                }
+                            if let Target::Cell(r, t) = &mut c.target
+                                && *t == src && table(*r)
+                            {
+                                *t = ColSrc::Virt(k);
                             }
                             c.toks.iter_mut().for_each(new);
                         }
@@ -785,10 +785,10 @@ impl Document {
 
     /// Rechnet sofort und wartet auf das Ergebnis.
     pub fn recalc(&mut self) {
-        if self.calc_pending() {
-            if let Some(r) = calc::run(self.view.clone(), &Progress::default()) {
-                self.apply_results(self.revision, r);
-            }
+        if self.calc_pending()
+            && let Some(r) = calc::run(self.view.clone(), &Progress::default())
+        {
+            self.apply_results(self.revision, r);
         }
     }
 

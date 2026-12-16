@@ -770,7 +770,7 @@ fn run(y: &mut [f64], f: &Biquad) {
 }
 
 /// Vorwärts und rückwärts filtern, Ränder punktsymmetrisch fortgesetzt.
-pub fn filtfilt(y: &mut Vec<f64>, sos: &[Biquad]) {
+pub fn filtfilt(y: &mut [f64], sos: &[Biquad]) {
     let n = y.len();
     if n < 2 {
         return;
@@ -909,7 +909,7 @@ mod tests {
         let x = xs(20_000, 1000.0);
         let mut y = sine(&x, f);
         let r0 = rms(&y[5000..15000]);
-        apply(&x, &mut y, &[step.clone()], sample_rate(&x).unwrap()).unwrap();
+        apply(&x, &mut y, std::slice::from_ref(step), sample_rate(&x).unwrap()).unwrap();
         rms(&y[5000..15000]) / r0
     }
 

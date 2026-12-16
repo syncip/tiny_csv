@@ -564,10 +564,10 @@ impl Import {
             let own = !DELIMS.contains(&f.delim);
             let mut t = if own { (f.delim as char).to_string() } else { String::new() };
             let r = kit::wide(ui, egui::TextEdit::singleline(&mut t).hint_text("eig."));
-            if r.on_hover_text("Eigenes Trennzeichen").changed() {
-                if let Some(c) = t.chars().last().filter(|c| c.is_ascii() && !c.is_ascii_alphanumeric() && !"\"\r\n".contains(*c)) {
-                    f.delim = c as u8;
-                }
+            if r.on_hover_text("Eigenes Trennzeichen").changed()
+                && let Some(c) = t.chars().last().filter(|c| c.is_ascii() && !c.is_ascii_alphanumeric() && !"\"\r\n".contains(*c))
+            {
+                f.delim = c as u8;
             }
         });
         kit::prop_w(ui, W, "Dezimaltrenner", "", |ui| super::app::decimal_combo(ui, "fz", &mut f.decimal));

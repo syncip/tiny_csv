@@ -117,15 +117,15 @@ impl TableState {
         let lines: Vec<Vec<String>> = split_clipboard(text);
         let (nr, nc) = (doc.view.n_rows(), doc.view.n_cols());
         // Ein einzelner Wert füllt die ganze Auswahl.
-        if let ([line], true) = (&lines[..], rows.end - rows.start > 1 || cols.len() > 1) {
-            if let [v] = &line[..] {
-                if (rows.end - rows.start).saturating_mul(cols.len() as u64) > MAX_CELLS {
-                    return Some("Auswahl ist zu groß. Nutze Suchen und Ersetzen oder eine Formel.".into());
-                }
-                let v = v.clone();
-                doc.set_cells(rows.flat_map(|r| cols.clone().map(move |c| (r, c))).map(|(r, c)| (r, c, v.clone())));
-                return None;
+        if let ([line], true) = (&lines[..], rows.end - rows.start > 1 || cols.len() > 1)
+            && let [v] = &line[..]
+        {
+            if (rows.end - rows.start).saturating_mul(cols.len() as u64) > MAX_CELLS {
+                return Some("Auswahl ist zu groß. Nutze Suchen und Ersetzen oder eine Formel.".into());
             }
+            let v = v.clone();
+            doc.set_cells(rows.flat_map(|r| cols.clone().map(move |c| (r, c))).map(|(r, c)| (r, c, v.clone())));
+            return None;
         }
         let clipped = rows.start + lines.len() as u64 > nr || lines.iter().any(|l| cols.start + l.len() > nc);
         let (r0, c0) = (rows.start, cols.start);
@@ -724,10 +724,10 @@ fn menu(ui: &mut Ui, doc: &mut Document, st: &mut TableState, actions: &mut Vec<
         }
     }
     ui.add_enabled_ui(doc.ready(), |ui| {
-        if nr > 1 && ui.add(egui::Button::new("Nach unten ausfüllen").shortcut_text("Strg+D")).clicked() {
-            if let Err(m) = doc.fill_down(rows.clone(), cols.clone()) {
-                actions.push(Action::Error(m));
-            }
+        if nr > 1 && ui.add(egui::Button::new("Nach unten ausfüllen").shortcut_text("Strg+D")).clicked()
+            && let Err(m) = doc.fill_down(rows.clone(), cols.clone())
+        {
+            actions.push(Action::Error(m));
         }
         let last = doc.view.n_rows();
         if rows.end < last && ui.button("Bis zur letzten Zeile ausfüllen").clicked() {

@@ -52,6 +52,10 @@ for future files. Units can be assigned to whole column ranges such as `E:Z`.
 These files are translated into a table when opened, so every view and calculation works with them. The original is never
 changed; saving creates a CSV file. Tables above 256 MB are kept in a temporary file that deletes itself.
 
+**Export.** "Export" writes CSV with any delimiter, decimal mark and encoding, a Parquet file or an Excel workbook (xlsx), for all
+rows and columns or just a range, optionally every n-th row. In Parquet and Excel, numbers stay numbers and time columns
+become timestamps; units go into the Parquet metadata and into a second header row in Excel.
+
 **Invalid values.** Empty fields and text count as missing. Under "Einlesen" you can also declare substitute values such as
 `-999` (or let the program look for them) and a valid range per column range, and either leave a gap or use a fixed value.
 The rule applies to charts, heatmap, 3D, statistics, filters and formulas alike, and the file itself stays untouched.
@@ -69,6 +73,10 @@ A calculated or filtered column goes next to its source, to the far right end, o
 
 **Charts.** Line, scatter, bar, histogram and frequency spectrum. Zoom with the mouse wheel (Ctrl: X only, Shift: Y only),
 by dragging a rectangle or with the buttons, and pan with the middle mouse button at any time. Show everything in one chart, or split it by unit or by column with a shared X axis.
+
+**Cursors.** The cursor button next to "Messen" places two vertical cursors A and B in the chart. Drag or click to move the nearer one;
+the side panel lists X and Y of every curve at both cursors, the difference and, for time axes, 1/Δ in Hz. "Werte kopieren" copies
+the table for Excel.
 
 **Measuring.** "Messen" works in charts, heatmap and 3D. In a chart, drag frames or click points on one or all curves to get count, minimum,
 maximum, mean, median, standard deviation and more. Linear, quadratic, cubic and exponential regression, polynomials up to degree 9, power (y = a·x^b) and logarithmic fits are drawn with equation and R². With several files open, only the files ticked together are measured.
@@ -97,6 +105,13 @@ open as a new table.
 
 **Record of the evaluation.** "Protokoll" under "Mehr" lists, for every open file, path, SHA-256 checksum, how it was read, and each change:
 formulas, linked columns and their time mapping, replaced and deleted values, plus the preprocessing of every curve. Saved as Markdown, with room for a remark.
+
+**Saving an evaluation.** "Auswertung speichern" under "Mehr" writes a small `.tinycsv` file that refers to the open files and
+records how each was read, its calculated and filtered columns, the curves with their preprocessing, offsets, best fit and axes,
+and the zoomed range. Opening it (also by drag and drop or from the recent files) reads the original files again and rebuilds
+everything, so an evaluation can be continued later or applied to updated data. If the folder has moved, files are found relative
+to the evaluation. Changes that only exist in the table, such as edited cells or deleted rows, are named before saving: save
+those files first, and the evaluation refers to the saved state.
 
 **Finding columns.** Wherever a column is chosen, typing narrows the list: "last" shows every column with "last" in its name.
 
@@ -176,6 +191,9 @@ cargo run --release --example testdaten -- testdaten 20000
 
 To publish a new version, raise `version` in `Cargo.toml`, commit, and push a matching tag (`v0.4.0`).
 GitHub Actions then builds all three variants, and installed copies offer the update.
+
+To sign the program and installer, add two repository secrets: `SIGN_PFX` with a code signing certificate (PFX file, Base64
+encoded) and `SIGN_PASSWORD` with its password. Releases are signed from then on; without them, nothing changes.
 
 ## License
 

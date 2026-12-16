@@ -131,10 +131,10 @@ impl Camera {
                 last = None;
                 continue;
             };
-            if let Some((u, before)) = last {
-                if (before > 0.0) != (gap > 0.0) {
-                    return Some(eye + dir * (u + (t - u) * before / (before - gap)));
-                }
+            if let Some((u, before)) = last
+                && (before > 0.0) != (gap > 0.0)
+            {
+                return Some(eye + dir * (u + (t - u) * before / (before - gap)));
             }
             last = Some((t, gap));
         }

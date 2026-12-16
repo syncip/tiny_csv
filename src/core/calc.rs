@@ -752,10 +752,12 @@ const AGGREGATES: [&str; 13] = [
 
 /// Kennwert über alle gültigen Werte.
 fn aggregate(name: &str, vals: &[Val]) -> f64 {
-    let slice = |v| match v {
-        &Val::S(ref x) => std::slice::from_ref(x),
-        Val::V(x) => &x[..],
-    };
+    fn slice(v: &Val) -> &[f64] {
+        match v {
+            Val::S(x) => std::slice::from_ref(x),
+            Val::V(x) => &x[..],
+        }
+    }
     let all = || vals.iter().flat_map(slice).copied();
     let mut s = Stats::default();
     all().for_each(|v| s.add(v));
@@ -1140,10 +1142,10 @@ fn load<'a>(v: &View, exprs: impl IntoIterator<Item = &'a Expr>, cols: &mut Hash
     let mut need = vec![];
     for e in exprs {
         e.walk(&mut |e| {
-            if let Expr::Col(c) = e {
-                if !cols.contains_key(c) && !need.contains(c) {
-                    need.push(*c);
-                }
+            if let Expr::Col(c) = e
+                && !cols.contains_key(c) && !need.contains(c)
+            {
+                need.push(*c);
             }
         });
     }
