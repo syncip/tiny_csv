@@ -362,6 +362,7 @@ impl Document {
         let mut list = vec![];
         let formulas: HashSet<Target> = self.view.calcs.iter().map(|c| c.target).collect();
         let mut gone = HashSet::new();
+        let mut old = self.view.reader();
         for (row, col, text) in cells {
             let Some(src) = self.view.row_src(row) else { continue };
             if self.view.cols.is_none() {
@@ -372,7 +373,7 @@ impl Document {
             let c = self.view.cell_col(row, col);
             let t = Target::Cell(src, c);
             let was_formula = formulas.contains(&t) && gone.insert(t);
-            if was_formula || self.view.cell(row, col) != text {
+            if was_formula || old.cell(row, src, c) != text {
                 list.push((src, c, Some(Edit { text, seq })));
             }
         }

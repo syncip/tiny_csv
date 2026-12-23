@@ -752,6 +752,18 @@ fn schnelle_wege_stimmen_mit_den_zellen_ueberein() {
                     assert!(*x == y || x.is_nan() && y.is_nan(), "{what}, Zeile {row}, Spalte {}: {x} statt {y}", c + 1);
                 }
             });
+            // Den eigenen Text einzusetzen ändert nichts, gleich in welcher Reihenfolge die Zellen kommen.
+            let by_row: Vec<_> = (0..n).flat_map(|r| (0..w).map(move |c| (r, c))).collect();
+            let by_col: Vec<_> = (0..w).rev().flat_map(|c| (0..n).map(move |r| (r, c))).collect();
+            let back: Vec<_> = by_row.iter().rev().copied().collect();
+            let mut same_text = Document::open(&_p).unwrap();
+            same_text.wait_index();
+            same_text.view = v.clone();
+            for order in [by_row, by_col, back] {
+                let rev = same_text.revision;
+                same_text.set_cells(order.into_iter().map(|(r, c)| (r, c, v.cell(r, c))));
+                assert_eq!(same_text.revision, rev, "{what}");
+            }
             // Suche
             for needle in ["-999", "fehler", "FEHLER 8", "0", "77,5", "a\"b", "1;5", "3,5", "gibt es nicht", "neu"] {
                 for case in [false, true] {
@@ -769,6 +781,32 @@ fn schnelle_wege_stimmen_mit_den_zellen_ueberein() {
                     assert_eq!(d2.view.cell(r, c), v.cell(r, c), "{what}, gespeichert {r}/{c}");
                 }
             }
+        }
+    }
+}
+
+/// Bei breiten Zeilen liegen die gespeicherten Zeilenanfänge dichter; jede Zeile muss trotzdem stimmen.
+#[test]
+fn zeilenindex_bei_jeder_breite() {
+    for width in [1usize, 12, 40, 300, 3000] {
+        for quoted in [false, true] {
+            let rows = (6_000_000 / (width * 6)).clamp(200, 60_000);
+            let mut s = String::new();
+            for r in 0..rows {
+                let first = if quoted { format!("\"{r}\nx\"") } else { r.to_string() };
+                s += &first;
+                (1..width).for_each(|c| s += &format!(";{}", (r + c) % 1000));
+                s += "\n";
+            }
+            let (_t, _p, d) = open(s.as_bytes());
+            let v = &d.view;
+            assert_eq!(v.n_rows(), rows as u64, "Breite {width}, {quoted}");
+            for k in 0..500 {
+                let r = (k * 7919 + 63) % rows;
+                let want = if quoted { format!("{r}\nx") } else { r.to_string() };
+                assert_eq!(v.cell(r as u64, 0), want, "Breite {width}");
+            }
+            assert_eq!(v.orig_start(rows as u64), s.len());
         }
     }
 }

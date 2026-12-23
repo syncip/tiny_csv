@@ -35,14 +35,19 @@ impl std::ops::Deref for Data {
     }
 }
 
-/// Abstand der gespeicherten Zeilenanfänge.
-pub const STRIDE: u64 = 64;
+/// Größter Abstand der gespeicherten Zeilenanfänge
+const STRIDE_MAX: usize = 64;
+/// So viele Bytes liegen höchstens etwa zwischen zwei gespeicherten Zeilenanfängen.
+const STRIDE_BYTES: usize = 4096;
 const CHUNK: usize = 8 << 20;
+/// Aus mehr Spaltenfolgen wird eine Zeile Feld für Feld gelesen.
+const MAX_RUNS: usize = 8;
 
 #[derive(Default)]
 struct IndexState {
-    /// Byte-Position jeder 64. Zeile.
+    /// Byte-Position jeder `stride`-ten Zeile
     offsets: Vec<u64>,
+    stride: u64,
     rows: u64,
 }
 
@@ -64,9 +69,14 @@ impl Index {
     pub fn build(&self, data: &[u8], start: usize, quoted: bool, p: &Progress) {
         p.total.store((data.len() - start) as u64, Relaxed);
         let mut offsets_len = 0u64; // bisher gesehene Zeilenanfänge
-        if start < data.len() {
-            self.state.write().offsets.push(start as u64);
-            offsets_len = 1;
+        let stride = stride(&data[start..]);
+        {
+            let mut st = self.state.write();
+            st.stride = stride;
+            if start < data.len() {
+                st.offsets.push(start as u64);
+                offsets_len = 1;
+            }
         }
         let mut in_quotes = false;
         let mut pos = start;
@@ -101,13 +111,13 @@ impl Index {
             for (base, nl, odd) in parts {
                 let list = &nl[in_quotes as usize];
                 // Der k-te Umbruch hier beginnt Zeile offsets_len + k.
-                let mut k = (STRIDE - offsets_len % STRIDE) % STRIDE;
+                let mut k = (stride - offsets_len % stride) % stride;
                 while (k as usize) < list.len() {
                     let begin = base + list[k as usize] as usize + 1;
                     if begin < data.len() {
                         st.offsets.push(begin as u64);
                     }
-                    k += STRIDE;
+                    k += stride;
                 }
                 offsets_len += list.len() as u64;
                 in_quotes ^= odd;
@@ -124,6 +134,21 @@ impl Index {
         }
         self.done.store(true, Relaxed);
     }
+}
+
+/// Je breiter die Zeilen, desto dichter liegen die gespeicherten Anfänge: Sonst müsste jeder Sprung
+/// Hunderte KB nach Umbrüchen absuchen. Die dichteste von mehreren Stichproben zählt, damit der
+/// Index auch dann klein bleibt, wenn nur ein Teil der Datei breite Zeilen hat.
+fn stride(data: &[u8]) -> u64 {
+    const PART: usize = 64 << 10;
+    let most = (0..8)
+        .map(|i| {
+            let a = data.len().saturating_sub(PART) / 7 * i;
+            let part = &data[a..(a + PART).min(data.len())];
+            memchr_iter(b'\n', part).count() * STRIDE_BYTES / part.len().max(1)
+        })
+        .max();
+    most.unwrap_or(0).clamp(1, STRIDE_MAX) as u64
 }
 
 fn ends_with_row_break(data: &[u8], in_quotes: bool) -> bool {
@@ -436,6 +461,43 @@ impl Axis {
     }
 }
 
+/// Liefert dieselben Texte wie `View::cell_src`, zerlegt dafür aber nicht die ganze Zeile.
+/// Am schnellsten geht es Zeile für Zeile und in jeder Zeile von links nach rechts.
+pub(super) struct CellReader<'a> {
+    v: &'a View,
+    /// Originalzeile, zu der `line` gehört, und Beginn der nächsten
+    row: u64,
+    line: &'a [u8],
+    next: usize,
+    /// Zuletzt gelesenes Feld und sein Beginn in `line`
+    field: usize,
+    pos: usize,
+}
+
+impl CellReader<'_> {
+    pub fn cell(&mut self, row: u64, src: RowSrc, c: ColSrc) -> String {
+        let v = self.v;
+        let (RowSrc::Orig(r), ColSrc::Orig(i)) = (src, c) else { return v.cell_src(row, src, c) };
+        if v.edits.get(&src).is_some_and(|m| m.contains_key(&c)) {
+            return v.cell_src(row, src, c);
+        }
+        if r != self.row {
+            let start = if self.row.checked_add(1) == Some(r) { self.next } else { v.orig_start(r) };
+            (self.line, self.next) = v.line_at(start);
+            (self.row, self.field, self.pos) = (r, 0, 0);
+        }
+        let i = i as usize;
+        if i < self.field {
+            (self.field, self.pos) = (0, 0);
+        }
+        let rest = &self.line[self.pos..];
+        let Some(raw) = nth_field(rest, v.fmt.delim, i - self.field) else { return String::new() };
+        self.pos += raw.as_ptr() as usize - rest.as_ptr() as usize;
+        self.field = i;
+        v.run_rules(v.decode(raw), row, c, 0)
+    }
+}
+
 #[derive(Clone)]
 pub struct View {
     pub data: Arc<Data>,
@@ -551,15 +613,15 @@ impl View {
 
     /// Byte-Beginn einer Originalzeile; `rows()` selbst liefert das Dateiende.
     pub fn orig_start(&self, row: u64) -> usize {
-        let (mut pos, rows) = {
+        let (mut pos, rows, skip) = {
             let st = self.index.state.read();
             if row >= st.rows {
                 return self.data.len();
             }
-            (st.offsets[(row / STRIDE) as usize] as usize, st.rows)
+            (st.offsets[(row / st.stride) as usize] as usize, st.rows, row % st.stride)
         };
         debug_assert!(row < rows);
-        for _ in 0..row % STRIDE {
+        for _ in 0..skip {
             pos = self.row_end(pos) + 1;
         }
         pos.min(self.data.len())
@@ -679,6 +741,11 @@ impl View {
             (ColSrc::Virt(v), _) => self.virt_text(v, row, src),
         };
         self.run_rules(text, row, c, 0)
+    }
+
+    /// Liest viele Zellen nacheinander, siehe `CellReader`.
+    pub(super) fn reader(&self) -> CellReader<'_> {
+        CellReader { v: self, row: u64::MAX, line: b"", next: 0, field: 0, pos: 0 }
     }
 
     pub fn virt_text(&self, v: u32, row: u64, src: RowSrc) -> String {
@@ -1132,24 +1199,18 @@ impl View {
 
     /// Eine Datenzeile als f32 für Heatmap und 3D.
     pub fn row_f32(&self, row: u64, src: RowSrc, line: &[u8], cols: Range<usize>, out: &mut [f32]) {
-        let contiguous = self.cols.is_none();
-        if contiguous {
-            parse_row_f32(line, self.fmt.delim, self.fmt.decimal, cols.start, out);
-            if !self.invalid.of.is_empty() {
-                let fill = matches!(src, RowSrc::Orig(_));
-                for (i, x) in out.iter_mut().enumerate() {
-                    let Some(r) = self.invalid.get(ColSrc::Orig((cols.start + i) as u32)) else { continue };
-                    if x.is_nan() || r.rejects_f32(*x) {
-                        *x = r.fill.filter(|_| fill).map_or(f32::NAN, |v| v as f32);
-                    }
+        let Some(list) = &self.cols else { return self.run_f32(row, src, line, cols.start, out) };
+        // Nach dem Löschen oder Einfügen einzelner Spalten bleiben lange Folgen von Originalspalten übrig.
+        let next = |a: &ColSrc, b: &ColSrc| matches!((a, b), (ColSrc::Orig(a), ColSrc::Orig(b)) if a + 1 == *b);
+        if let Some(list) = list.get(cols.clone()).filter(|l| l.chunk_by(next).nth(MAX_RUNS).is_none()) {
+            let mut out = out;
+            for run in list.chunk_by(next) {
+                let (part, rest) = out.split_at_mut(run.len());
+                match run[0] {
+                    ColSrc::Orig(i) => self.run_f32(row, src, line, i as usize, part),
+                    c => part[0] = self.value(row, src, line, c, Kind::Number, None) as f32,
                 }
-            }
-            if !self.rules.is_empty() || !self.edits.is_empty() {
-                let rules = if self.rules.is_empty() { None } else { self.rule_patterns() };
-                let start = cols.start;
-                self.patch(rules.as_ref(), src, line, cols, |i| {
-                    out[i - start] = self.value(row, src, line, ColSrc::Orig(i as u32), Kind::Number, None) as f32;
-                });
+                out = rest;
             }
             return;
         }
@@ -1170,6 +1231,26 @@ impl View {
                 }
                 _ => self.value(row, src, line, c, Kind::Number, None) as f32,
             };
+        }
+    }
+
+    /// Aufeinanderfolgende Originalspalten ab `start`, ohne die Zeile vorher zu zerlegen
+    fn run_f32(&self, row: u64, src: RowSrc, line: &[u8], start: usize, out: &mut [f32]) {
+        parse_row_f32(line, self.fmt.delim, self.fmt.decimal, start, out);
+        if !self.invalid.of.is_empty() {
+            let fill = matches!(src, RowSrc::Orig(_));
+            for (i, x) in out.iter_mut().enumerate() {
+                let Some(r) = self.invalid.get(ColSrc::Orig((start + i) as u32)) else { continue };
+                if x.is_nan() || r.rejects_f32(*x) {
+                    *x = r.fill.filter(|_| fill).map_or(f32::NAN, |v| v as f32);
+                }
+            }
+        }
+        if !self.rules.is_empty() || !self.edits.is_empty() {
+            let rules = if self.rules.is_empty() { None } else { self.rule_patterns() };
+            self.patch(rules.as_ref(), src, line, start..start + out.len(), |i| {
+                out[i - start] = self.value(row, src, line, ColSrc::Orig(i as u32), Kind::Number, None) as f32;
+            });
         }
     }
 
